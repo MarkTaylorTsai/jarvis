@@ -1,0 +1,6 @@
+body { font-family: "Microsoft JhengHei UI", sans-serif; margin: 24px; background: #f4f6fa; color: #1c2430; }
+h1 { font-size: 22px; margin: 0 0 16px; }
+#btn { font-size: 20px; padding: 14px 36px; background: #2468d8; color: #fff; border: 0; border-radius: 8px; cursor: pointer; }
+#box { display: block; width: 420px; font-size: 18px; padding: 10px; margin: 12px 0; }
+#scroller { width: 420px; height: 90px; overflow-y: scroll; border: 1px solid #99a; background: #fff; }
+#tall { height: 1200px; padding: 8px; }

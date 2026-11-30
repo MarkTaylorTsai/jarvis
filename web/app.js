@@ -1,0 +1,308 @@
+// 畫面端：收麥克風、判斷你說完了沒、播放 Jarvis 的聲音、畫 HUD。
+const $ = (id) => document.getElementById(id);
+const SR = 16000;
+const LABEL = {
+  idle: ['STANDBY', '待命'], listening: ['LISTENING', '聆聽中，請說話'],
+  thinking: ['PROCESSING', '處理中'], speaking: ['SPEAKING', '回報中'],
+};
+let state = 'idle';
+let wakeOn = false;
+
+// ── 麥克風 ────────────────────────────────────────────────────────────
+let ctx, stream, node, listening = false;
+let chunks = [], speechMs = 0, silenceMs = 0, started = false, floor = 0.004, waitTimer = null, skipMs = 0;
+let micLevel = 0;
+
+async function micReady() {
+  if (ctx) return;
+  stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  ctx = new AudioContext({ sampleRate: SR });
+  await ctx.audioWorklet.addModule('mic-worklet.js');
+  node = new AudioWorkletNode(ctx, 'mic');
+  ctx.createMediaStreamSource(stream).connect(node);
+  node.port.onmessage = (e) => onAudio(e.data);
+}
+
+function toPcm(list) {
+  const n = list.reduce((a, c) => a + c.length, 0);
+  const pcm = new Int16Array(n);
+  let o = 0;
+  for (const c of list) for (let i = 0; i < c.length; i++) pcm[o++] = Math.max(-32768, Math.min(32767, c[i] * 32768));
+  return pcm;
+}
+
+function onAudio(f32) {
+  let sum = 0;
+  for (let i = 0; i < f32.length; i++) sum += f32[i] * f32[i];
+  const rms = Math.sqrt(sum / f32.length);
+  micLevel = Math.max(rms, micLevel * 0.8);
+
+  // 待命時把聲音交給主程式判斷有沒有人喊「Hey Jarvis」（只在這台電腦上判斷）。
+  if (!listening) {
+    if (wakeOn && state === 'idle') window.jarvis.send('audio', new Uint8Array(toPcm([f32]).buffer));
+    return;
+  }
+  const ms = (f32.length / SR) * 1000;
+  if (skipMs > 0) { skipMs -= ms; return; }      // 剛被喚醒：先略過「Jarvis」的尾音和提示音
+  const loud = rms > Math.max(0.012, floor * 3.5);
+  if (!loud) floor = floor * 0.97 + rms * 0.03;   // 背景音量慢慢跟著環境走
+
+  if (!started) {
+    chunks.push(f32);
+    if (chunks.length > 10) chunks.shift();        // 留一點開口前的聲音，字頭才不會被切掉
+    if (loud) {
+      speechMs += ms;
+      if (speechMs >= 120) { started = true; clearTimeout(waitTimer); }
+    } else speechMs = 0;
+    return;
+  }
+  chunks.push(f32);
+  if (loud) { speechMs += ms; silenceMs = 0; } else silenceMs += ms;
+  if (silenceMs >= 900 || chunks.length * ms >= 28000) finish();
+}
+
+function finish() {
+  listening = false;
+  clearTimeout(waitTimer);
+  if (speechMs < 250) { window.jarvis.send('silence'); return; }
+  const pcm = toPcm(chunks);
+  chunks = [];
+  window.jarvis.send('utterance', new Uint8Array(pcm.buffer));
+}
+
+window.jarvis.on('listen', async (waitSeconds, afterWake) => {
+  try {
+    await micReady();
+  } catch (e) {
+    $('status-zh').textContent = '麥克風打不開：' + e.message;
+    window.jarvis.send('silence');
+    return;
+  }
+  if (ctx.state === 'suspended') await ctx.resume();
+  chunks = []; speechMs = 0; silenceMs = 0; started = false;
+  skipMs = afterWake ? 250 : 0;
+  listening = true;
+  clearTimeout(waitTimer);
+  waitTimer = setTimeout(() => {
+    if (listening && !started) { listening = false; window.jarvis.send('silence'); }
+  }, waitSeconds * 1000);
+});
+
+window.jarvis.on('stop-listening', () => { listening = false; clearTimeout(waitTimer); chunks = []; });
+
+// ── 播放 ──────────────────────────────────────────────────────────────
+let out, analyser, voiceIn, robot = true, current = null, outLevel = 0;
+const spectrum = new Uint8Array(64);
+
+function outReady() {
+  if (!out) {
+    out = new AudioContext();
+    analyser = out.createAnalyser();
+    analyser.fftSize = 128;
+    analyser.smoothingTimeConstant = 0.7;
+    analyser.connect(out.destination);
+    // 機器人音效：原聲加一點低頻，再疊一層很短的回授延遲（金屬共鳴）和輕微的顫動。
+    voiceIn = out.createGain();
+    const body = out.createBiquadFilter(); body.type = 'lowshelf'; body.frequency.value = 220; body.gain.value = 4;
+    const dry = out.createGain(); dry.gain.value = 0.85;
+    voiceIn.connect(body).connect(dry).connect(analyser);
+    if (robot) {
+      const delay = out.createDelay(0.05); delay.delayTime.value = 0.0075;
+      const fb = out.createGain(); fb.gain.value = 0.5;
+      const wet = out.createGain(); wet.gain.value = 0.32;
+      const tone = out.createBiquadFilter(); tone.type = 'bandpass'; tone.frequency.value = 1500; tone.Q.value = 0.6;
+      body.connect(delay); delay.connect(fb).connect(delay); delay.connect(tone).connect(wet).connect(analyser);
+      const lfo = out.createOscillator(); lfo.frequency.value = 0.35;
+      const depth = out.createGain(); depth.gain.value = 0.0012;
+      lfo.connect(depth).connect(delay.delayTime); lfo.start();
+    }
+  }
+  if (out.state === 'suspended') out.resume();
+  return out;
+}
+
+function fallbackSpeak(text, done) {
+  const u = new SpeechSynthesisUtterance(text);
+  const v = speechSynthesis.getVoices().find((x) => x.lang === 'zh-TW');
+  if (v) u.voice = v;
+  u.lang = 'zh-TW';
+  u.rate = 1.1;
+  u.onend = u.onerror = done;
+  current = { stop: () => speechSynthesis.cancel() };
+  speechSynthesis.speak(u);
+}
+
+window.jarvis.on('play', async (id, b64, text) => {
+  let finished = false;
+  const done = () => { if (finished) return; finished = true; current = null; window.jarvis.send('played', id); };
+  if (!b64) { fallbackSpeak(text, done); return; }
+  try {
+    const ac = outReady();
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    const buf = await ac.decodeAudioData(bytes.buffer);
+    const src = ac.createBufferSource();
+    src.buffer = buf;
+    src.connect(voiceIn);
+    src.onended = done;
+    current = { stop: () => { src.onended = null; try { src.stop(); } catch {} done(); } };
+    src.start();
+  } catch (e) {
+    fallbackSpeak(text, done);
+  }
+});
+
+window.jarvis.on('hush', () => { if (current) current.stop(); });
+
+window.jarvis.on('chime', () => {   // 被喚醒時的兩聲短音
+  const ac = outReady();
+  [[880, 0], [1320, 0.09]].forEach(([freq, at]) => {
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.0001, ac.currentTime + at);
+    g.gain.exponentialRampToValueAtTime(0.12, ac.currentTime + at + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + at + 0.1);
+    o.connect(g).connect(ac.destination);
+    o.start(ac.currentTime + at); o.stop(ac.currentTime + at + 0.11);
+  });
+});
+
+// ── 文字 ──────────────────────────────────────────────────────────────
+let replyTurn = '';
+window.jarvis.on('state', (next, note) => {
+  state = next;
+  $('hud').className = next;
+  const [en, zh] = LABEL[next] || [next.toUpperCase(), ''];
+  $('status-en').textContent = en;
+  $('status-zh').textContent = note ? zh + '・' + note : zh;
+});
+window.jarvis.on('caption', (who, text) => {
+  if (who === 'user') { $('user').textContent = text; replyTurn = ''; $('reply').textContent = ''; }
+  else { replyTurn += text; $('reply').textContent = replyTurn.slice(-90); }
+});
+window.jarvis.on('activity', (name) => { $('status-zh').textContent = '處理中・' + name; });
+window.jarvis.on('engine', (engine) => {
+  $('tag-asr').textContent = engine === 'remote' ? 'ASR REMOTE' : 'ASR LOCAL';
+  $('tag-asr').title = engine === 'remote' ? '語音辨識：遠端伺服器' : '語音辨識：這台電腦';
+});
+window.jarvis.on('info', async (info) => {
+  $('tag-model').textContent = info.model;
+  $('tag-key').textContent = info.hotkey;
+  wakeOn = !!info.wake;
+  if (info.robot !== undefined) robot = !!info.robot;
+  $('tag-wake').className = 'tag ' + (wakeOn ? 'on' : 'off');
+  if (wakeOn && info.wake !== 'preview') {
+    try { await micReady(); } catch (e) { $('status-zh').textContent = '麥克風打不開：' + e.message; $('tag-wake').className = 'tag off'; }
+  }
+});
+setInterval(() => { $('clock').textContent = new Date().toLocaleTimeString('zh-TW', { hour12: false }); }, 1000);
+
+// ── HUD 動畫 ──────────────────────────────────────────────────────────
+const TONE = { idle: [56, 200, 255], listening: [77, 255, 195], thinking: [255, 179, 71], speaking: [90, 169, 255] };
+const SPIN = { idle: 0.25, listening: 0.6, thinking: 2.2, speaking: 0.9 };
+const reactor = $('reactor'), wave = $('wave');
+const dpr = Math.max(1, window.devicePixelRatio || 1);
+for (const c of [reactor, wave]) { c.width = c.clientWidth * dpr; c.height = c.clientHeight * dpr; }
+const rc = reactor.getContext('2d'), wc = wave.getContext('2d');
+let tone = TONE.idle.slice(), angle = 0, level = 0, last = performance.now();
+const history = new Array(96).fill(0);
+
+function rgba(a) { return `rgba(${tone[0] | 0},${tone[1] | 0},${tone[2] | 0},${a})`; }
+
+function arc(r, from, to, width, alpha) {
+  rc.beginPath();
+  rc.arc(0, 0, r, from, to);
+  rc.lineWidth = width;
+  rc.strokeStyle = rgba(alpha);
+  rc.stroke();
+}
+
+function draw(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  const target = TONE[state] || TONE.idle;
+  for (let i = 0; i < 3; i++) tone[i] += (target[i] - tone[i]) * 0.12;
+
+  // 音量：說話時取輸出的頻譜，其餘取麥克風
+  let want = 0;
+  if (state === 'speaking' && analyser) {
+    analyser.getByteFrequencyData(spectrum);
+    let s = 0;
+    for (let i = 2; i < 40; i++) s += spectrum[i];
+    want = Math.min(1, s / 38 / 150);
+  } else if (state === 'listening' || state === 'idle') {
+    want = Math.min(1, micLevel * (state === 'listening' ? 9 : 4));
+  } else {
+    want = 0.25 + 0.2 * Math.sin(now / 160);
+  }
+  level += (want - level) * 0.3;
+  outLevel = level;
+  angle += dt * (SPIN[state] || 0.3) * (1 + level * 1.5);
+
+  // ── 反應爐 ──
+  const S = reactor.width, R = S / 2;
+  rc.setTransform(1, 0, 0, 1, 0, 0);
+  rc.clearRect(0, 0, S, S);
+  rc.translate(R, R);
+  rc.scale(R / 75, R / 75);
+  rc.lineCap = 'butt';
+
+  rc.save();                                  // 外圈刻度
+  rc.rotate(angle * 0.3);
+  for (let i = 0; i < 72; i++) {
+    const big = i % 6 === 0;
+    rc.rotate((Math.PI * 2) / 72);
+    rc.beginPath();
+    rc.moveTo(0, -70);
+    rc.lineTo(0, big ? -64 : -67);
+    rc.lineWidth = big ? 1.4 : 0.7;
+    rc.strokeStyle = rgba(big ? 0.75 : 0.35);
+    rc.stroke();
+  }
+  rc.restore();
+
+  rc.save(); rc.rotate(-angle);               // 三段弧
+  for (let i = 0; i < 3; i++) arc(58, i * 2.094, i * 2.094 + 1.5, 3, 0.8);
+  rc.restore();
+  rc.save(); rc.rotate(angle * 1.7);          // 細的雙弧
+  arc(50, 0, 2.4, 1.2, 0.55); arc(50, 3.14, 5.2, 1.2, 0.55);
+  rc.restore();
+  rc.save(); rc.rotate(-angle * 2.4);         // 內圈短弧
+  for (let i = 0; i < 6; i++) arc(41, i * 1.047, i * 1.047 + 0.55, 4, 0.3 + level * 0.5);
+  rc.restore();
+
+  rc.beginPath();                             // 會隨音量起伏的聲波環
+  for (let i = 0; i <= 64; i++) {
+    const a = (i / 64) * Math.PI * 2;
+    const bin = spectrum[(i % 32) + 2] / 255;
+    const wob = state === 'speaking' ? bin * 9 : level * 7 * (0.5 + 0.5 * Math.sin(a * 5 + now / 120));
+    const r = 31 + wob;
+    if (i === 0) rc.moveTo(Math.cos(a) * r, Math.sin(a) * r); else rc.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+  }
+  rc.closePath();
+  rc.lineWidth = 1.3;
+  rc.strokeStyle = rgba(0.85);
+  rc.stroke();
+
+  const coreR = 17 + level * 7 + Math.sin(now / 600) * 1.2;   // 核心
+  const g = rc.createRadialGradient(0, 0, 0, 0, 0, coreR * 1.9);
+  g.addColorStop(0, 'rgba(255,255,255,0.95)');
+  g.addColorStop(0.25, rgba(0.9));
+  g.addColorStop(0.6, rgba(0.25));
+  g.addColorStop(1, rgba(0));
+  rc.fillStyle = g;
+  rc.beginPath(); rc.arc(0, 0, coreR * 1.9, 0, Math.PI * 2); rc.fill();
+  arc(coreR, 0, Math.PI * 2, 1, 0.9);
+
+  // ── 底部波形 ──
+  history.push(level); history.shift();
+  const W = wave.width, H = wave.height, mid = H / 2, bw = W / history.length;
+  wc.clearRect(0, 0, W, H);
+  for (let i = 0; i < history.length; i++) {
+    const edge = Math.sin((i / (history.length - 1)) * Math.PI);
+    const h = Math.max(1 * dpr, history[i] * H * 0.9 * (0.35 + 0.65 * edge));
+    wc.fillStyle = rgba(0.25 + 0.6 * (i / history.length));
+    wc.fillRect(i * bw + bw * 0.2, mid - h / 2, bw * 0.6, h);
+  }
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
