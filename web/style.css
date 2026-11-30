@@ -15,7 +15,7 @@ body { font-family: "Bahnschrift", "Segoe UI", "Microsoft JhengHei UI", sans-ser
 
 /* 外框：切角的玻璃面板，上面疊細格線和掃描線 */
 #frame {
-  position: relative; height: 100%; display: grid; grid-template-columns: 150px 1fr; grid-template-rows: 1fr 26px;
+  position: relative; height: 100%; display: grid; grid-template-columns: 150px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 26px;
   padding: 10px 16px 6px 8px; column-gap: 10px;
   background:
     repeating-linear-gradient(0deg, rgba(255, 255, 255, .025) 0 1px, transparent 1px 3px),
@@ -42,9 +42,12 @@ body { font-family: "Bahnschrift", "Segoe UI", "Microsoft JhengHei UI", sans-ser
 #reactor { width: 150px; height: 150px; align-self: center; }
 #wave { grid-column: 1 / -1; width: 100%; height: 26px; }
 
-#panel { min-width: 0; display: flex; flex-direction: column; gap: 5px; padding-top: 4px; position: relative; }
+/* 面板分五列：標題、狀態、你說的話、回覆（吃掉剩下的高度）、標籤。回覆再長也只在自己那一列裡捲動，不會壓到標籤。 */
+#panel { min-width: 0; min-height: 0; display: grid; grid-template-rows: auto auto auto minmax(0, 1fr) auto; row-gap: 5px; padding-top: 4px; position: relative; }
 header { display: flex; justify-content: space-between; align-items: baseline; }
 #brand { font-size: 11px; letter-spacing: .42em; color: color-mix(in srgb, var(--tone) 80%, #fff); }
+#right { display: flex; align-items: center; gap: 8px; }
+#tag-tasks { padding: 0 5px; }
 #clock { font-family: Consolas, monospace; font-size: 11px; color: rgba(190, 230, 255, .55); }
 
 #status { display: flex; align-items: baseline; gap: 10px; }
@@ -53,11 +56,13 @@ header { display: flex; justify-content: space-between; align-items: baseline; }
 
 #user { font-size: 12px; color: rgba(160, 205, 230, .75); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 16px; }
 #user:not(:empty)::before { content: "▸ "; color: var(--tone); }
-#reply { flex: 1; min-height: 0; font-family: "Microsoft JhengHei UI", "Segoe UI", sans-serif; font-size: 14px; line-height: 1.5; color: #eaf8ff;
-  overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+#reply { min-height: 0; font-family: "Microsoft JhengHei UI", "Segoe UI", sans-serif; font-size: 13.5px; line-height: 1.45; color: #eaf8ff;
+  overflow: hidden; overflow-wrap: anywhere; }
+/* 字太多時只留最新的幾行，最上面一行淡出，看得出前面還有 */
+#reply.more { -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 1.2em); mask-image: linear-gradient(180deg, transparent 0, #000 1.2em); }
 
-footer { display: flex; gap: 6px; flex-wrap: nowrap; overflow: hidden; }
-.tag { font-family: Consolas, monospace; font-size: 9.5px; letter-spacing: .08em; padding: 2px 6px; white-space: nowrap;
+footer { display: flex; gap: 5px; flex-wrap: nowrap; overflow: hidden; padding-top: 2px; }
+.tag { font-family: Consolas, monospace; font-size: 9.5px; letter-spacing: .06em; padding: 2px 5px; white-space: nowrap;
   color: rgba(190, 235, 255, .8); border: 1px solid rgba(120, 210, 255, .28); background: rgba(80, 190, 255, .07); }
 .tag.on { color: var(--tone); border-color: color-mix(in srgb, var(--tone) 60%, transparent); }
 .tag.on::after { content: " ●"; animation: blink 1.6s steps(2) infinite; }

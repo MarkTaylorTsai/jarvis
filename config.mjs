@@ -14,7 +14,7 @@ export const DEFAULTS = {
   followUpSeconds: 8,                 // 說完之後繼續聽你接話的秒數，0 = 不接續
   // Edge 語音，照順序試，用第一個合成得出來的；全部失敗才用 Windows 內建語音。
   voices: ['zh-TW-YunJheNeural', 'zh-CN-YunjianNeural', 'zh-CN-YunxiNeural'],
-  voiceRate: '+6%',
+  voiceRate: '+33%',                  // 比原本的 +6% 快 1.25 倍
   voicePitch: '-8Hz',                 // 壓低一點比較沉穩
   robotEffect: true,                  // 加一層金屬感的機器人音效
   terms: ['Jarvis', 'Claude', 'Claude Code', 'GitHub'], // 給語音辨識參考的專有名詞

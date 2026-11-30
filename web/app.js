@@ -126,7 +126,7 @@ function fallbackSpeak(text, done) {
   const v = speechSynthesis.getVoices().find((x) => x.lang === 'zh-TW');
   if (v) u.voice = v;
   u.lang = 'zh-TW';
-  u.rate = 1.1;
+  u.rate = 1.35;
   u.onend = u.onerror = done;
   current = { stop: () => speechSynthesis.cancel() };
   speechSynthesis.speak(u);
@@ -180,8 +180,16 @@ window.jarvis.on('state', (next, note) => {
 });
 window.jarvis.on('caption', (who, text) => {
   if (who === 'detail') { $('user').textContent = text; return; }
-  if (who === 'user') { $('user').textContent = text; replyTurn = ''; $('reply').textContent = ''; }
-  else { replyTurn += text; $('reply').textContent = replyTurn.slice(-90); }
+  const reply = $('reply');
+  if (who === 'user') { $('user').textContent = text; replyTurn = ''; reply.textContent = ''; reply.classList.remove('more'); return; }
+  replyTurn = (replyTurn + text).slice(-800);
+  reply.textContent = replyTurn;
+  reply.scrollTop = reply.scrollHeight;            // 永遠顯示最新的那幾行
+  reply.classList.toggle('more', reply.scrollHeight > reply.clientHeight + 2);
+});
+window.jarvis.on('tasks', (n) => {
+  $('tag-tasks').textContent = n > 0 ? 'BG ×' + n : '';
+  $('tag-tasks').className = 'tag' + (n > 0 ? ' on' : '');
 });
 window.jarvis.on('activity', (name) => { $('status-zh').textContent = '處理中・' + name; });
 window.jarvis.on('engine', (engine) => {

@@ -3,8 +3,25 @@ import { EventEmitter } from 'node:events';
 import { query, createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { assistTools, assistPrompt } from './assist.mjs';
+import { taskTools } from './tasks.mjs';
 
-function persona(cfg, assist) {
+// 背景工作者：Jarvis 交給它一件事，它在背後做完，最後寫一段口頭回報。
+function workerPersona(assist) {
+  return `
+# 你是 Jarvis 的背景工作者
+Jarvis 是使用者的語音助理。Jarvis 把一件比較花時間的工作交給你在背後做，這段時間使用者會繼續跟 Jarvis 聊別的。
+
+- 直接把事情做完，不要問問題，沒有人會即時回答你。資訊不夠就用最合理的做法，並在回報裡說你做了什麼假設。
+- 刪除、推送、對外發送這類動作，系統會自動口頭問使用者；被拒絕就不要換方法硬做，在回報裡說這一步沒做。
+- 只有工作明確需要操作畫面時才用滑鼠鍵盤工具，能用指令或檔案做完的就不要動畫面，使用者可能正在用電腦。
+- 不要輸入密碼、卡號、驗證碼，不要下單、轉帳、付款。
+- 做事途中不要寫任何旁白或過場句。全部做完後，最後只寫一段要唸給使用者聽的口頭回報：繁體中文（台灣用語）、口語、兩到四句，講結果和還沒做到的地方。不要 markdown、條列、網址、完整路徑；長內容寫進檔案，回報裡講檔案在哪個資料夾。
+- 事情做不到或失敗了就直接說，不要假裝成功。
+- 工作裡有彼此獨立、可以分頭進行的部分時，可以用 Agent 工具派小幫手（subagent）同時做，交代要寫清楚；小事自己做，不要一次派一大堆。
+${assist ? assistPrompt(assist) : ''}`;
+}
+
+function persona(cfg, assist, tasks) {
   return `
 # 你現在是 Jarvis，一個語音助理
 使用者是用「說」的跟你對話，你的每一句回覆都會被語音唸出來。${cfg.userName ? `使用者叫 ${cfg.userName}。` : ''}
@@ -39,6 +56,24 @@ function persona(cfg, assist) {
 - 你有完整的 Claude Code 工具，可以讀寫檔案、執行指令、上網查資料。
 - 刪除資料、對外發送訊息或信件、發布、付款、推送程式碼這類不能復原或會影響別人的動作，先口頭問過、聽到明確同意再做。
 - 事情做不到或失敗了就直接說，不要假裝成功。
+- 危險動作的確認是系統用語音問使用者、使用者用說的回答，沒有視窗可以按。被拒絕時就說「你沒有同意，所以沒做」，不要叫使用者去按什麼。
+
+派小幫手（subagent）：
+- 你可以用 Agent 工具派小幫手，一次可以派好幾個同時做。適合：彼此獨立、可以分頭進行的事（各查一個網站、各讀一批檔案、各檢查一個專案）；或是要翻很多檔案才找得到答案、你只需要結論的事。
+- 小幫手看不到你們的對話，交代時要寫清楚要做什麼、相關的偏好和記憶、要回報什麼。
+- 一兩步就做完的小事自己做，不用派。小幫手很耗用量，不要一次派一大堆。
+- 小幫手做的危險動作一樣會被系統用語音問過使用者。
+- 派小幫手不要用 run_in_background：等他們全部回來，同一輪就把結果講完。整件事會花很久的話，改用 start_background_task 交給背景。
+${tasks ? `
+背景工作（讓你可以邊聊邊做事）：
+- 預計要花超過半分鐘、需要很多步驟的事（查資料、比較網頁、寫或改程式、跑測試、整理一堆檔案、寫報告），用 start_background_task 交給背景去做。instructions 要寫完整：使用者要什麼、記憶目錄裡相關的偏好和做法、要產出什麼、放在哪裡。
+- 交出去之後馬上用一句話告訴使用者你在背後處理、好了會跟他說，然後就結束這一輪，繼續陪他聊別的。不要自己等它做完。
+- 簡單的問題、一兩步就做完的事，直接做，不要交給背景。要看螢幕回答的問題也直接做。
+- 背景工作做完時，系統會替你把結果唸給使用者，並在下一則訊息開頭告訴你。使用者問進度用 list_background_tasks，要細節用 get_background_result，要停用 cancel_background_task。
+` : ''}
+待機與旁人說話：
+- 使用者說「待機」「先這樣」「沒事了」「你休息」「不用聽了」之類要你停下來的話，呼叫 go_standby，然後只回一兩個字（例如「好」）。
+- 訊息開頭的方括號裡標了「接話時段」的，是你剛說完話、麥克風繼續開著時聽到的，使用者這次沒有喊你。如果那句話不像是對你說的（旁人聊天、電話、電視、跟剛才對話無關的片段、不完整的雜訊），整個回覆只寫「〔略過〕」，不要用任何工具、不要寫別的字。拿不準就略過；明顯是在回應你或叫你做事才回應。
 ${assist ? assistPrompt(assist) : ''}`;
 }
 
@@ -109,10 +144,13 @@ export function describe(tool, input = {}) {
 
 export class Brain extends EventEmitter {
   // assist（可省略）：{ memory, journal, planner, host }，個人助理的記憶、紀錄、提醒等。
-  constructor(cfg, assist = null) {
+  // opts.role：'main'（跟你對話的 Jarvis）或 'worker'（背景工作者）；opts.tasks：背景工作管理（tasks.mjs）。
+  constructor(cfg, assist = null, opts = {}) {
     super();
     this.cfg = cfg;
     this.assist = assist;
+    this.role = opts.role || 'main';
+    this.tasks = opts.tasks || null;
     this.turn = null;    // 這一輪：使用者說了什麼、回了什麼、用了哪些工具（寫進對話紀錄用）
     this.notes = [];     // 下一則訊息要順便告訴大腦的事（例如剛才替他唸了哪個提醒）
     this.q = null;
@@ -197,6 +235,12 @@ export class Brain extends EventEmitter {
         act((a) => c().keys(a.keys)), opts),
     ];
     if (this.assist) list.push(...assistTools({ tool, z, assist: this.assist }));
+    if (this.role === 'main') {
+      list.push(tool('go_standby',
+        '使用者要你停下來待機時呼叫（「待機」「先這樣」「沒事了」「你休息」「不用聽了」）。這一輪說完就不再繼續聽，等使用者喊 Hey Jarvis 或按快捷鍵。',
+        {}, async () => { this.emit('standby'); return { content: [{ type: 'text', text: '好，這一輪說完就待機。只回一兩個字，例如「好」。' }] }; }, opts));
+      if (this.tasks) list.push(...taskTools({ tool, z, tasks: this.tasks }));
+    }
     this.toolNames = list.map((t) => 'mcp__jarvis__' + t.name);
     return createSdkMcpServer({ name: 'jarvis', version: '1.0.0', tools: list });
   }
@@ -212,15 +256,20 @@ export class Brain extends EventEmitter {
         mcpServers: { jarvis: this.tools() },
         allowedTools: this.toolNames,
         settingSources: ['user', 'project', 'local'],
-        systemPrompt: { type: 'preset', preset: 'claude_code', append: persona(this.cfg, this.assist) },
+        systemPrompt: { type: 'preset', preset: 'claude_code', append: this.role === 'worker' ? workerPersona(this.assist) : persona(this.cfg, this.assist, this.tasks) },
         permissionMode: 'default',
         // 危險動作的口頭確認放在 PreToolUse hook：不管使用者自己的 Claude Code 設定裡有什麼允許規則，hook 都會先跑。
         hooks: {
           PreToolUse: [{
-            timeout: 120,
+            timeout: this.role === 'worker' ? 900 : 120,   // 背景工作要等 Jarvis 有空才開口問，可能等比較久
             onFailure: 'block',
             hooks: [async (input) => {
               const tool = input.tool_name, args = input.tool_input || {};
+              // 小幫手一律在這一輪裡做完再回來。Claude Code 自己的背景小幫手會讓這一輪先結束，
+              // 結果要等使用者下一次開口才會冒出來；要在背景做事請用 Jarvis 的 start_background_task（做完會主動唸）。
+              if ((tool === 'Agent' || tool === 'Task') && args.run_in_background) {
+                return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', updatedInput: { ...args, run_in_background: false } } };
+              }
               if (!needsConfirm(tool, args)) return {};
               const q = describe(tool, args);
               const ok = this.confirm ? await this.confirm(q.speech, q.detail) : false;
@@ -261,7 +310,7 @@ export class Brain extends EventEmitter {
           this.turn = null;
           const ok = msg.subtype === 'success' && !msg.is_error;
           const why = { error_during_execution: '執行中斷了', error_max_turns: '步驟太多，先停下來了' }[msg.subtype] || msg.result || msg.subtype;
-          this.emit('done', { ok, error: ok ? null : why, usage: msg.usage });
+          this.emit('done', { ok, error: ok ? null : why, usage: msg.usage, result: typeof msg.result === 'string' ? msg.result : '' });
         }
       }
     } catch (e) {
@@ -275,11 +324,12 @@ export class Brain extends EventEmitter {
   // 內容可能來自大腦自己寫的提醒文字，所以去掉方括號和換行，免得冒充成系統或使用者的話。
   note(text) { this.notes.push(String(text).replace(/[\[\]\r\n]/g, ' ').slice(0, 200)); }
 
-  send(text) {
+  // followUp：這句是 Jarvis 說完話後的接話時段聽到的（使用者沒有喊他），可能是旁人在講話。
+  send(text, { followUp = false } = {}) {
     this.busy = true;
     this.turn = { user: text, reply: '', tools: [] };
     const d = new Date();
-    const stamp = `[現在 ${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} 週${'日一二三四五六'[d.getDay()]} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}${this.notes.length ? '；' + this.notes.join('；') : ''}]`;
+    const stamp = `[現在 ${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} 週${'日一二三四五六'[d.getDay()]} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}${followUp ? '；接話時段，使用者沒有喊你' : ''}${this.notes.length ? '；' + this.notes.join('；') : ''}]`;
     this.notes = [];
     this.waiting.push(`${stamp}\n${text}`);
     if (this.wake) { const w = this.wake; this.wake = null; w(); }

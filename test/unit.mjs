@@ -8,7 +8,8 @@ import { Memory } from '../memory.mjs';
 import { Journal } from '../journal.mjs';
 import { Planner, parseWhen } from '../planner.mjs';
 import { needsConfirm, describe } from '../brain.mjs';
-import { readAnswer } from '../answer.mjs';
+import { readAnswer, isStandby } from '../answer.mjs';
+import { Tasks, describeTask } from '../tasks.mjs';
 import { speakable, SentenceSplitter } from '../tts.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-unit-'));
@@ -204,6 +205,48 @@ t('口頭同意：只有明確的同意才算', () => {
     assert.notEqual(readAnswer(s), 'yes', s);
   }
 });
+
+t('待機指令：整句是待機的意思才算', () => {
+  for (const s of ['待機', '待機。', 'Jarvis 待機', 'Jarvis，你先待機吧', '好，待命', '你去休息吧', '先這樣', '沒事了', '好了沒事了，謝謝', '不用聽了', '安靜', 'OK 待機', '進入待機模式', '先這樣就好']) assert.equal(isStandby(s), true, s);
+  for (const s of ['把電腦設成待機', '待機時間是多久', '幫我查一下休息站', '沒事了嗎', '先這樣做好了', '', '好', '可以']) assert.equal(isStandby(s), false, s);
+});
+
+await (async () => {
+  // 假的背景工作者：照劇本發事件，不用真的大腦。
+  const { EventEmitter } = await import('node:events');
+  const workers = [];
+  const make = () => { const w = new EventEmitter(); w.start = () => {}; w.sent = []; w.send = (x) => w.sent.push(x); w.stopped = 0; w.stop = () => { w.stopped++; }; w.interrupted = 0; w.interrupt = async () => { w.interrupted++; }; workers.push(w); return w; };
+  const tasks = new Tasks({ makeWorker: make, max: 2, timeoutMinutes: 0.0005 });
+  const done = [];
+  tasks.on('finished', (x) => done.push(x));
+  const a = tasks.start('查天氣', '查明天台北天氣');
+  const b = tasks.start('整理檔案', '整理桌面');
+  assert.throws(() => tasks.start('第三件', 'x'), /2 件/);                   // 超過上限
+  assert.throws(() => tasks.start('空的', '  '));
+  assert.equal(workers[0].sent[0], '查明天台北天氣');
+  workers[0].emit('text', '途中的字');
+  workers[0].emit('done', { ok: true, result: '明天晴天，二十度。' });
+  workers[0].emit('done', { ok: true, result: '重複的不算' });
+  assert.equal(done.length, 1);
+  assert.equal(a.status, 'done');
+  assert.equal(a.result, '明天晴天，二十度。');
+  assert.equal(workers[0].stopped, 1);
+  assert.equal(await tasks.cancel(b.id), true);
+  assert.equal(b.status, 'cancelled');
+  assert.equal(workers[1].interrupted, 1);
+  workers[1].emit('done', { ok: true, result: '取消後才回來的' });          // 取消之後的結果不回報
+  assert.equal(done.length, 1);
+  const c = tasks.start('會逾時', '做很久');
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(c.status, 'failed');
+  assert.match(c.error, /分鐘/);
+  assert.equal(done.length, 2);
+  const d = tasks.start('會壞掉', 'x');
+  workers[3].emit('closed');
+  assert.equal(d.status, 'failed');
+  assert.match(describeTask(a), /#1「查天氣」完成/);
+  passed++; console.log('通過  背景工作：開始、完成、上限、取消、逾時、意外結束');
+})();
 
 t('要唸的文字：去掉符號、不會讓語音服務出錯；切句與重設', () => {
   assert.equal(speakable('**重點**：Q&A 的 a < b'), '重點 ：Q and A 的 a b');

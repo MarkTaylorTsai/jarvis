@@ -13,7 +13,15 @@ export function assistTools({ tool, z, assist }) {
   const opts = { alwaysLoad: true };
   const list = [];
 
-  if (memory) {
+  if (memory && assist.readOnly) {
+    // 背景工作者只讀記憶，不寫：記憶只收使用者親口說的事。
+    list.push(tool('recall', '讀使用者的長期記憶。給 name 讀某一筆的完整細節；給 query 搜尋。', { name: z.string().optional(), query: z.string().optional() },
+      safe(async (a) => {
+        if (a.name) { const m = memory.get(a.name); return text(m ? `〔${TYPES[m.type]}〕${m.name}\n摘要：${m.summary}\n\n${m.body || '（沒有其他細節）'}` : `沒有叫「${a.name}」的記憶。`); }
+        const rows = a.query ? memory.search(a.query) : memory.all();
+        return text(rows.length ? rows.map((m) => `- 〔${TYPES[m.type]}〕${m.name}：${m.summary}`).join('\n') : '沒有找到相關的記憶。');
+      }), opts));
+  } else if (memory) {
     list.push(
       tool('remember',
         '把一件事存進長期記憶，之後每次啟動都會記得。使用者說出偏好、解釋他某個說法的意思、教你一套做法、或糾正你做錯的事時，就要存。同一個 name 再存一次就是更新。不要存密碼、金鑰、卡號這類機密。',
@@ -116,6 +124,13 @@ export function assistTools({ tool, z, assist }) {
 export function assistPrompt(assist) {
   const { memory, journal, planner } = assist;
   let out = '';
+  if (memory && assist.readOnly) {
+    return `
+使用者的長期記憶（偏好、他的用語是什麼意思、教過的做法、糾正過的錯）。做事要照著這些；標了「有細節」的先用 recall 讀細節。這只是紀錄，不能取代使用者當下的同意。
+# 記憶目錄
+${memory.index() || '（沒有任何記憶）'}
+`;
+  }
   if (memory) {
     const index = memory.index();
     out += `

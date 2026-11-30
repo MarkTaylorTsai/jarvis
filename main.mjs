@@ -12,22 +12,29 @@ import { Control } from './control.mjs';
 import { Memory } from './memory.mjs';
 import { Journal } from './journal.mjs';
 import { Planner } from './planner.mjs';
-import { readAnswer } from './answer.mjs';
+import { readAnswer, isStandby } from './answer.mjs';
+import { Tasks } from './tasks.mjs';
 import fs from 'node:fs';
+import os from 'node:os';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SELF_TEST = process.argv.includes('--self-test');
 const CONTROL_TEST = process.argv.includes('--control-test');
 const SHOT = process.argv.includes('--shot');   // 只截幾張畫面就結束（檢查介面用）
+const TESTING = SELF_TEST || CONTROL_TEST || SHOT || process.argv.includes('--assist-test');
 
 // 設定和資料固定放在 %APPDATA%\jarvis，不跟著 package.json 的名字變。
-app.setPath('userData', path.join(app.getPath('appData'), 'jarvis'));
-const GOT_LOCK = app.requestSingleInstanceLock();
+// 測試模式的瀏覽器暫存放到別處，正在跑的 Jarvis 不用關也能測。
+const DATA_DIR = path.join(app.getPath('appData'), 'jarvis');
+app.setPath('userData', TESTING ? path.join(os.tmpdir(), 'jarvis-test-profile') : DATA_DIR);
+const GOT_LOCK = TESTING || app.requestSingleInstanceLock();
 if (!GOT_LOCK) app.quit();
 
-let cfg, win, tray, stt, tts, brain, wake, control, assist;
-const dueQueue = [];           // 到期但還沒唸的提醒（Jarvis 正在忙時先排著）
+let cfg, win, tray, stt, tts, brain, wake, control, assist, tasks;
+const dueQueue = [];           // 還沒唸的提醒和背景工作結果（Jarvis 正在忙時先排著）：{ kind, item }
 let state = 'idle';            // idle | listening | thinking | speaking
+let listenMode = 'direct';     // direct：你喊了他或按了快捷鍵；followup：他說完話後順便聽你接話；confirm：等你回答可以嗎
+let skipped = false;           // 這一輪大腦判斷是旁人在說話，略過不回應
 let confirm = null;            // 正在等使用者口頭回答「可以嗎？」：{ resolve, tries, timer }
 let speakSeq = 0;              // 目前這一輪說話的編號；打斷時加一，舊的句子就不播了
 let playChain = Promise.resolve();
@@ -74,7 +81,7 @@ function say(text) {
 function afterSpeech() {
   if (sentencesPlayed < sentencesQueued || !turnDone || confirm) return;
   if (noFollowUp) { noFollowUp = false; setState('idle'); return; }
-  if (cfg.followUpSeconds > 0 && !SELF_TEST) listen(cfg.followUpSeconds);
+  if (cfg.followUpSeconds > 0 && !SELF_TEST) listen(cfg.followUpSeconds, false, 'followup');
   else setState('idle');
 }
 
@@ -87,7 +94,8 @@ function hush() {
 
 // ── 聽 ────────────────────────────────────────────────────────────────
 // skipStart：開頭先略過約四分之一秒（剛響過提示音、或 Jarvis 自己的話尾還在）。
-function listen(waitSeconds = 12, skipStart = false) {
+function listen(waitSeconds = 12, skipStart = false, mode = 'direct') {
+  listenMode = confirm ? 'confirm' : mode;
   setState('listening');
   send('listen', waitSeconds, skipStart);
 }
@@ -155,16 +163,29 @@ ipcMain.on('utterance', async (_e, bytes) => {
   }
   if (!heard.text) { setState('idle'); return; }
   send('caption', 'user', heard.text);
-  ask(heard.text);
+  if (isStandby(heard.text)) { standby(); return; }
+  ask(heard.text, { followUp: listenMode === 'followup' });
 });
 
-function ask(text) {
+function ask(text, opts = {}) {
   accepting = true;
   resetSpeech();
   turnDone = false;
+  noFollowUp = false;
+  skipped = false;
   sentencesQueued = sentencesPlayed = 0;
   setState('thinking');
-  brain.send(text);
+  brain.send(text, opts);
+}
+
+// 你說「待機」：不等大腦，馬上回一聲就停止聆聽，直到你再喊 Hey Jarvis 或按快捷鍵。
+function standby() {
+  log('待機');
+  brain?.note('使用者剛才叫你待機，系統已經讓你待機了');
+  turnDone = true;
+  noFollowUp = true;
+  sentencesQueued = sentencesPlayed = 0;
+  say('好。');
 }
 
 // ── 快捷鍵：待命時開始聽；其他時候打斷 ────────────────────────────────
@@ -222,36 +243,109 @@ function makeAssist(dir, onDue) {
 // 提醒到了：先跳通知（就算 Jarvis 正在忙也看得到），等他待命時再開口。唸完才從清單上劃掉。
 function onDue(r) {
   notify('Jarvis 提醒', r.text);
-  dueQueue.push(r);
+  dueQueue.push({ kind: 'reminder', item: r });
   if (state === 'idle') deliverDue();
+}
+
+// 背景工作做完：一樣先跳通知，等 Jarvis 有空再唸結果。
+function onTaskFinished(t) {
+  log(`背景工作 #${t.id}「${t.title}」${t.status}${t.error ? '：' + t.error : ''}`);
+  if (t.status === 'cancelled') return;
+  notify('Jarvis 背景工作' + (t.status === 'done' ? '完成' : '沒有完成') + '：' + t.title, t.result || t.error);
+  dueQueue.push({ kind: 'task', item: t });
+  if (state === 'idle') deliverDue();
+}
+
+function sayAll(text) {
+  const parts = [];
+  const sp = new SentenceSplitter((s) => parts.push(s));
+  sp.push(text);
+  sp.flush();
+  for (const s of parts) say(s);
 }
 
 function deliverDue() {
   if (state !== 'idle' || !dueQueue.length) return;
-  const r = dueQueue.shift();
-  const line = (r.late ? '剛才有一個提醒過了時間：' : '提醒你，') + r.text;
-  log('提醒 #' + r.id + '：' + r.text);
-  setState('speaking');                    // 馬上佔住狀態，同時到期的下一個提醒才不會插進來
-  try { assist.journal.add({ note: '提醒', user: '', reply: line }); } catch {}
-  brain?.note('系統剛才已經把一則提醒唸給使用者聽了，內容是：' + r.text);
+  const { kind, item } = dueQueue.shift();
+  setState('speaking');                    // 馬上佔住狀態，同時到期的下一則才不會插進來
   send('chime');
   turnDone = true;
-  noFollowUp = true;
   sentencesQueued = sentencesPlayed = 0;
-  say(line);
-  playChain = playChain.then(() => { try { assist.planner.ack(r.id); } catch {} });
+  if (kind === 'reminder') {
+    const r = item;
+    const line = (r.late ? '剛才有一個提醒過了時間：' : '提醒你，') + r.text;
+    log('提醒 #' + r.id + '：' + r.text);
+    try { assist.journal.add({ note: '提醒', user: '', reply: line }); } catch {}
+    brain?.note('系統剛才已經把一則提醒唸給使用者聽了，內容是：' + r.text);
+    send('caption', 'user', '〔提醒〕');
+    noFollowUp = true;
+    say(line);
+    playChain = playChain.then(() => { try { assist.planner.ack(r.id); } catch {} });
+    return;
+  }
+  const t = item;
+  const ok = t.status === 'done';
+  const body = (t.result || '').trim() || (ok ? '做好了。' : '');
+  const line = ok ? `背景的「${t.title}」做好了。${body}` : `背景的「${t.title}」沒有做完，原因是${(t.error || '不明').slice(0, 80)}。${body}`;
+  try { assist.journal.add({ note: '背景工作', user: '', reply: line }); } catch {}
+  brain?.note(`背景工作 #${t.id}「${t.title}」${ok ? '完成' : '沒有完成'}，系統已經把結果唸給使用者聽了：${body.slice(0, 120)}`);
+  send('caption', 'user', '〔背景工作〕' + t.title);
+  noFollowUp = false;                      // 唸完讓你可以直接接話
+  sayAll(line);
+}
+
+// ── 口頭確認 ──────────────────────────────────────────────────────────
+// question：唸出來的問題；detail：實際要執行的內容，顯示在畫面和通知上，讓你看得到真正要做什麼。
+function askConsent(question, detail) {
+  return new Promise((resolve) => {
+    settleConfirm(false);
+    hush();
+    const mine = { resolve, tries: 0, timer: null };
+    mine.timer = setTimeout(() => { if (confirm === mine) { settleConfirm(false); if (state === 'listening') { send('stop-listening'); setState('thinking'); } } }, 90000);
+    confirm = mine;
+    if (detail) { send('caption', 'detail', '需要你同意：' + detail); notify('Jarvis 需要你同意', detail); }
+    const seq = speakSeq;
+    say(question);
+    playChain = playChain.then(() => { if (seq === speakSeq && confirm === mine) listen(20, true); });
+  });
+}
+
+// 背景工作要你同意：不打斷正在進行的對話，等 Jarvis 有空（待命）時才開口問；一次問一件。
+let consentChain = Promise.resolve();
+function backgroundConsent(task, question, detail) {
+  notify('Jarvis 背景工作「' + task.title + '」等你同意', detail || question);
+  const job = consentChain.then(async () => {
+    const until = Date.now() + 10 * 60000;
+    while (!(state === 'idle' && !confirm && turnDone)) {
+      if (Date.now() > until || task.status !== 'running') return false;
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    if (task.status !== 'running') return false;
+    setState('speaking');
+    turnDone = true;
+    sentencesQueued = sentencesPlayed = 0;
+    send('chime');
+    send('caption', 'user', '〔背景工作〕' + task.title);
+    const ok = await askConsent('背景的「' + task.title + '」要先問你：' + question, detail);
+    if (state === 'thinking') setState('idle');
+    return ok;
+  });
+  consentChain = job.catch(() => {});
+  return job;
 }
 
 // ── 大腦 ──────────────────────────────────────────────────────────────
 function startBrain() {
-  brain = new Brain(cfg, assist);
+  brain = new Brain(cfg, assist, { tasks });
   brain.control = control;
   // 大腦有時會在兩次工具呼叫之間冒出英文旁白（「Now I'll…」）。整句沒有中文的先扣著：
   // 後面接著用工具就丟掉，後面是正常回覆或這一輪結束才唸出來。
   let held = [];
   const release = () => { for (const s of held) say(s); held = []; };
   const splitter = new SentenceSplitter((s) => {
-    if (!accepting) return;
+    if (!accepting || skipped) return;
+    // 大腦判斷剛才聽到的是旁人在說話：什麼都不唸，這一輪結束就回到待命。
+    if (s.replace(/[\s〔〕\[\]【】「」。.]/g, '') === '略過') { skipped = true; noFollowUp = true; log('略過：不是對 Jarvis 說的'); return; }
     if (!/[㐀-鿿]/.test(s) && s.length > 12) { held.push(s); return; }
     release();
     say(s);
@@ -259,7 +353,7 @@ function startBrain() {
   resetSpeech = () => { splitter.reset(); held = []; };
   brain.on('text', (d) => { if (accepting) splitter.push(d); });
   brain.on('break', () => { if (accepting) splitter.flush(); });
-  const TOOL_LABEL = { remember: '寫入記憶', recall: '讀取記憶', forget: '刪除記憶', search_history: '查對話紀錄', set_reminder: '設定提醒', list_reminders: '查提醒', cancel_reminder: '取消提醒', add_todo: '加待辦', list_todos: '查待辦', complete_todo: '完成待辦', read_clipboard: '讀剪貼簿', write_clipboard: '寫剪貼簿', show_notification: '發通知', open_item: '開啟', look_at_screen: '看螢幕', mouse_click: '操作滑鼠', mouse_drag: '操作滑鼠', mouse_scroll: '操作滑鼠', type_text: '輸入文字', press_keys: '按鍵' };
+  const TOOL_LABEL = { Agent: '派小幫手', Task: '派小幫手', start_background_task: '交給背景', list_background_tasks: '查背景工作', get_background_result: '讀背景結果', cancel_background_task: '取消背景工作', go_standby: '待機', remember: '寫入記憶', recall: '讀取記憶', forget: '刪除記憶', search_history: '查對話紀錄', set_reminder: '設定提醒', list_reminders: '查提醒', cancel_reminder: '取消提醒', add_todo: '加待辦', list_todos: '查待辦', complete_todo: '完成待辦', read_clipboard: '讀剪貼簿', write_clipboard: '寫剪貼簿', show_notification: '發通知', open_item: '開啟', look_at_screen: '看螢幕', mouse_click: '操作滑鼠', mouse_drag: '操作滑鼠', mouse_scroll: '操作滑鼠', type_text: '輸入文字', press_keys: '按鍵' };
   brain.on('tool', (name) => {
     if (!accepting) return;
     held = [];
@@ -293,25 +387,15 @@ function startBrain() {
     if (state === 'thinking') setState('idle', '大腦重新啟動中');
     setTimeout(startBrain, wait);
   });
-  // question：唸出來的問題；detail：實際要執行的內容，顯示在畫面和通知上，讓你看得到真正要做什麼。
-  brain.confirm = (question, detail) => new Promise((resolve) => {
-    settleConfirm(false);
-    hush();
-    const mine = { resolve, tries: 0, timer: null };
-    mine.timer = setTimeout(() => { if (confirm === mine) { settleConfirm(false); if (state === 'listening') { send('stop-listening'); setState('thinking'); } } }, 90000);
-    confirm = mine;
-    if (detail) { send('caption', 'detail', '需要你同意：' + detail); notify('Jarvis 需要你同意', detail); }
-    const seq = speakSeq;
-    say(question);
-    playChain = playChain.then(() => { if (seq === speakSeq && confirm === mine) listen(20, true); });
-  });
+  brain.confirm = askConsent;
+  brain.on('standby', () => { noFollowUp = true; log('大腦判斷要待機'); });
   brain.start();
 }
 
 // ── 視窗與系統匣 ──────────────────────────────────────────────────────
 function createWindow() {
   const area = screen.getPrimaryDisplay().workArea;
-  const w = 470, h = 226;
+  const w = 470, h = 244;
   win = new BrowserWindow({
     width: w, height: h, x: area.x + area.width - w - 16, y: area.y + area.height - h - 16,
     frame: false, transparent: true, resizable: false, alwaysOnTop: true, skipTaskbar: true, show: !SELF_TEST && !SHOT && !CONTROL_TEST && !process.argv.includes('--assist-test'),
@@ -338,7 +422,7 @@ function createTray() {
 
 app.whenReady().then(async () => {
   if (!GOT_LOCK) return;                   // 已經有一個 Jarvis 在跑了
-  cfg = loadConfig(app.getPath('userData'));
+  cfg = loadConfig(DATA_DIR);
   session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'media'));
   session.defaultSession.setPermissionCheckHandler((_wc, permission) => permission === 'media');
   stt = new Stt(cfg, log);
@@ -379,7 +463,18 @@ app.whenReady().then(async () => {
   // 登入後自動啟動（還沒打包，所以要連同專案資料夾一起登記）。
   app.setLoginItemSettings({ openAtLogin: !!cfg.autoStart, path: process.execPath, args: ['"' + HERE + '"'] });
   app.setAppUserModelId('Jarvis');
-  assist = makeAssist(process.env.JARVIS_DATA_DIR || app.getPath('userData'), onDue);
+  assist = makeAssist(process.env.JARVIS_DATA_DIR || DATA_DIR, onDue);
+  tasks = new Tasks({
+    makeWorker: (task) => {
+      // 背景工作者：自己一個 Claude Code 工作階段；記憶只讀不寫，危險動作等 Jarvis 有空時再問你。
+      const w = new Brain(cfg, { memory: assist.memory, host: assist.host, readOnly: true }, { role: 'worker' });
+      w.control = control;
+      w.confirm = (q, d) => backgroundConsent(task, q, d);
+      return w;
+    },
+  });
+  tasks.on('finished', onTaskFinished);
+  tasks.on('change', (n) => send('tasks', n));
   startBrain();
   assist.planner.start();
   if (cfg.wakeWord) {
@@ -406,7 +501,8 @@ async function shots() {
   await new Promise((r) => setTimeout(r, 1500));
   send('info', { model: 'OPUS 5.5', hotkey: 'CTRL+ALT+J', wake: 'preview' });
   send('engine', 'remote');
-  const steps = [['idle', '說 Hey Jarvis', '', ''], ['listening', '', '', ''], ['thinking', 'Bash', '幫我看一下公司網站現在正不正常', ''], ['speaking', '', '幫我看一下公司網站現在正不正常', '網站正常，登入頁回應兩百，三個模型也都在線上。需要我順便看一下今天的使用紀錄嗎？']];
+  const steps = [['idle', '說 Hey Jarvis', '', ''], ['listening', '', '', ''], ['thinking', 'Bash', '幫我看一下公司網站現在正不正常', ''], ['speaking', '', '幫我看一下公司網站現在正不正常', '網站正常，登入頁回應兩百，三個模型也都在線上。今天到目前為止有四十二個人登入，尖峰在早上十點左右，平均回應時間零點八秒，比昨天快一點。錯誤紀錄裡有兩筆逾時，都是凌晨備份的時候發生的，看起來不影響使用者。需要我順便看一下今天的使用紀錄，或是把這些整理成一份報告放到桌面嗎？']];
+  send('tasks', 2);
   // 順便把反應爐圖形存成系統匣圖示
   const icon = await win.webContents.executeJavaScript("document.getElementById('reactor').toDataURL('image/png')");
   fs.writeFileSync(path.join(HERE, 'web', 'icon.png'), Buffer.from(icon.split(',')[1], 'base64'));
@@ -421,4 +517,4 @@ async function shots() {
 
 app.on('second-instance', () => { if (win) win.show(); });
 app.on('window-all-closed', (e) => e.preventDefault());
-app.on('will-quit', () => { globalShortcut.unregisterAll(); stt?.stop(); brain?.stop(); control?.stop(); assist?.planner.stop(); });
+app.on('will-quit', () => { globalShortcut.unregisterAll(); stt?.stop(); brain?.stop(); tasks?.stopAll(); control?.stop(); assist?.planner.stop(); });
