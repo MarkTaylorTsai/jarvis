@@ -8,6 +8,8 @@ export function speakable(text) {
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/https?:\/\/\S+/g, '網址')
     .replace(/[*_`#>|]+/g, ' ')
+    .replace(/&/g, ' and ')            // 語音服務吃的是 XML：& 和 < 會讓整句合成失敗
+    .replace(/[<>]/g, ' ')
     .replace(/^\s*[-•]\s+/gm, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -19,7 +21,10 @@ export class Tts {
     this.log = log;
     this.client = null;
     this.voices = cfg.voices?.length ? [...cfg.voices] : [cfg.voice];
-    this.at = 0;   // 目前用清單裡的第幾個語音；合成失敗就往後換
+    this.at = 0;   // 目前用清單裡的第幾個語音；連續失敗就往後換
+    this.fails = 0;
+    this.downUntil = 0;
+    this.queue = Promise.resolve();   // 一次只合成一句：多句同時用同一條連線，一句失敗會把其他句一起拖垮
   }
 
   get voice() { return this.voices[this.at] || null; }
@@ -52,21 +57,34 @@ export class Tts {
   }
 
   // 回傳 mp3 的 Buffer；清單裡的語音都合成不出來才回傳 null（畫面端會改用 Windows 內建語音）。
-  async synth(text) {
+  synth(text) {
+    const job = this.queue.then(() => this.synthNow(text));
+    this.queue = job.catch(() => null);
+    return job.catch(() => null);
+  }
+
+  async synthNow(text) {
     const clean = speakable(text);
     if (!clean) return null;
+    if (Date.now() < this.downUntil) return null;
     for (let tries = 0; tries < this.voices.length + 1 && this.voice; tries++) {
       const voice = this.voice;
       try {
-        return await this.once(voice, clean);
+        const buf = await this.once(voice, clean);
+        this.fails = 0;
+        return buf;
       } catch (e) {
         try { this.client?.close(); } catch {}
         this.client = null;
         // 這個語音失敗了：還有下一個就換過去（這次啟動期間不再回頭），已經是最後一個就再試一次。
+        this.fails++;
+        if (this.fails < 2 && tries === 0) continue;          // 偶發的失敗：同一個聲音再試一次
         if (this.voice === voice && this.at < this.voices.length - 1) {
           this.at++;
+          this.fails = 0;
           this.log('語音 ' + voice + ' 合成失敗，改用 ' + this.voice);
         } else if (this.voice === voice && tries > 0) {
+          this.downUntil = Date.now() + 60000;
           return null;
         }
       }
@@ -97,6 +115,8 @@ export class SentenceSplitter {
       if (s.trim()) this.onSentence(s.trim());
     }
   }
+
+  reset() { this.buf = ''; }
 
   flush() {
     const s = this.buf.trim();

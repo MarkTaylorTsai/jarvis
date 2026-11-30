@@ -132,14 +132,17 @@ function fallbackSpeak(text, done) {
   speechSynthesis.speak(u);
 }
 
-window.jarvis.on('play', async (id, b64, text) => {
+let minSeq = 0;   // 這個編號以前的句子都被打斷了，不要再播
+window.jarvis.on('play', async (id, b64, text, seq = 0) => {
   let finished = false;
   const done = () => { if (finished) return; finished = true; current = null; window.jarvis.send('played', id); };
+  if (seq < minSeq) { done(); return; }
   if (!b64) { fallbackSpeak(text, done); return; }
   try {
     const ac = outReady();
     const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
     const buf = await ac.decodeAudioData(bytes.buffer);
+    if (seq < minSeq) { done(); return; }      // 解碼期間被打斷了
     const src = ac.createBufferSource();
     src.buffer = buf;
     src.connect(voiceIn);
@@ -151,7 +154,7 @@ window.jarvis.on('play', async (id, b64, text) => {
   }
 });
 
-window.jarvis.on('hush', () => { if (current) current.stop(); });
+window.jarvis.on('hush', (seq) => { if (seq) minSeq = seq; if (current) current.stop(); });
 
 window.jarvis.on('chime', () => {   // 被喚醒時的兩聲短音
   const ac = outReady();
@@ -176,6 +179,7 @@ window.jarvis.on('state', (next, note) => {
   $('status-zh').textContent = note ? zh + '・' + note : zh;
 });
 window.jarvis.on('caption', (who, text) => {
+  if (who === 'detail') { $('user').textContent = text; return; }
   if (who === 'user') { $('user').textContent = text; replyTurn = ''; $('reply').textContent = ''; }
   else { replyTurn += text; $('reply').textContent = replyTurn.slice(-90); }
 });

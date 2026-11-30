@@ -16,7 +16,8 @@ export async function captureScreens(which = 'cursor') {
     const scale = Math.min(1, MAX_WIDTH / (d.size.width * d.scaleFactor));
     const size = { width: Math.round(d.size.width * d.scaleFactor * scale), height: Math.round(d.size.height * d.scaleFactor * scale) };
     const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: size });
-    const src = sources.find((s) => String(s.display_id) === String(d.id)) || sources[displays.indexOf(d)] || sources[0];
+    // 只有一個螢幕時不會認錯；多螢幕一定要對得上 display_id，對不上就失敗，不要拿別個螢幕的圖來點。
+    const src = sources.find((s) => String(s.display_id) === String(d.id)) || (displays.length === 1 ? sources[0] : null);
     if (!src || src.thumbnail.isEmpty()) continue;
     shots.push({
       index: displays.indexOf(d) + 1,

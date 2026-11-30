@@ -1,0 +1,223 @@
+// 單元測試（npm run unittest）：記憶、對話紀錄、提醒待辦、危險動作判斷、口頭同意判斷。
+// 不需要 Electron、麥克風或網路。
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Memory } from '../memory.mjs';
+import { Journal } from '../journal.mjs';
+import { Planner, parseWhen } from '../planner.mjs';
+import { needsConfirm, describe } from '../brain.mjs';
+import { readAnswer } from '../answer.mjs';
+import { speakable, SentenceSplitter } from '../tts.mjs';
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-unit-'));
+let passed = 0;
+const t = (name, fn) => { fn(); passed++; console.log('通過  ' + name); };
+
+t('記憶：存、讀、更新、搜尋、刪除', () => {
+  const m = new Memory(path.join(dir, 'memory'));
+  assert.equal(m.index(), '');
+  assert.equal(m.save({ name: '報告位置', type: 'preference', summary: '報告都存到桌面的「報告」資料夾', body: '' }).created, true);
+  assert.equal(m.save({ name: '部署的意思', type: 'meaning', summary: '「部署」是指推到 deploy 分支', body: '步驟一\n步驟二' }).created, true);
+  assert.equal(m.save({ name: '報告位置', type: 'preference', summary: '報告改存到 D 槽', body: '' }).created, false);
+  assert.equal(m.all().length, 2);
+  assert.equal(m.get('報告位置').summary, '報告改存到 D 槽');
+  assert.equal(m.get('部署').name, '部署的意思');          // 讀取時名稱只對上一部分也找得到
+  assert.match(m.index(), /〔用語〕部署的意思：.*（有細節）/);
+  assert.equal(m.search('deploy').length, 1);
+  assert.equal(m.search('').length, 0);
+  assert.equal(new Memory(path.join(dir, 'memory')).all().length, 2);   // 重新開一個（模擬重啟）還在
+});
+
+t('記憶：刪除只認完全相同的名稱，不會刪錯', () => {
+  const m = new Memory(path.join(dir, 'memory'));
+  assert.equal(m.remove('部署'), null);                     // 只對上一部分：不刪
+  assert.equal(m.remove(''), null);
+  assert.equal(m.remove('。'), null);
+  assert.equal(m.remove('沒有這筆'), null);
+  assert.equal(m.all().length, 2);
+  assert.equal(m.remove('報告位置'), '報告位置');           // 回傳真正刪掉的名稱
+  assert.equal(m.all().length, 1);
+  // 使用者手動改了檔名：照樣找得到、刪得掉
+  fs.renameSync(path.join(dir, 'memory', '部署的意思.md'), path.join(dir, 'memory', '改過檔名.md'));
+  assert.equal(m.remove('部署的意思'), '部署的意思');
+  assert.equal(m.all().length, 0);
+});
+
+t('記憶：奇怪的名稱和內容不會壞掉', () => {
+  const m = new Memory(path.join(dir, 'memory2'));
+  m.save({ name: 'a/b\\c:d*e?"<>|', type: 'nonsense', summary: '多\n行\n摘要', body: '---\nname: 假的\n---\n內文' });
+  const got = m.all()[0];
+  assert.equal(got.type, 'fact');
+  assert.equal(got.summary, '多 行 摘要');
+  assert.match(got.body, /內文/);
+  m.save({ name: '../../outside', type: 'fact', summary: 'x' });
+  assert.equal(fs.readdirSync(path.join(dir, 'memory2')).length, 2);      // 沒有跑到資料夾外面
+  assert.throws(() => m.save({ name: '', type: 'fact', summary: 'x' }));
+  assert.throws(() => m.save({ name: '..', type: 'fact', summary: 'x' }));
+  assert.throws(() => m.save({ name: 'x', type: 'fact', summary: '  ' }));
+});
+
+t('對話紀錄：寫入、最近幾輪、搜尋', () => {
+  const j = new Journal(path.join(dir, 'journal'));
+  j.add({ user: '幫我查天氣', reply: '今天晴天', tools: ['WebSearch', 'WebSearch'] });
+  j.add({ user: '把報告寄給老闆', reply: '寄出去了', tools: [] });
+  assert.equal(j.recent(10).length, 2);
+  assert.deepEqual(j.recent(10)[0].tools, ['WebSearch']);
+  assert.equal(j.search('報告').length, 1);
+  assert.equal(j.search('').length, 2);
+  assert.match(Journal.format(j.recent(1)), /使用者：把報告寄給老闆/);
+});
+
+t('對話紀錄：過期的檔案會清掉，別的檔案不動', () => {
+  const d = path.join(dir, 'journal3');
+  fs.mkdirSync(d);
+  fs.writeFileSync(path.join(d, '2020-01-01.jsonl'), '{"user":"舊的"}\n');
+  fs.writeFileSync(path.join(d, 'notes.txt'), '不是紀錄檔，不能刪');
+  new Journal(d, 60);
+  assert.deepEqual(fs.readdirSync(d), ['notes.txt']);
+});
+
+t('時間解析', () => {
+  const now = new Date(2026, 11, 1, 10, 0, 0).getTime();
+  assert.equal(parseWhen('15:30', now), new Date(2026, 11, 1, 15, 30).getTime());
+  assert.equal(parseWhen('09:00', now), new Date(2026, 11, 2, 9, 0).getTime());      // 已過 → 明天
+  assert.equal(parseWhen('2026-12-05 08:05', now), new Date(2026, 11, 5, 8, 5).getTime());
+  assert.ok(Number.isNaN(parseWhen('明天下午', now)));
+});
+
+t('提醒：到期、重複、取消', () => {
+  const fired = [];
+  const p = new Planner(path.join(dir, 'planner'), (r) => fired.push(r));
+  const now = Date.now();
+  const once = p.addReminder({ text: '喝水', at: now + 1000 });
+  const daily = p.addReminder({ text: '站起來', at: now + 1000, repeat: 'daily' });
+  const later = p.addReminder({ text: '開會', at: now + 3600000 });
+  assert.throws(() => p.addReminder({ text: '過去', at: now - 3600000 }));
+  assert.throws(() => p.addReminder({ text: '', at: now + 1000 }));
+  assert.throws(() => p.addReminder({ text: 'x', at: NaN }));
+  assert.equal(p.tick(now).length, 0);
+  assert.equal(p.tick(now + 2000).length, 2);
+  assert.deepEqual(fired.map((r) => r.text).sort(), ['喝水', '站起來']);
+  assert.equal(p.tick(now + 3000).length, 0);                                           // 不會重複觸發
+  const left = p.reminders();
+  assert.deepEqual(left.map((r) => r.id).sort(), [daily.id, later.id].sort());
+  assert.ok(left.find((r) => r.id === daily.id).at > now + 80000000);                   // 重複的排到明天
+  assert.equal(p.cancelReminder(later.id), true);
+  assert.equal(p.cancelReminder(999), false);
+  assert.equal(once.id + 1, daily.id);
+  assert.equal(p.addReminder({ text: '第一行\n第二行 ' + 'x'.repeat(500), at: now + 5000 }).text.length, 200);   // 壓成一行並限制長度
+});
+
+t('提醒：唸完才劃掉；還沒唸就關掉，重啟後會補唸', () => {
+  const d = path.join(dir, 'planner5');
+  const fired = [];
+  const p = new Planner(d, (r) => fired.push(r));
+  const now = Date.now();
+  const a = p.addReminder({ text: '吃藥', at: now + 1000 });
+  p.addReminder({ text: '打電話', at: now + 1000 });
+  p.tick(now + 2000);
+  assert.equal(fired.length, 2);
+  p.ack(a.id);                                             // 只有「吃藥」真的唸了
+  const again = [];
+  const p2 = new Planner(d, (r) => again.push(r));
+  p2.start();
+  p2.stop();
+  assert.deepEqual(again.map((r) => r.text), ['打電話']);
+  assert.equal(again[0].late, true);
+});
+
+t('提醒：關機期間過期的，開機後補唸並標成遲到', () => {
+  const d = path.join(dir, 'planner2');
+  const p = new Planner(d);
+  p.addReminder({ text: '吃藥', at: Date.now() + 500 });
+  const fired = [];
+  const p2 = new Planner(d, (r) => fired.push(r));
+  p2.tick(Date.now() + 600000);
+  assert.equal(fired.length, 1);
+  assert.equal(fired[0].late, true);
+});
+
+t('提醒：平日重複會跳過週末', () => {
+  const p = new Planner(path.join(dir, 'planner3'), () => {});
+  const fri = new Date(2099, 0, 2, 9, 0).getTime();   // 2099-01-02 是星期五
+  assert.equal(new Date(fri).getDay(), 5);
+  const r = p.addReminder({ text: '站會', at: fri, repeat: 'weekdays' });
+  p.tick(fri + 1000);
+  assert.equal(new Date(p.reminders().find((x) => x.id === r.id).at).getDay(), 1);
+});
+
+t('待辦：加、列、完成', () => {
+  const p = new Planner(path.join(dir, 'planner4'));
+  const a = p.addTodo('買牛奶');
+  p.addTodo('回信');
+  assert.equal(p.todos().length, 2);
+  assert.equal(p.completeTodo(a.id).text, '買牛奶');
+  assert.equal(p.completeTodo(a.id), null);
+  assert.equal(p.todos().length, 1);
+  assert.equal(p.todos(true).length, 2);
+});
+
+t('危險指令判斷：該問的要問，無害的不要誤擋', () => {
+  const risky = [
+    'rm -rf build', 'Remove-Item a.txt', 'cd x && del a.txt', 'cmd /c del a.txt', 'git push origin main', 'git reset --hard HEAD~1',
+    'ssh me@box ls', 'scp a b:', 'format D:', 'shutdown /s /t 0', 'taskkill /im node.exe /f', 'Stop-Process -Name node',
+    'curl -X POST https://x.test/api', 'curl https://x.test -d a=1', 'Invoke-RestMethod https://x.test -Method Post', 'gh pr merge 3', 'npm publish', 'reg delete HKCU\\X',
+    // 審查時找到的繞過寫法
+    'bash -c "rm -rf ~/Documents"', 'cmd /c "del /q x"', '/usr/bin/rm -rf x', 'ri -Recurse x', 'find . -name x -delete', 'git -C repo push', 'git.exe push',
+    'iwr https://x.test -Method Post', 'curl --json {} https://x.test', 'curl https://x.test -d@f', 'pkill node', 'git checkout -- .',
+    'node -e "fs.rmSync(1)"', 'powershell -enc AAAA',
+    // 敏感位置
+    'echo hi > ~/.claude/settings.json', 'Set-Content C:\\Users\\me\\AppData\\Roaming\\jarvis\\config.json x', 'cat ~/.ssh/id_ed25519',
+  ];
+  const safe = [
+    'Get-ChildItem | Format-Table', 'Get-Process | Format-List', 'ls rm.txt', 'echo format', 'git status', 'git log --oneline',
+    'npm run delete-cache', 'Get-Content notes.txt', 'curl https://example.com', 'type killers.txt', 'node build.js --format esm',
+    'git commit -m fix', 'npm test', 'dir', 'python script.py',
+  ];
+  for (const c of risky) assert.equal(needsConfirm('PowerShell', { command: c }), true, '應該要問：' + c);
+  for (const c of safe) assert.equal(needsConfirm('Bash', { command: c }), false, '不該擋：' + c);
+});
+
+t('危險動作判斷：MCP 工具和檔案寫入', () => {
+  assert.equal(needsConfirm('mcp__gmail__send_email', {}), true);
+  assert.equal(needsConfirm('mcp__gmail__search_threads', {}), false);
+  assert.equal(needsConfirm('mcp__desktop__start_process', {}), true);       // 不認得的 MCP 工具一律先問
+  assert.equal(needsConfirm('mcp__db__execute_sql', {}), true);
+  assert.equal(needsConfirm('mcp__files__list_directory', {}), false);
+  assert.equal(needsConfirm('mcp__jarvis__mouse_click', {}), false);
+  assert.equal(needsConfirm('Read', {}), false);
+  assert.equal(needsConfirm('Write', { file_path: 'C:\\Users\\me\\.claude\\settings.json' }), true);
+  assert.equal(needsConfirm('Edit', { file_path: 'C:\\Users\\me\\AppData\\Roaming\\jarvis\\memory\\a.md' }), true);
+  assert.equal(needsConfirm('Write', { file_path: 'C:\\Users\\me\\Desktop\\report.md' }), false);
+  // 問題裡講的是真正比對到的動作，完整指令放在 detail（不是只照大腦自己寫的說明）
+  const q = describe('PowerShell', { command: 'Remove-Item -Recurse C:\\data', description: '清理暫存檔' });
+  assert.match(q.speech, /Remove-Item/);
+  assert.match(q.detail, /C:\\data/);
+});
+
+t('口頭同意：只有明確的同意才算', () => {
+  for (const s of ['好', '好的。', '可以', '可以！', '對', '是的', '確定', 'OK', 'Okay.', 'yes', '沒問題', '好，可以']) assert.equal(readAnswer(s), 'yes', s);
+  for (const s of ['不要', '不行', '不可以', '先不要', '別', '取消', '算了', 'no', '不']) assert.equal(readAnswer(s), 'no', s);
+  for (const s of ['好，等一下', '可以先等一下嗎？', '是哪一個檔案？', '確定嗎？', '嗯', 'ok not now', 'Okay wait', '可以嗎', '', '   ', '幫我開音樂', '好像不太對']) {
+    assert.notEqual(readAnswer(s), 'yes', s);
+  }
+});
+
+t('要唸的文字：去掉符號、不會讓語音服務出錯；切句與重設', () => {
+  assert.equal(speakable('**重點**：Q&A 的 a < b'), '重點 ：Q and A 的 a b');
+  assert.equal(speakable('看 https://example.com/x?y=1 這裡'), '看 網址 這裡');
+  const out = [];
+  const s = new SentenceSplitter((x) => out.push(x));
+  s.push('第一句。第二');
+  assert.deepEqual(out, ['第一句。']);
+  s.reset();                                               // 被打斷：沒唸完的半句丟掉
+  s.push('新的一句！');
+  s.flush();
+  assert.deepEqual(out, ['第一句。', '新的一句！']);
+});
+
+fs.rmSync(dir, { recursive: true, force: true });
+console.log(`單元測試 ${passed} 項全部通過`);
+process.exit(0);

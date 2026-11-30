@@ -49,16 +49,22 @@ export class Stt {
     if (!d.enabled) return false;
     try {
       if (!d.host) return false;
+      // host 會直接交給 ssh，tokenFile 會放進遠端指令：只接受單純的主機名稱和檔案路徑。
+      if (!/^[A-Za-z0-9_][A-Za-z0-9_.@-]*$/.test(d.host) || (d.tokenFile && !/^[A-Za-z0-9_.\/ -]+$/.test(d.tokenFile))) {
+        if (!this.warned) { this.warned = true; this.log('remoteAsr 的 host 或 tokenFile 格式不對，改用本機辨識'); }
+        return false;
+      }
       if (!this.token && d.tokenFile) {
         this.token = await new Promise((resolve, reject) => {
-          execFile('ssh', [...this.sshArgs(), d.host, `cat ${d.tokenFile}`], { timeout: 12000, windowsHide: true },
+          execFile('ssh', [...this.sshArgs(), '--', d.host, `cat '${d.tokenFile}'`], { timeout: 12000, windowsHide: true },
             (err, out) => (err ? reject(err) : resolve(out.trim())));
         });
       }
       if (!this.tunnel) {
         const t = spawn('ssh', [...this.sshArgs(), '-N', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=15',
-          '-L', `127.0.0.1:${d.localPort}:127.0.0.1:${d.remotePort}`, d.host], { stdio: 'ignore', windowsHide: true });
+          '-L', `127.0.0.1:${Number(d.localPort)}:127.0.0.1:${Number(d.remotePort)}`, '--', d.host], { stdio: 'ignore', windowsHide: true });
         this.tunnel = t;
+        t.once('error', () => { if (this.tunnel === t) { this.tunnel = null; this.remoteReady = false; } });
         t.once('exit', () => { if (this.tunnel === t) { this.tunnel = null; this.remoteReady = false; } });
       }
       for (let i = 0; i < 10 && !(await portOpen(d.localPort)); i++) await new Promise((r) => setTimeout(r, 300));

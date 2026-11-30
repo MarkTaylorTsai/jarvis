@@ -7,7 +7,9 @@
     "start": "electron .",
     "selftest": "electron . --self-test",
     "controltest": "electron . --control-test",
-    "setup": "node scripts/setup.mjs"
+    "setup": "node scripts/setup.mjs",
+    "assisttest": "electron . --assist-test",
+    "unittest": "node test/unit.mjs"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.332",

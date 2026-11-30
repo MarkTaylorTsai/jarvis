@@ -7,7 +7,7 @@ export const DEFAULTS = {
   userName: '',                       // Jarvis 怎麼稱呼你，留空就不特別稱呼
   hotkey: 'Control+Alt+J',            // 按一下開始聽；Jarvis 說話或做事時按一下會打斷他
   model: 'claude-opus-5-5',           // 大腦用的模型（走 Claude 訂閱用量）
-  autoStart: true,                    // 登入 Windows 後自動啟動
+  autoStart: false,                   // 設成 true：登入 Windows 後自動啟動
   cwd: os.homedir(),                  // Jarvis 做事的資料夾
   wakeWord: true,                     // 待命時聽「Hey Jarvis」（在這台電腦上判斷，聲音不外送）
   wakeThreshold: 0.5,                 // 0 到 1，越高越不容易誤觸發、也越不容易叫醒
