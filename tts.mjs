@@ -58,10 +58,14 @@ export class Tts {
 
   // 回傳 mp3 的 Buffer；清單裡的語音都合成不出來才回傳 null（畫面端會改用 Windows 內建語音）。
   synth(text) {
-    const job = this.queue.then(() => this.synthNow(text));
+    const gen = this.gen || 0;
+    // 被打斷之後（cancel），還在排隊、沒開始合成的句子直接跳過，新的話才不用等它們。
+    const job = this.queue.then(() => (gen === (this.gen || 0) ? this.synthNow(text) : null));
     this.queue = job.catch(() => null);
     return job.catch(() => null);
   }
+
+  cancel() { this.gen = (this.gen || 0) + 1; }
 
   async synthNow(text) {
     const clean = speakable(text);

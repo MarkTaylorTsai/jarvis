@@ -23,7 +23,7 @@ export async function assistTest({ cfg, Brain, log, makeAssist }) {
       notify: async (title, body) => { notes.push(title + '｜' + body); },
       open: async (target) => { opened.push(target); return '已打開。'; },
     });
-    const brain = new Brain({ ...cfg, cwd: work, userName: '' }, assist, { tasks });
+    const brain = new Brain({ ...cfg, cwd: work, userName: '', confirm: 'ask' }, assist, { tasks });   // 這裡要測口頭確認，所以固定用 ask
     brain.on('error', (e) => log('大腦錯誤 ' + e.message));
     brain.start();
     return { assist, brain };

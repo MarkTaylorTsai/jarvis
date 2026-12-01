@@ -1,7 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
-const IN = ['state', 'listen', 'stop-listening', 'play', 'hush', 'caption', 'activity', 'engine', 'info', 'chime', 'tasks'];
-const OUT = ['utterance', 'silence', 'played', 'audio'];
+const IN = ['state', 'listen', 'stop-listening', 'play', 'hush', 'caption', 'activity', 'engine', 'info', 'chime', 'tasks', 'barge'];
+const OUT = ['utterance', 'silence', 'played', 'audio', 'barge-utterance'];
 
 contextBridge.exposeInMainWorld('jarvis', {
   on: (channel, fn) => { if (IN.includes(channel)) ipcRenderer.on(channel, (_e, ...args) => fn(...args)); },

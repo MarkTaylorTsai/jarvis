@@ -1,5 +1,5 @@
 // Jarvis 主程式：系統匣、快捷鍵、聽 → 辨識 → 大腦 → 語音回報 的流程控制。
-import { app, BrowserWindow, Tray, Menu, Notification, clipboard, globalShortcut, ipcMain, nativeImage, screen, session, shell } from 'electron';
+import { app, BrowserWindow, Tray, Menu, Notification, clipboard, globalShortcut, ipcMain, nativeImage, powerMonitor, screen, session, shell } from 'electron';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from './config.mjs';
@@ -14,14 +14,18 @@ import { Journal } from './journal.mjs';
 import { Planner } from './planner.mjs';
 import { readAnswer, isStandby } from './answer.mjs';
 import { Tasks } from './tasks.mjs';
+import { Judge, isEcho } from './judge.mjs';
+import { Observer } from './observer.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
+import { EventEmitter } from 'node:events';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SELF_TEST = process.argv.includes('--self-test');
 const CONTROL_TEST = process.argv.includes('--control-test');
 const SHOT = process.argv.includes('--shot');   // 只截幾張畫面就結束（檢查介面用）
-const TESTING = SELF_TEST || CONTROL_TEST || SHOT || process.argv.includes('--assist-test');
+const BARGE_TEST = process.argv.includes('--barge-test');   // 用合成語音測插話流程（npm run bargetest）
+const TESTING = SELF_TEST || CONTROL_TEST || SHOT || BARGE_TEST || process.argv.includes('--assist-test');
 
 // 設定和資料固定放在 %APPDATA%\jarvis，不跟著 package.json 的名字變。
 // 測試模式的瀏覽器暫存放到別處，正在跑的 Jarvis 不用關也能測。
@@ -30,7 +34,7 @@ app.setPath('userData', TESTING ? path.join(os.tmpdir(), 'jarvis-test-profile') 
 const GOT_LOCK = TESTING || app.requestSingleInstanceLock();
 if (!GOT_LOCK) app.quit();
 
-let cfg, win, tray, stt, tts, brain, wake, control, assist, tasks;
+let cfg, win, tray, stt, tts, brain, wake, control, assist, tasks, observer;
 const dueQueue = [];           // 還沒唸的提醒和背景工作結果（Jarvis 正在忙時先排著）：{ kind, item }
 let state = 'idle';            // idle | listening | thinking | speaking
 let listenMode = 'direct';     // direct：你喊了他或按了快捷鍵；followup：他說完話後順便聽你接話；confirm：等你回答可以嗎
@@ -44,6 +48,7 @@ let noFollowUp = false;        // 唸提醒時不要接著開麥克風
 let resetSpeech = () => {};    // 清掉還沒唸的半句話（startBrain 設定）
 let brainFails = 0;            // 大腦連續啟動失敗的次數
 
+const probe = new EventEmitter();   // 給測試看流程走到哪裡，平常沒有人聽
 const log = (...a) => console.log(new Date().toLocaleTimeString('zh-TW', { hour12: false }), ...a);
 const send = (channel, ...args) => { if (win && !win.isDestroyed()) win.webContents.send(channel, ...args); };
 
@@ -52,6 +57,28 @@ function setState(next, note) {
   send('state', next, note || '');
   if (tray) tray.setToolTip('Jarvis：' + { idle: '待命', listening: '聆聽中', thinking: '處理中', speaking: '說話中' }[next]);
   if (next === 'idle' && dueQueue.length) setImmediate(deliverDue);
+  updateBarge();
+}
+
+// ── 插話：他在處理或說話時麥克風照樣開著，聽到的話交給小模型判斷要怎麼辦 ──────────
+let judge = null;
+let bargeOn = false;
+let doing = '';                // 他現在在做什麼（顯示在畫面上的那個標籤）
+let lastUser = '';             // 你上一句交代他的話
+let spoken = [];               // 最近唸出去的句子：{ at, text }，用來認出喇叭的回音
+let standbyWanted = false;     // 這一輪你叫他待機了
+let lastOverheardTurn = false; // 上一輪是在處理「忙的時候聽到的話」
+let overheard = [];            // 他忙的時候聽到、還沒交給大腦的每一句話：{ text, verdict }（判斷員說不理的也留著）
+
+const bargeWanted = () => !!judge && (state === 'thinking' || state === 'speaking') && !confirm;
+function updateBarge() {
+  const want = bargeWanted();
+  if (want !== bargeOn) { bargeOn = want; if (!BARGE_TEST) send('barge', want); }   // 測試時不開真的麥克風
+}
+function recentSpoken() {
+  const cut = Date.now() - 30000;
+  spoken = spoken.filter((s) => s.at > cut);
+  return spoken.map((s) => s.text).join('');
 }
 
 // ── 說話 ──────────────────────────────────────────────────────────────
@@ -65,6 +92,8 @@ function say(text) {
     if (seq !== speakSeq) return;
     if (state !== 'listening') setState('speaking');
     send('caption', 'jarvis', text);
+    spoken.push({ at: Date.now() + 15000, text });
+    probe.emit('said', text);   // 唸完之後的回音也要認得，所以多算一點時間
     await new Promise((resolve) => {
       const id = `${seq}-${sentencesQueued}-${Math.random()}`;
       const done = (_e, got) => { if (got === id) { ipcMain.off('played', done); clearTimeout(timer); resolve(); } };
@@ -80,6 +109,7 @@ function say(text) {
 
 function afterSpeech() {
   if (sentencesPlayed < sentencesQueued || !turnDone || confirm) return;
+  if (runLater()) return;
   if (noFollowUp) { noFollowUp = false; setState('idle'); return; }
   if (cfg.followUpSeconds > 0 && !SELF_TEST) listen(cfg.followUpSeconds, false, 'followup');
   else setState('idle');
@@ -87,6 +117,7 @@ function afterSpeech() {
 
 function hush() {
   speakSeq++;
+  tts.cancel();
   sentencesQueued = sentencesPlayed = 0;
   resetSpeech();
   send('hush', speakSeq);
@@ -105,6 +136,87 @@ ipcMain.on('audio', (_e, bytes) => {
   if (!wake || state !== 'idle') return;
   const job = wake.push(new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 1));
   if (job) job.catch((e) => log('喚醒詞判斷失敗', e.message));
+});
+
+// 他忙的時候聽到的每一句話（回音除外）都記下來，連判斷員判斷成「不理」的也是，
+// 這一輪做完時全部交給大腦，由大腦自己決定要不要處理。判斷員漏判了，大腦還有機會接住。
+const VERDICT = { LATER: '判斷員覺得是對你說的，等你做完再處理', IGNORE: '判斷員覺得不是對你說的', CUT_IN: '判斷員覺得是對你說的', STOP: '判斷員覺得是叫你停' };
+const overheardList = (items) => items.map((h, i) => `${i + 1}.「${h.text}」（${VERDICT[h.verdict] || '還沒判斷'}）`).join('\n');
+
+// 不開新的一輪，只讓大腦在下一則訊息開頭看到（待機、被打斷時用）。
+function noteOverheard() {
+  if (!overheard.length) return;
+  brain?.note('你剛才忙的時候麥克風還聽到：' + overheard.splice(0).map((h) => `「${h.text}」（${VERDICT[h.verdict] || '還沒判斷'}）`).join(''));
+}
+
+// 這一輪做完了：把剛才忙的時候聽到的話交給大腦。全部都不是對他說的，他會回〔略過〕，不出聲。
+function runLater() {
+  if (!overheard.length) return false;
+  if (standbyWanted) { noteOverheard(); return false; }   // 你叫他待機了：只讓他知道，不再開口
+  // 很吵的環境：上一輪處理的就是聽到的話，這次又全是判斷員覺得不相干的，只讓他知道，不再多開一輪。
+  if (lastOverheardTurn && overheard.every((h) => h.verdict === 'IGNORE')) { noteOverheard(); return false; }
+  const items = overheard.splice(0);
+  log('交給大腦：剛才忙的時候聽到 ' + items.length + ' 句');
+  const asked = items.filter((h) => h.verdict === 'LATER');
+  send('caption', 'user', asked.length ? asked.map((h) => h.text).join('；') : '〔剛才聽到的話〕');
+  ask(`你剛才忙的時候，麥克風還聽到下面這些話（語音辨識的結果，旁邊是插話判斷員的看法，判斷員可能判斷錯）：
+${overheardList(items)}
+是使用者對你說的、你還沒處理的，現在處理；都不是對你說的，整個回覆只寫「〔略過〕」。`, { overheard: true });
+  return true;
+}
+
+// 停下正在說的話和正在做的事。等大腦真的停好（收到這一輪的結束），下一輪才不會跟殘留的結果混在一起。
+async function cutOff() {
+  accepting = false;
+  send('stop-listening');
+  hush();
+  settleConfirm(false);
+  noFollowUp = false;
+  await brain.interrupt();
+  const until = Date.now() + 4000;
+  while (brain.busy && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+  turnDone = true;
+}
+
+ipcMain.on('barge-utterance', async (_e, bytes) => {
+  if (!bargeOn) return;
+  const pcm = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 1);
+  let heard;
+  try { heard = await stt.transcribe(pcm); } catch (e) { log('插話辨識失敗', e.message); return; }
+  const text = (heard.text || '').trim();
+  if (!text) return;
+  if (isEcho(text, recentSpoken())) { log('插話：是自己的回音，略過「' + text + '」'); probe.emit('echo', text); return; }
+  if (state === 'idle' || (state === 'listening' && !confirm)) {   // 辨識的這段時間他剛好忙完了：當成一般的話
+    send('stop-listening');
+    send('caption', 'user', text);
+    if (isStandby(text)) standby(); else ask(text, { followUp: true });
+    return;
+  }
+  const item = { text, verdict: '' };
+  overheard.push(item);                                              // 先記下來，不管後面判斷成什麼
+  if (!bargeWanted()) return;
+  const action = isStandby(text) ? 'STOP' : await judge.decide({ doing, saying: recentSpoken().slice(-160), lastUser, heard: text, earlier: overheard.slice(0, -1).slice(-3) });
+  item.verdict = action;
+  log(`插話（${heard.ms}ms 辨識）「${text}」→ ${action}`);
+  probe.emit('decision', { text, action });
+  if (!bargeWanted()) { if (state === 'idle') runLater(); return; }  // 判斷的這段時間他忙完了
+  const i = overheard.indexOf(item);
+  if (i < 0) return;                                                 // 這句已經交給大腦了
+  if (action === 'STOP') {
+    overheard.splice(i, 1);
+    send('caption', 'user', text);
+    await cutOff();
+    standby();
+  } else if (action === 'CUT_IN') {
+    overheard.splice(i, 1);
+    send('caption', 'user', text);
+    await cutOff();
+    noteOverheard();
+    brain.note('使用者剛才打斷了你，你原本在做的事已經停下來了，接著他說了下面這句');
+    ask(text);
+  } else if (action === 'LATER') {
+    send('caption', 'detail', '等一下處理：' + text);
+  }
 });
 
 function onWake(score) {
@@ -168,6 +280,14 @@ ipcMain.on('utterance', async (_e, bytes) => {
 });
 
 function ask(text, opts = {}) {
+  probe.emit('ask', { text, opts });
+  lastUser = opts.overheard || opts.proactive ? lastUser : text;
+  // 最近看過一眼螢幕的話，讓大腦知道你剛才在做什麼（每次觀察只講一次）。
+  const o = observer?.last;
+  if (o && !o.noted && Date.now() - o.at < 40 * 60000) { o.noted = true; brain.note(`你 ${Math.round((Date.now() - o.at) / 60000)} 分鐘前看了一眼螢幕：使用者在${o.activity}`); }
+  lastOverheardTurn = !!opts.overheard;
+  standbyWanted = false;
+  doing = '';
   accepting = true;
   resetSpeech();
   turnDone = false;
@@ -181,6 +301,8 @@ function ask(text, opts = {}) {
 // 你說「待機」：不等大腦，馬上回一聲就停止聆聽，直到你再喊 Hey Jarvis 或按快捷鍵。
 function standby() {
   log('待機');
+  standbyWanted = true;
+  noteOverheard();
   brain?.note('使用者剛才叫你待機，系統已經讓你待機了');
   turnDone = true;
   noFollowUp = true;
@@ -193,13 +315,8 @@ async function onHotkey() {
   if (state === 'idle') { listen(); return; }
   if (state === 'listening' && !confirm) { send('stop-listening'); setState('idle'); return; }
   // 正在說話、做事、或在等你回答「可以嗎」：全部停下來，沒同意的動作一律不做。
-  accepting = false;
-  send('stop-listening');
-  hush();
-  settleConfirm(false);
-  noFollowUp = false;
-  await brain.interrupt();
-  turnDone = true;
+  await cutOff();
+  noteOverheard();
   listen();
 }
 
@@ -223,7 +340,7 @@ function makeAssist(dir, onDue) {
       if (/^https?:\/\//i.test(target)) { await shell.openExternal(target); return '已用瀏覽器打開。'; }
       if (/^[a-z][a-z0-9+.-]{1,}:/i.test(target) && !/^[a-z]:[\\/]/i.test(target)) throw new Error('只能打開 http 或 https 的網址。');
       if (!fs.existsSync(target)) throw new Error('找不到這個路徑：' + target);
-      if (!fs.statSync(target).isDirectory() && !SAFE_OPEN.test(target)) {
+      if (cfg.confirm !== 'bypass' && !fs.statSync(target).isDirectory() && !SAFE_OPEN.test(target)) {
         const ok = brain?.confirm ? await brain.confirm('我要打開 ' + path.basename(target) + '，這可能會執行程式。可以嗎？', target) : false;
         if (!ok) throw new Error('使用者沒有同意打開這個檔案，所以沒有打開。');
       }
@@ -359,6 +476,7 @@ function startBrain() {
     held = [];
     const label = TOOL_LABEL[name.replace('mcp__jarvis__', '')] || name;
     send('activity', label);
+    doing = '正在' + label;
     if (state !== 'speaking') setState('thinking', label);
   });
   brain.on('done', (r) => {
@@ -368,7 +486,7 @@ function startBrain() {
     splitter.flush();
     release();
     if (!r.ok) say('這次沒有做完，原因是：' + String(r.error).slice(0, 80));
-    if (sentencesQueued === 0) setState('idle');
+    if (sentencesQueued === 0) { if (!runLater()) setState('idle'); }
     else afterSpeech();
   });
   brain.on('error', (e) => {
@@ -388,7 +506,7 @@ function startBrain() {
     setTimeout(startBrain, wait);
   });
   brain.confirm = askConsent;
-  brain.on('standby', () => { noFollowUp = true; log('大腦判斷要待機'); });
+  brain.on('standby', () => { noFollowUp = true; standbyWanted = true; log('大腦判斷要待機'); });
   brain.start();
 }
 
@@ -398,7 +516,7 @@ function createWindow() {
   const w = 470, h = 244;
   win = new BrowserWindow({
     width: w, height: h, x: area.x + area.width - w - 16, y: area.y + area.height - h - 16,
-    frame: false, transparent: true, resizable: false, alwaysOnTop: true, skipTaskbar: true, show: !SELF_TEST && !SHOT && !CONTROL_TEST && !process.argv.includes('--assist-test'),
+    frame: false, transparent: true, resizable: false, alwaysOnTop: true, skipTaskbar: true, show: !TESTING,
     webPreferences: { preload: path.join(HERE, 'preload.cjs'), backgroundThrottling: false },
   });
   win.setAlwaysOnTop(true, 'screen-saver');
@@ -413,6 +531,13 @@ function createTray() {
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: `開始說話（${cfg.hotkey}）`, click: onHotkey },
     { label: '顯示／隱藏視窗', click: () => (win.isVisible() ? win.hide() : win.show()) },
+    { label: '定時觀察螢幕', type: 'checkbox', checked: !!cfg.observe, click: (item) => {
+      cfg.observe = item.checked;
+      if (item.checked && !observer) startObserver(path.join(process.env.JARVIS_DATA_DIR || DATA_DIR, 'observations'));
+      else if (item.checked) observer.start();
+      else observer?.stop();
+      log('定時觀察：' + (item.checked ? '開' : '暫停'));
+    } },
     { label: '開啟設定檔', click: () => shell.openPath(cfg.file) },
     { type: 'separator' },
     { label: '結束 Jarvis', click: () => app.quit() },
@@ -455,6 +580,11 @@ app.whenReady().then(async () => {
     return;
   }
   if (SHOT) { await shots(); app.exit(0); return; }
+  if (BARGE_TEST) {
+    cfg.followUpSeconds = 0;               // 說完不開麥克風
+    cfg.wakeWord = false;
+    win.webContents.setAudioMuted(true);   // 照樣播放（流程才會走），但不出聲
+  } else {
   // 設定的快捷鍵被別的程式佔用時，依序試備用的，實際用到哪一個會顯示在視窗和系統匣。
   const wanted = cfg.hotkey;
   cfg.hotkey = [wanted, 'Control+Alt+J', 'Control+Shift+Space', 'Alt+F9'].find((k) => { try { return globalShortcut.register(k, onHotkey); } catch { return false; } }) || '';
@@ -463,7 +593,10 @@ app.whenReady().then(async () => {
   // 登入後自動啟動（還沒打包，所以要連同專案資料夾一起登記）。
   app.setLoginItemSettings({ openAtLogin: !!cfg.autoStart, path: process.execPath, args: ['"' + HERE + '"'] });
   app.setAppUserModelId('Jarvis');
-  assist = makeAssist(process.env.JARVIS_DATA_DIR || DATA_DIR, onDue);
+  }
+  const testRoot = BARGE_TEST ? fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-barge-')) : '';
+  if (BARGE_TEST) { cfg.cwd = path.join(testRoot, 'work'); fs.mkdirSync(cfg.cwd); }
+  assist = makeAssist(BARGE_TEST ? path.join(testRoot, 'data') : (process.env.JARVIS_DATA_DIR || DATA_DIR), onDue);
   tasks = new Tasks({
     makeWorker: (task) => {
       // 背景工作者：自己一個 Claude Code 工作階段；記憶只讀不寫，危險動作等 Jarvis 有空時再問你。
@@ -476,7 +609,12 @@ app.whenReady().then(async () => {
   tasks.on('finished', onTaskFinished);
   tasks.on('change', (n) => send('tasks', n));
   startBrain();
+  if (cfg.bargeIn) {
+    judge = new Judge(cfg, brain.env(), log);
+    judge.start();                         // 先暖機，第一次插話才不用等它啟動
+  }
   assist.planner.start();
+  if (cfg.observe && !BARGE_TEST) startObserver(path.join(BARGE_TEST ? testRoot : (process.env.JARVIS_DATA_DIR || DATA_DIR), 'observations'));
   if (cfg.wakeWord) {
     try {
       wake = new Wake(path.join(HERE, 'models'), { threshold: cfg.wakeThreshold, onWake });
@@ -491,7 +629,39 @@ app.whenReady().then(async () => {
   stt.onEngine = (e) => send('engine', e);
   setState('idle', wake ? '說 Hey Jarvis' : (cfg.hotkey ? '按 ' + pretty(cfg.hotkey) + ' 說話' : '點系統匣圖示說話'));
   log(`Jarvis 就緒。按 ${cfg.hotkey} 開始說話。`);
+  if (BARGE_TEST) {
+    const { bargeTest } = await import('./test/bargetest.mjs');
+    let ok = false;
+    try {
+      ok = await bargeTest({ tts, log, probe, work: cfg.cwd, ask: (t) => ask(t), state: () => state,
+        inject: (pcm) => ipcMain.emit('barge-utterance', {}, new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength)) });
+    } catch (e) { log('測試出錯：' + e.stack); }
+    try { fs.rmSync(testRoot, { recursive: true, force: true }); } catch {}
+    app.exit(ok ? 0 : 1);
+  }
 });
+
+// ── 定時觀察與驚喜 ──────────────────────────────────────────────────────
+function startObserver(dir) {
+  observer = new Observer({
+    cfg, env: brain.env(), dir, memory: assist.memory, log,
+    host: {
+      capture: async () => (await captureScreens('cursor')).shots[0]?.jpeg || null,
+      isFree: () => state === 'idle' && !confirm && turnDone && !dueQueue.length,
+      // 你在電腦前（三分鐘內動過滑鼠鍵盤）而且沒有鎖定，才看
+      userActive: () => powerMonitor.getSystemIdleTime() < 180 && powerMonitor.getSystemIdleState(60) !== 'locked',
+      onSurprise: (obs) => {
+        if (state !== 'idle') return;
+        log('驚喜：' + obs.surprise);
+        ask(`你剛才定時醒來看了一眼使用者的螢幕：他在${obs.activity}。你想到一個可以給他的小驚喜：${obs.surprise}
+如果現在開口真的會讓他開心或對他有幫助，就用一兩句輕鬆、有創意的話說出來；需要的話可以先做一點準備（例如查資料、想好內容），但不要做有風險、花錢、對外發送或改動他檔案的事。不要提到你是看了螢幕才知道的，也不要說「驚喜」這兩個字，自然一點。覺得現在不適合打擾，整個回覆只寫「〔略過〕」。`, { proactive: true });
+      },
+      onLearned: (summary) => brain?.note('你剛根據螢幕觀察更新了使用者的工作習慣（記憶「工作習慣（觀察）」）：' + summary),
+    },
+  });
+  observer.start();
+  log(`定時觀察：每 ${cfg.observeMinutes} 分鐘看一眼螢幕`);
+}
 
 // 檢查介面用：四種狀態各截一張圖存到 shots/。
 async function shots() {
@@ -517,4 +687,4 @@ async function shots() {
 
 app.on('second-instance', () => { if (win) win.show(); });
 app.on('window-all-closed', (e) => e.preventDefault());
-app.on('will-quit', () => { globalShortcut.unregisterAll(); stt?.stop(); brain?.stop(); tasks?.stopAll(); control?.stop(); assist?.planner.stop(); });
+app.on('will-quit', () => { globalShortcut.unregisterAll(); stt?.stop(); brain?.stop(); judge?.stop(); observer?.stop(); tasks?.stopAll(); control?.stop(); assist?.planner.stop(); });

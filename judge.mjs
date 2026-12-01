@@ -1,0 +1,130 @@
+// 插話判斷：Jarvis 正在做事或說話時聽到有人說話，交給一個又小又快的模型判斷要怎麼處理。
+// 一個長駐的工作階段，沒有任何工具，只回一個詞。走你的 Claude 訂閱，不用 API key。
+import { query } from '@anthropic-ai/claude-agent-sdk';
+
+export const ACTIONS = ['STOP', 'CUT_IN', 'LATER', 'IGNORE'];
+
+const SYSTEM = `你是語音助理 Jarvis 的「插話判斷員」。Jarvis 正在處理事情或正在說話時，麥克風聽到了一句話（已經轉成文字，可能有錯字）。
+你要判斷這句話該怎麼處理，只能回覆下面其中一個詞，不要寫任何其他字：
+
+STOP：使用者要 Jarvis 停下來、別說了、安靜、算了、不用了。
+CUT_IN：使用者在對 Jarvis 說話，而且要他立刻改變正在做的事：糾正他（「不對」「不是那個」「我是說…」）、改需求、補上會讓目前這件事做法不同的資訊、或是很急的新要求。
+LATER：使用者在對 Jarvis 說話，但不需要打斷目前的事：另一個獨立的要求或問題、「順便也幫我…」、閒聊。等 Jarvis 這一輪做完再處理。
+IGNORE：不是對 Jarvis 說的或沒有意義：旁人聊天、講電話、電視或影片的聲音、Jarvis 自己聲音的回音（內容跟 Jarvis 正在說的話很像）、只有「嗯」「喔」「對對」之類的附和、不完整的片段。
+
+判斷原則：
+- 使用者有叫「Jarvis」或內容明顯在回應 Jarvis 正在說的話，就是在對他說。
+- CUT_IN 只用在「跟 Jarvis 正在做的這件事直接相關」的糾正或改變。跟目前工作無關的話，就算句子裡有「你」、是問句，也不是 CUT_IN：有叫 Jarvis 或明顯在交代 Jarvis 做事的選 LATER，其他（例如問「你晚餐要吃什麼」「你明天有空嗎」這種人跟人之間的話）選 IGNORE。
+- 打斷的代價很高（正在做的事會停掉），寧可選 LATER，Jarvis 做完還是會看到這句話。
+- 拿不準是不是對 Jarvis 說的，選 IGNORE。拿不準要不要打斷，選 LATER。
+
+例子（Jarvis 正在整理會議記錄）：
+「不對，是上週的」→ CUT_IN；「報告改存成 Word」→ CUT_IN；「停，不用了」→ STOP；
+「對了，順便提醒我五點開會」→ LATER；「Jarvis 等一下幫我查天氣」→ LATER；
+「欸你晚餐要吃什麼？」→ IGNORE；「喂，我晚點回你電話」→ IGNORE；「嗯嗯」→ IGNORE。
+- 每一題都是獨立的，只看這一題給的資料。`;
+
+export function parseAction(text) {
+  const m = String(text || '').toUpperCase().match(/STOP|CUT_IN|CUT IN|LATER|IGNORE/);
+  return m ? m[0].replace(' ', '_') : 'IGNORE';
+}
+
+export class Judge {
+  constructor(cfg, env, log = () => {}) {
+    this.cfg = cfg;
+    this.env = env;
+    this.log = log;
+    this.s = null;           // 目前的工作階段：{ q, waiting, wake, closed }
+    this.pending = null;     // 正在等答案的那一題：{ resolve, timer }
+    this.used = 0;
+    this.chain = Promise.resolve();
+  }
+
+  start() {
+    const s = { q: null, waiting: [], wake: null, closed: false };
+    async function* input() {
+      while (!s.closed) {
+        if (!s.waiting.length) await new Promise((r) => { s.wake = r; });
+        while (!s.closed && s.waiting.length) yield { type: 'user', message: { role: 'user', content: s.waiting.shift() }, parent_tool_use_id: null };
+      }
+    }
+    s.q = query({
+      prompt: input(),
+      options: {
+        model: this.cfg.judgeModel,
+        env: this.env,
+        tools: [],
+        settingSources: [],
+        persistSession: false,
+        thinking: { type: 'disabled' },
+        systemPrompt: SYSTEM,
+        canUseTool: async () => ({ behavior: 'deny', message: '不能用工具' }),
+      },
+    });
+    this.s = s;
+    this.used = 0;
+    (async () => {
+      let text = '';
+      try {
+        for await (const msg of s.q) {
+          if (msg.type === 'assistant') for (const b of msg.message.content || []) if (b.type === 'text') text += b.text;
+          if (msg.type === 'result') { if (this.s === s) this.settle(text || msg.result || ''); text = ''; }
+        }
+      } catch (e) { if (!s.closed) this.log('插話判斷出錯：' + e.message); }
+      if (this.s === s) { this.s = null; this.settle(''); }
+    })();
+  }
+
+  settle(text) {
+    const p = this.pending;
+    if (!p) return;
+    this.pending = null;
+    clearTimeout(p.timer);
+    p.resolve(parseAction(text));
+  }
+
+  stop() {
+    const s = this.s;
+    this.s = null;
+    if (!s) return;
+    s.closed = true;
+    if (s.wake) { const w = s.wake; s.wake = null; w(); }
+    try { s.q?.close?.(); } catch {}
+  }
+
+  // ctx = { doing, saying, lastUser, heard } → 'STOP' | 'CUT_IN' | 'LATER' | 'IGNORE'
+  decide(ctx) {
+    const job = this.chain.then(() => this.ask(ctx));
+    this.chain = job.catch(() => {});
+    return job;
+  }
+
+  ask({ doing = '', saying = '', lastUser = '', heard = '', earlier = [] }) {
+    // 工作階段的內容會越積越多，問了一陣子就換一個新的，保持快。
+    if (!this.s || this.used >= 30) { this.stop(); this.start(); }
+    this.used++;
+    const prompt = `Jarvis 現在的狀態：${doing || '處理中'}
+使用者上一句交代 Jarvis 的話：${lastUser || '（沒有）'}
+Jarvis 最近說出口的話：${saying || '（還沒開口）'}
+${earlier.length ? '在這之前聽到、還沒處理的話：' + earlier.map((h) => '「' + h.text + '」').join('') + '\n' : ''}剛才聽到的話：「${heard}」
+回覆 STOP、CUT_IN、LATER 或 IGNORE。`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { if (this.pending?.resolve === resolve) { this.pending = null; this.log('插話判斷逾時，當作略過'); resolve('IGNORE'); this.stop(); } }, 15000);
+      this.pending = { resolve, timer };
+      const cur = this.s;
+      cur.waiting.push(prompt);
+      if (cur.wake) { const w = cur.wake; cur.wake = null; w(); }
+    });
+  }
+}
+
+// 聽到的是不是 Jarvis 自己的聲音（喇叭的回音）：跟他最近說的話逐字比對，大部分的兩字組都出現過就算。
+export function isEcho(heard, spoken) {
+  const norm = (s) => String(s || '').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
+  const h = norm(heard), s = norm(spoken);
+  if (!h || !s) return false;
+  if (h.length <= 3) return s.includes(h);
+  let hit = 0, n = 0;
+  for (let i = 0; i < h.length - 1; i++) { n++; if (s.includes(h.slice(i, i + 2))) hit++; }
+  return hit / n >= 0.6;
+}

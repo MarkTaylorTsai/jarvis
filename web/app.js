@@ -39,7 +39,8 @@ function onAudio(f32) {
 
   // 待命時把聲音交給主程式判斷有沒有人喊「Hey Jarvis」（只在這台電腦上判斷）。
   if (!listening) {
-    if (wakeOn && state === 'idle') window.jarvis.send('audio', new Uint8Array(toPcm([f32]).buffer));
+    if (barge) bargeVad(f32, rms);
+    else if (wakeOn && state === 'idle') window.jarvis.send('audio', new Uint8Array(toPcm([f32]).buffer));
     return;
   }
   const ms = (f32.length / SR) * 1000;
@@ -60,6 +61,34 @@ function onAudio(f32) {
   if (loud) { speechMs += ms; silenceMs = 0; } else silenceMs += ms;
   if (silenceMs >= 900 || chunks.length * ms >= 28000) finish();
 }
+
+// 他在處理或說話時也一直聽：門檻比平常高（他自己的聲音會從喇叭漏進來），
+// 聽到一段話就整段送出去，由主程式辨識、認出回音、交給判斷員。
+let barge = false, bChunks = [], bSpeech = 0, bSilence = 0, bStarted = false;
+function bargeReset() { bChunks = []; bSpeech = 0; bSilence = 0; bStarted = false; }
+function bargeVad(f32, rms) {
+  const ms = (f32.length / SR) * 1000;
+  const loud = rms > (state === 'speaking' ? Math.max(0.03, floor * 6) : Math.max(0.015, floor * 4));
+  if (!loud && state !== 'speaking') floor = floor * 0.97 + rms * 0.03;
+  bChunks.push(f32);
+  if (!bStarted) {
+    if (bChunks.length > 10) bChunks.shift();
+    if (loud) { bSpeech += ms; if (bSpeech >= 200) bStarted = true; } else bSpeech = 0;
+    return;
+  }
+  if (loud) { bSpeech += ms; bSilence = 0; } else bSilence += ms;
+  if (bSilence >= 800 || bChunks.length * ms >= 15000) {
+    const enough = bSpeech >= 400;
+    const pcm = toPcm(bChunks);
+    bargeReset();
+    if (enough) window.jarvis.send('barge-utterance', new Uint8Array(pcm.buffer));
+  }
+}
+window.jarvis.on('barge', async (on) => {
+  bargeReset();
+  barge = !!on;
+  if (barge) { try { await micReady(); if (ctx.state === 'suspended') await ctx.resume(); } catch { barge = false; } }
+});
 
 function finish() {
   listening = false;

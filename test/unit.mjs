@@ -10,6 +10,8 @@ import { Planner, parseWhen } from '../planner.mjs';
 import { needsConfirm, describe } from '../brain.mjs';
 import { readAnswer, isStandby } from '../answer.mjs';
 import { Tasks, describeTask } from '../tasks.mjs';
+import { isEcho, parseAction } from '../judge.mjs';
+import { Observer, parseLook } from '../observer.mjs';
 import { speakable, SentenceSplitter } from '../tts.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-unit-'));
@@ -246,6 +248,66 @@ await (async () => {
   assert.equal(d.status, 'failed');
   assert.match(describeTask(a), /#1「查天氣」完成/);
   passed++; console.log('通過  背景工作：開始、完成、上限、取消、逾時、意外結束');
+})();
+
+t('插話：認出自己的回音、讀懂判斷員的答案', () => {
+  const said = '好，我先把這週五份會議記錄都讀過，等一下整理成摘要放到桌面。';
+  assert.equal(isEcho('我先把這週五份會議記錄都讀過', said), true);
+  assert.equal(isEcho('我先把這周五份會議紀錄都讀過。', said), true);          // 辨識有錯字也認得出來
+  assert.equal(isEcho('不對，我是說上週的', said), false);
+  assert.equal(isEcho('欸你晚餐要吃什麼', said), false);
+  assert.equal(isEcho('好', said), true);
+  assert.equal(isEcho('停', said), false);
+  assert.equal(isEcho('任何話', ''), false);
+  assert.equal(parseAction('CUT_IN'), 'CUT_IN');
+  assert.equal(parseAction(' stop\n'), 'STOP');
+  assert.equal(parseAction('我覺得是 LATER'), 'LATER');
+  assert.equal(parseAction('cut in'), 'CUT_IN');
+  assert.equal(parseAction('不知道'), 'IGNORE');                          // 看不懂就當作不理，不會亂打斷
+  assert.equal(parseAction(''), 'IGNORE');
+});
+
+await (async () => {
+  const odir = path.join(dir, 'observations');
+  const mem = new Memory(path.join(dir, 'memory-obs'));
+  let free = true, active = true, reply = '{"app":"VS Code","activity":"在改 Jarvis 的程式","category":"寫程式","surprise":"幫他想個 commit 訊息","okToSpeak":true}';
+  const surprises = [], asked = [];
+  const ob = new Observer({
+    cfg: { observeMinutes: 20, surpriseMinutes: 120, observeModel: 'x', model: 'y' }, env: {}, dir: odir, memory: mem,
+    host: { capture: async () => 'JPEGDATA', isFree: () => free, userActive: () => active, onSurprise: (o) => surprises.push(o) },
+    ask: async ({ model, content }) => { asked.push(model); return model === 'y' ? 'Let me think about this. {"summary":"常在晚上寫程式","habits":["主要用 VS Code","喜歡做語音助理"]}' : reply; },
+  });
+  const now = Date.now();
+  assert.equal(await ob.tick(now), false);                              // 剛開機先不看
+  free = false;
+  assert.equal(await ob.tick(now + 4 * 60000), false);                  // 他在忙：不看
+  free = true; active = false;
+  assert.equal(await ob.tick(now + 4 * 60000), false);                  // 你不在電腦前：不看
+  active = true;
+  const o1 = await ob.tick(now + 4 * 60000);
+  assert.equal(o1.activity, '在改 Jarvis 的程式');
+  assert.equal(await ob.tick(now + 5 * 60000), false);                  // 二十分鐘內不再看
+  assert.equal(surprises.length, 0);                                     // 剛開機兩小時內不給驚喜
+  const stored = fs.readFileSync(path.join(odir, fs.readdirSync(odir).find((f) => f.endsWith('.jsonl'))), 'utf8');
+  assert.doesNotMatch(stored, /JPEGDATA|surprise/);                     // 截圖和驚喜點子都不存
+  ob.lastSurprise = 0;
+  await ob.observe();
+  assert.equal(surprises.length, 1);
+  await ob.observe();
+  assert.equal(surprises.length, 1);                                     // 兩小時內最多一次
+  reply = '{"app":"網銀","activity":"處理私人事務","surprise":"","okToSpeak":false}';
+  ob.lastSurprise = 0;
+  await ob.observe();
+  assert.equal(surprises.length, 1);                                     // 沒點子或不適合開口：不打擾
+  reply = '看不懂的回覆';
+  assert.equal(await ob.observe(), false);
+  for (let i = 0; i < 4; i++) await ob.observe.call(Object.assign(ob, {}));  // 湊到足夠的觀察
+  const sum = await ob.maybeReflect(true);
+  assert.equal(sum, '常在晚上寫程式');
+  assert.match(mem.get('工作習慣（觀察）').body, /VS Code/);
+  assert.equal(parseLook('前面有字 {"activity":"  看文件 ","okToSpeak":false} 後面也有').okToSpeak, false);
+  assert.equal(parseLook('{"activity":""}'), null);
+  passed++; console.log('通過  定時觀察：只在有空且你在時看、截圖不留、驚喜有間隔、整理工作習慣');
 })();
 
 t('要唸的文字：去掉符號、不會讓語音服務出錯；切句與重設', () => {
