@@ -1,5 +1,7 @@
 // 畫面端：收麥克風、判斷你說完了沒、播放 Jarvis 的聲音、畫 HUD。
 const $ = (id) => document.getElementById(id);
+// hudMode: "orb" → 只顯示圓圈（要在下面量畫布大小之前套上）
+if (new URLSearchParams(location.search).get('mode') === 'orb') document.documentElement.classList.add('orb');
 const SR = 16000;
 const LABEL = {
   idle: ['STANDBY', '待命'], listening: ['LISTENING', '聆聽中，請說話'],
@@ -259,7 +261,10 @@ const TONE = { idle: [56, 200, 255], listening: [77, 255, 195], thinking: [255, 
 const SPIN = { idle: 0.25, listening: 0.6, thinking: 2.2, speaking: 0.9, working: 1.1 };
 const reactor = $('reactor'), wave = $('wave');
 const dpr = Math.max(1, window.devicePixelRatio || 1);
-for (const c of [reactor, wave]) { c.width = c.clientWidth * dpr; c.height = c.clientHeight * dpr; }
+// 畫布的實際像素跟著顯示大小走；切換外觀時圓圈大小會變，要重新量。
+function fit() { for (const c of [reactor, wave]) { if (c.clientWidth) { c.width = c.clientWidth * dpr; c.height = c.clientHeight * dpr; } } }
+fit();
+window.jarvis.on('look', (mode) => { document.documentElement.classList.toggle('orb', mode === 'orb'); fit(); });
 const rc = reactor.getContext('2d'), wc = wave.getContext('2d');
 let tone = TONE.idle.slice(), angle = 0, level = 0, last = performance.now();
 const history = new Array(96).fill(0);

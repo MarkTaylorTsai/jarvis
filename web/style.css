@@ -70,3 +70,9 @@ footer { display: flex; gap: 5px; flex-wrap: nowrap; overflow: hidden; padding-t
 .tag.off { opacity: .4; text-decoration: line-through; }
 .tag:empty { display: none; }
 @keyframes blink { 50% { opacity: .25; } }
+
+/* hudMode: "orb"：只留圓圈，其他都藏起來，背景透明 */
+html.orb #hud { padding: 0; filter: drop-shadow(0 0 10px var(--tone-soft)); }
+html.orb #frame { display: flex; align-items: center; justify-content: center; padding: 0; background: none; border: 0; clip-path: none; }
+html.orb #frame::before, html.orb .corner, html.orb #panel, html.orb #wave { display: none; }
+html.orb #reactor { width: 230px; height: 230px; }

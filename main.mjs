@@ -527,18 +527,47 @@ function startBrain() {
 }
 
 // ── 視窗與系統匣 ──────────────────────────────────────────────────────
-function createWindow() {
+// 外觀：hudMode 'full' 是完整面板（狀態、你說的話、他的回覆），'orb' 只留反應爐圓圈；hudScale 整個視窗連內容一起縮放。
+const hudScale = () => Math.min(2, Math.max(0.25, Number(cfg?.hudScale) || 1));
+const isOrb = () => cfg?.hudMode === 'orb';
+function hudBounds() {
   const area = screen.getPrimaryDisplay().workArea;
-  const w = 470, h = 244;
+  const scale = hudScale();
+  const w = Math.round((isOrb() ? 250 : 470) * scale), h = Math.round((isOrb() ? 250 : 244) * scale);
+  return { width: w, height: h, x: area.x + area.width - w - 16, y: area.y + area.height - h - 16 };
+}
+
+function createWindow() {
+  const scale = hudScale();
   win = new BrowserWindow({
-    width: w, height: h, x: area.x + area.width - w - 16, y: area.y + area.height - h - 16,
+    ...hudBounds(),
     frame: false, transparent: true, resizable: false, alwaysOnTop: true, skipTaskbar: true, show: !TESTING,
-    webPreferences: { preload: path.join(HERE, 'preload.cjs'), backgroundThrottling: false },
+    webPreferences: { preload: path.join(HERE, 'preload.cjs'), backgroundThrottling: false, zoomFactor: scale },
   });
   win.setAlwaysOnTop(true, 'screen-saver');
   // 不讓自己的視窗出現在截圖裡，Jarvis 看螢幕時才看得到被它蓋住的東西。
   if (!SHOT) win.setContentProtection(true);
-  win.loadFile(path.join(HERE, 'web', 'index.html'));
+  win.loadFile(path.join(HERE, 'web', 'index.html'), isOrb() ? { query: { mode: 'orb' } } : {});
+}
+
+// 從系統匣切換外觀：馬上換（不用重開），並記進設定檔，下次啟動照樣用這個。
+function setLook(mode) {
+  cfg.hudMode = mode;
+  win.setBounds(hudBounds());
+  send('look', mode);
+  saveSetting('hudMode', mode);
+  log('外觀：' + (mode === 'orb' ? '只有核心' : '完整面板'));
+}
+
+// 只改設定檔裡的一項，其他照原樣保留。
+function saveSetting(key, value) {
+  try {
+    let user = {};
+    try { user = JSON.parse(fs.readFileSync(cfg.file, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    user[key] = value;
+    fs.mkdirSync(path.dirname(cfg.file), { recursive: true });
+    fs.writeFileSync(cfg.file, JSON.stringify(user, null, 2));
+  } catch (e) { log('設定檔寫不進去：' + e.message); }
 }
 
 function createTray() {
@@ -554,6 +583,10 @@ function createTray() {
       else observer?.stop();
       log('定時觀察：' + (item.checked ? '開' : '暫停'));
     } },
+    { label: '外觀', submenu: [
+      { label: '完整面板（顯示文字）', type: 'radio', checked: !isOrb(), click: () => setLook('full') },
+      { label: '只有核心（圓圈）', type: 'radio', checked: isOrb(), click: () => setLook('orb') },
+    ] },
     { label: '開啟設定檔', click: () => shell.openPath(cfg.file) },
     { type: 'separator' },
     { label: '結束 Jarvis', click: () => app.quit() },
@@ -747,6 +780,16 @@ async function shots() {
     send('state', st === 'working' ? 'idle' : st, note);
     await new Promise((r) => setTimeout(r, 900));
     fs.writeFileSync(path.join(dir, st + '.png'), (await win.webContents.capturePage()).toPNG());
+  }
+  // 只有核心的外觀：說話中、待命各一張
+  cfg.hudMode = 'orb';
+  win.setBounds(hudBounds());
+  send('look', 'orb');
+  for (const st of ['speaking', 'idle']) {
+    send('tasks', []);
+    send('state', st, '');
+    await new Promise((r) => setTimeout(r, 900));
+    fs.writeFileSync(path.join(dir, 'orb-' + st + '.png'), (await win.webContents.capturePage()).toPNG());
   }
 }
 
