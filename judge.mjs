@@ -13,7 +13,7 @@ LATER：使用者在對 Jarvis 說話，但不需要打斷目前的事：另一�
 IGNORE：不是對 Jarvis 說的或沒有意義：旁人聊天、講電話、電視或影片的聲音、Jarvis 自己聲音的回音（內容跟 Jarvis 正在說的話很像）、只有「嗯」「喔」「對對」之類的附和、不完整的片段。
 
 判斷原則：
-- 使用者有叫「Jarvis」或內容明顯在回應 Jarvis 正在說的話，就是在對他說。
+- 使用者有叫「Jarvis」或內容明顯在回應 Jarvis 正在說的話，就是在對他說。對 Jarvis 剛說的內容有反應（評論、驚訝、懷疑、抱怨、罵他笨、反問他）也是在對他說：要他改做法選 CUT_IN，其他選 LATER，不要選 IGNORE。
 - CUT_IN 只用在「跟 Jarvis 正在做的這件事直接相關」的糾正或改變。跟目前工作無關的話，就算句子裡有「你」、是問句，也不是 CUT_IN：有叫 Jarvis 或明顯在交代 Jarvis 做事的選 LATER，其他（例如問「你晚餐要吃什麼」「你明天有空嗎」這種人跟人之間的話）選 IGNORE。
 - 打斷的代價很高（正在做的事會停掉），寧可選 LATER，Jarvis 做完還是會看到這句話。
 - 拿不準是不是對 Jarvis 說的，選 IGNORE。拿不準要不要打斷，選 LATER。
@@ -22,6 +22,7 @@ IGNORE：不是對 Jarvis 說的或沒有意義：旁人聊天、講電話、電
 「不對，是上週的」→ CUT_IN；「報告改存成 Word」→ CUT_IN；「停，不用了」→ STOP；
 「對了，順便提醒我五點開會」→ LATER；「Jarvis 等一下幫我查天氣」→ LATER；
 「欸你晚餐要吃什麼？」→ IGNORE；「喂，我晚點回你電話」→ IGNORE；「嗯嗯」→ IGNORE。
+（Jarvis 正在說明管理員和業務的權限）「好像都是全能的耶」→ LATER；「你不是很笨嗎？」→ LATER；「不是這個頁面啦」→ CUT_IN。
 - 每一題都是獨立的，只看這一題給的資料。`;
 
 export function parseAction(text) {
@@ -127,6 +128,15 @@ ${earlier.length ? '在這之前聽到、還沒處理的話：' + earlier.map((h
 const STOP_WORDS = /停|別[說講吵唸念做了]|不[用要必]了?|安靜|閉嘴|算了|夠了|好了|先這樣|取消|暫停|噓|stop|shut|quiet|cancel|enough/i;
 export function checkStop(action, heard) {
   return action === 'STOP' && !STOP_WORDS.test(String(heard || '')) ? 'LATER' : action;
+}
+
+// 他忙完之後，把忙的時候聽到的話交給大腦（附上判斷員的看法）。
+const VERDICT = { LATER: '判斷員覺得是對你說的，等你做完再處理', IGNORE: '判斷員覺得不是對你說的', CUT_IN: '判斷員覺得是對你說的', STOP: '判斷員覺得是叫你停' };
+export const verdictText = (v) => VERDICT[v] || '還沒判斷';
+export function overheardPrompt(items) {
+  return `你剛才忙的時候，麥克風還聽到下面這些話（語音辨識的結果，旁邊是插話判斷員的看法，判斷員可能判斷錯）：
+${items.map((h, i) => `${i + 1}.「${h.text}」（${h.saying ? `聽到時你正在說「${h.saying.slice(0, 60)}」；` : h.doing ? `聽到時你正在${h.doing.replace(/^正在/, '')}；` : ''}${verdictText(h.verdict)}）`).join('\n')}
+這些話是你在回應使用者的時候聽到的，使用者多半就在旁邊聽你講話，所以預設是他對你說的（插嘴、評論、抱怨、罵你、反問、補充都算），要回應；聽不太懂的話就簡短問他剛才說什麼。只有明顯是旁人或別的聲音（講電話、跟別人聊跟你無關的事、電視影片）才不算。全部都不是對你說的，整個回覆只寫「〔略過〕」。`;
 }
 
 // 聽到的是不是 Jarvis 自己的聲音（喇叭的回音）：跟他最近說的話逐字比對，大部分的兩字組都出現過就算。

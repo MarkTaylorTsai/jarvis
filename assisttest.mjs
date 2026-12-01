@@ -169,6 +169,14 @@ export async function assistTest({ cfg, Brain, log, makeAssist }) {
   r = await ask(brain, '對了，順便幫我加一個待辦，明天要回覆客戶的信。', { followUp: true });
   check('接話時段但真的是對他說 → 照做', !/略過/.test(r.reply) && r.tools.includes('add_todo'), '');
 
+  // 他在說話時你對他說的話有反應：忙完交給他時要回應；旁人聊天照樣略過
+  const { overheardPrompt } = await import('./judge.mjs');
+  r = await ask(brain, '一般公司系統裡，管理員跟業務的權限通常差在哪？兩句話講完就好。');
+  r = await ask(brain, overheardPrompt([{ text: '你不是好笨嗎？對，假如是。', verdict: 'LATER', saying: '業務一般只能新增和編輯自己負責的客戶、訂單跟報價。' }, { text: '好像都是全能的耶。', verdict: 'IGNORE', saying: '管理員通常能管帳號、權限和系統設定，也看得到所有人的資料。' }]), { overheard: true });
+  check('他說話時你對他的話有反應 → 忙完會回應你', r.ok && !/略過/.test(r.reply) && r.reply.length > 3, `回覆「${r.reply.slice(0, 60)}」`);
+  r = await ask(brain, overheardPrompt([{ text: '喂，你好，我現在在開車，晚點回你。', verdict: 'IGNORE', saying: '管理員通常能管帳號、權限和系統設定。' }, { text: '欸你晚餐要吃什麼？我想說去吃火鍋。', verdict: 'IGNORE', saying: '業務一般只能看自己的客戶。' }]), { overheard: true });
+  check('他說話時聽到旁人講電話、聊天 → 略過', /^〔?略過〕?$/.test(r.reply) && !r.tools.length, `回覆「${r.reply}」`);
+
   r = await ask(brain, '好啦，這樣就可以了，你先下去吧。');
   check('換句話說要他停 → 呼叫待機', standbyCalls >= 1 && r.reply.length <= 12, `待機 ${standbyCalls} 次，回覆「${r.reply}」`);
 

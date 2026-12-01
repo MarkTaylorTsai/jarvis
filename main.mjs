@@ -14,7 +14,7 @@ import { Journal } from './journal.mjs';
 import { Planner } from './planner.mjs';
 import { readAnswer, isStandby } from './answer.mjs';
 import { Tasks } from './tasks.mjs';
-import { Judge, isEcho } from './judge.mjs';
+import { Judge, isEcho, overheardPrompt, verdictText } from './judge.mjs';
 import { Observer } from './observer.mjs';
 import { Presence } from './presence.mjs';
 import fs from 'node:fs';
@@ -148,13 +148,10 @@ ipcMain.on('audio', (_e, bytes) => {
 
 // 他忙的時候聽到的每一句話（回音除外）都記下來，連判斷員判斷成「不理」的也是，
 // 這一輪做完時全部交給大腦，由大腦自己決定要不要處理。判斷員漏判了，大腦還有機會接住。
-const VERDICT = { LATER: '判斷員覺得是對你說的，等你做完再處理', IGNORE: '判斷員覺得不是對你說的', CUT_IN: '判斷員覺得是對你說的', STOP: '判斷員覺得是叫你停' };
-const overheardList = (items) => items.map((h, i) => `${i + 1}.「${h.text}」（${VERDICT[h.verdict] || '還沒判斷'}）`).join('\n');
-
 // 不開新的一輪，只讓大腦在下一則訊息開頭看到（待機、被打斷時用）。
 function noteOverheard() {
   if (!overheard.length) return;
-  brain?.note('你剛才忙的時候麥克風還聽到：' + overheard.splice(0).map((h) => `「${h.text}」（${VERDICT[h.verdict] || '還沒判斷'}）`).join(''));
+  brain?.note('你剛才忙的時候麥克風還聽到：' + overheard.splice(0).map((h) => `「${h.text}」（${verdictText(h.verdict)}）`).join(''));
 }
 
 // 這一輪做完了：把剛才忙的時候聽到的話交給大腦。全部都不是對他說的，他會回〔略過〕，不出聲。
@@ -167,9 +164,7 @@ function runLater() {
   log('交給大腦：剛才忙的時候聽到 ' + items.length + ' 句');
   const asked = items.filter((h) => h.verdict === 'LATER');
   send('caption', 'user', asked.length ? asked.map((h) => h.text).join('；') : '〔剛才聽到的話〕');
-  ask(`你剛才忙的時候，麥克風還聽到下面這些話（語音辨識的結果，旁邊是插話判斷員的看法，判斷員可能判斷錯）：
-${overheardList(items)}
-是使用者對你說的、你還沒處理的，現在處理；都不是對你說的，整個回覆只寫「〔略過〕」。`, { overheard: true });
+  ask(overheardPrompt(items), { overheard: true });
   return true;
 }
 
@@ -201,7 +196,8 @@ ipcMain.on('barge-utterance', async (_e, bytes) => {
     if (isStandby(text)) standby(); else ask(text, { followUp: true });
     return;
   }
-  const item = { text, verdict: '' };
+  // 聽到這句的時候他在幹嘛：在說話就記下正在說的那句，大腦才看得出你是不是在回應他
+  const item = { text, verdict: '', saying: state === 'speaking' ? (spoken[spoken.length - 1]?.text || '') : '', doing: state === 'speaking' ? '' : (doing || '處理中') };
   overheard.push(item);                                              // 先記下來，不管後面判斷成什麼
   if (!bargeWanted()) return;
   const action = isStandby(text) ? 'STOP' : await judge.decide({ doing, saying: recentSpoken().slice(-160), lastUser, heard: text, earlier: overheard.slice(0, -1).slice(-3) });
@@ -499,7 +495,13 @@ function startBrain() {
     release();
     if (holding) { const lines = holding; holding = null; holdSurprise(r.ok && !skipped ? lines : []); return; }
     if (!r.ok) say('這次沒有做完，原因是：' + String(r.error).slice(0, 80));
-    if (sentencesQueued === 0) { if (!runLater()) setState('idle'); }
+    if (sentencesQueued === 0) {
+      if (runLater()) return;
+      // 忙的時候聽到的話，大腦覺得不是對他說的：別馬上待機，再聽幾秒。
+      // 剛才要是你在跟他說話、只是沒聽清楚，直接再說一次就好，不用再喊 Hey Jarvis。
+      if (skipped && lastOverheardTurn && cfg.followUpSeconds > 0 && !SELF_TEST && !standbyWanted) { log('略過之後再聽幾秒'); listen(cfg.followUpSeconds, false, 'followup'); }
+      else setState('idle');
+    }
     else afterSpeech();
   });
   brain.on('error', (e) => {
