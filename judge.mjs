@@ -94,7 +94,11 @@ export class Judge {
 
   // ctx = { doing, saying, lastUser, heard } → 'STOP' | 'CUT_IN' | 'LATER' | 'IGNORE'
   decide(ctx) {
-    const job = this.chain.then(() => this.ask(ctx));
+    const job = this.chain.then(() => this.ask(ctx)).then((a) => {
+      const b = checkStop(a, ctx.heard);
+      if (b !== a) this.log(`插話判斷說要停，但「${ctx.heard}」裡沒有要他停的字，改成等一下再看`);
+      return b;
+    });
     this.chain = job.catch(() => {});
     return job;
   }
@@ -116,6 +120,13 @@ ${earlier.length ? '在這之前聽到、還沒處理的話：' + earlier.map((h
       if (cur.wake) { const w = cur.wake; cur.wake = null; w(); }
     });
   }
+}
+
+// 停下來會把正在做的事丟掉，代價最高。小模型偶爾會把旁人的話判成要停，所以句子裡完全沒有
+// 要他停、安靜、算了這類字眼時，改成 LATER：不打斷，做完之後大腦還是會看到這句話。
+const STOP_WORDS = /停|別[說講吵唸念做了]|不[用要必]了?|安靜|閉嘴|算了|夠了|好了|先這樣|取消|暫停|噓|stop|shut|quiet|cancel|enough/i;
+export function checkStop(action, heard) {
+  return action === 'STOP' && !STOP_WORDS.test(String(heard || '')) ? 'LATER' : action;
 }
 
 // 聽到的是不是 Jarvis 自己的聲音（喇叭的回音）：跟他最近說的話逐字比對，大部分的兩字組都出現過就算。

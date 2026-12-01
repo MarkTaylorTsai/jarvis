@@ -12,6 +12,7 @@ body { font-family: "Bahnschrift", "Segoe UI", "Microsoft JhengHei UI", sans-ser
 #hud.listening { --tone: #4dffc3; --tone-soft: rgba(77, 255, 195, .22); }
 #hud.thinking { --tone: #ffb347; --tone-soft: rgba(255, 179, 71, .2); }
 #hud.speaking { --tone: #5aa9ff; --tone-soft: rgba(90, 169, 255, .26); }
+#hud.working { --tone: #b98cff; --tone-soft: rgba(185, 140, 255, .22); }
 
 /* 外框：切角的玻璃面板，上面疊細格線和掃描線 */
 #frame {
@@ -50,9 +51,9 @@ header { display: flex; justify-content: space-between; align-items: baseline; }
 #tag-tasks { padding: 0 5px; }
 #clock { font-family: Consolas, monospace; font-size: 11px; color: rgba(190, 230, 255, .55); }
 
-#status { display: flex; align-items: baseline; gap: 10px; }
+#status { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
 #status-en { font-size: 21px; font-weight: 600; letter-spacing: .14em; color: var(--tone); text-shadow: 0 0 12px var(--tone-soft), 0 0 2px var(--tone); transition: color .3s; }
-#status-zh { font-size: 12px; color: rgba(210, 240, 255, .7); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#status-zh { min-width: 0; font-size: 12px; color: rgba(210, 240, 255, .7); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 #user { font-size: 12px; color: rgba(160, 205, 230, .75); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 16px; }
 #user:not(:empty)::before { content: "▸ "; color: var(--tone); }

@@ -13,7 +13,7 @@ function toPcm16(mp3) {
   });
 }
 
-export async function bargeTest({ tts, log, probe, work, ask, state, inject }) {
+export async function bargeTest({ tts, log, probe, work, ask, state, inject, surprise, setHere }) {
   const results = [];
   const check = (name, ok, detail) => { results.push(ok); log(`${ok ? '通過' : '失敗'}  ${name}  ${detail || ''}`); };
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -32,6 +32,8 @@ export async function bargeTest({ tts, log, probe, work, ask, state, inject }) {
   const laterReq = await say('Jarvis，等一下也幫我在工作資料夾建一個叫待辦的資料夾。');
   const stop = await say('好了好了，不用講了，停。');
 
+  const only = process.env.BARGE_ONLY || '';   // 只跑某一段：surprise
+  if (!only) {
   // ── 一、他在做事時：旁人聊天不理他、你糾正他就馬上改 ─────────────────
   log('── 他在做事時插話');
   ask('把工作資料夾裡的六份資料檔一份一份讀過，每份寫一句重點，存成工作資料夾裡的「摘要.md」。這件事你自己做，不要交給背景，也不要派小幫手。');
@@ -46,6 +48,7 @@ export async function bargeTest({ tts, log, probe, work, ask, state, inject }) {
   const a0 = asks.length;
   inject(correction);
   const d2 = await waitFor(() => decisions[n], 20000);
+  if (d2?.action === 'CUT_IN') await waitFor(() => asks.length > a0, 8000);   // 先停下手上的事（最多幾秒）才交代新的
   check('你糾正他 → 停下來改做', !!d2 && d2.action === 'CUT_IN' && asks.length > a0 && /txt|text/i.test(asks[asks.length - 1].text), d2 ? `「${d2.text}」→ ${d2.action}` : '沒有判斷');
   await waitFor(() => state() === 'idle', 180000);
   const files = fs.readdirSync(work);
@@ -76,16 +79,39 @@ export async function bargeTest({ tts, log, probe, work, ask, state, inject }) {
   check('照剛才插的話做了', fs.existsSync(path.join(work, '待辦')), '工作資料夾：' + fs.readdirSync(work).join('、'));
   await sleep(1500);
 
+  }
+
+  // ── 四、主動給驚喜：你不在電腦前就先不說，回來了才說 ─────────────────
+  if (surprise) {
+    log('── 你不在電腦前時的驚喜');
+    await waitFor(() => state() === 'idle', 20000);
+    await sleep(1500);
+    setHere(false);
+    const a5 = asks.length, s5 = said.length;
+    surprise({ activity: '在寫一份第四季營運報告，標題欄還空著', surprise: '幫他想三個好記又有點幽默的報告標題' });
+    await waitFor(() => asks.length > a5, 5000);
+    const prepared = await waitFor(() => state() === 'idle' && asks.length > a5, 120000);
+    await sleep(4000);
+    check('你不在 → 準備好了但不出聲', !!prepared && said.length === s5, prepared ? (said.length === s5 ? '安靜等著' : '說出口了：' + said.slice(s5).join('')) : '沒有準備完');
+    setHere(true);
+    const spoke = await waitFor(() => said.length > s5, 10000);
+    check('你回來了 → 才說出口', !!spoke, spoke ? said.slice(s5).join('').slice(0, 120) : '沒有開口（可能大腦判斷略過）');
+    await waitFor(() => state() === 'idle', 60000);
+  }
+
+  if (!only) {
   // ── 三、叫他停 ──────────────────────────────────────────────────────
   log('── 叫他停');
   ask('慢慢跟我講一個長一點的故事，大概十句話。');
   await waitFor(() => state() === 'speaking', 60000);
   await sleep(1000);
-  n = decisions.length;
+  const n = decisions.length;
   inject(stop);
   const d4 = await waitFor(() => decisions[n], 20000);
   const stopped = await waitFor(() => state() === 'idle', 8000);
   check('叫他停 → 馬上停', !!d4 && d4.action === 'STOP' && !!stopped, d4 ? `「${d4.text}」→ ${d4.action}，${stopped ? '已回到待命' : '沒有停'}` : '沒有判斷');
+
+  }
 
   const ok = results.every(Boolean);
   log(ok ? `插話測試 ${results.length} 項全部通過` : `插話測試：${results.filter((x) => !x).length}／${results.length} 項失敗`);

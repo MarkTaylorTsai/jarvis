@@ -16,6 +16,7 @@ import { readAnswer, isStandby } from './answer.mjs';
 import { Tasks } from './tasks.mjs';
 import { Judge, isEcho } from './judge.mjs';
 import { Observer } from './observer.mjs';
+import { Presence } from './presence.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import { EventEmitter } from 'node:events';
@@ -34,7 +35,9 @@ app.setPath('userData', TESTING ? path.join(os.tmpdir(), 'jarvis-test-profile') 
 const GOT_LOCK = TESTING || app.requestSingleInstanceLock();
 if (!GOT_LOCK) app.quit();
 
-let cfg, win, tray, stt, tts, brain, wake, control, assist, tasks, observer;
+let cfg, win, tray, stt, tts, brain, wake, control, assist, tasks, observer, presence;
+let holding = null;            // 主動開口的這一輪：大腦的話先收著，確定你在電腦前才唸
+let pendingSurprise = null;    // 準備好、但你不在電腦前而還沒說的話：{ lines, at }
 const dueQueue = [];           // 還沒唸的提醒和背景工作結果（Jarvis 正在忙時先排著）：{ kind, item }
 let state = 'idle';            // idle | listening | thinking | speaking
 let listenMode = 'direct';     // direct：你喊了他或按了快捷鍵；followup：他說完話後順便聽你接話；confirm：等你回答可以嗎
@@ -52,10 +55,15 @@ const probe = new EventEmitter();   // 給測試看流程走到哪裡，平常�
 const log = (...a) => console.log(new Date().toLocaleTimeString('zh-TW', { hour12: false }), ...a);
 const send = (channel, ...args) => { if (win && !win.isDestroyed()) win.webContents.send(channel, ...args); };
 
+function trayTip() {
+  const n = tasks?.running().length || 0;
+  if (tray) tray.setToolTip('Jarvis：' + { idle: '待命', listening: '聆聽中', thinking: '處理中', speaking: '說話中' }[state] + (n ? `・背景 ${n} 件工作` : ''));
+}
+
 function setState(next, note) {
   state = next;
   send('state', next, note || '');
-  if (tray) tray.setToolTip('Jarvis：' + { idle: '待命', listening: '聆聽中', thinking: '處理中', speaking: '說話中' }[next]);
+  trayTip();
   if (next === 'idle' && dueQueue.length) setImmediate(deliverDue);
   updateBarge();
 }
@@ -168,6 +176,7 @@ ${overheardList(items)}
 // 停下正在說的話和正在做的事。等大腦真的停好（收到這一輪的結束），下一輪才不會跟殘留的結果混在一起。
 async function cutOff() {
   accepting = false;
+  holding = null;
   send('stop-listening');
   hush();
   settleConfirm(false);
@@ -282,6 +291,8 @@ ipcMain.on('utterance', async (_e, bytes) => {
 function ask(text, opts = {}) {
   probe.emit('ask', { text, opts });
   lastUser = opts.overheard || opts.proactive ? lastUser : text;
+  holding = opts.proactive ? [] : null;
+  if (pendingSurprise && !opts.proactive && !opts.overheard) dropSurprise('使用者回來後先跟你說了別的事');
   // 最近看過一眼螢幕的話，讓大腦知道你剛才在做什麼（每次觀察只講一次）。
   const o = observer?.last;
   if (o && !o.noted && Date.now() - o.at < 40 * 60000) { o.noted = true; brain.note(`你 ${Math.round((Date.now() - o.at) / 60000)} 分鐘前看了一眼螢幕：使用者在${o.activity}`); }
@@ -458,14 +469,15 @@ function startBrain() {
   // 大腦有時會在兩次工具呼叫之間冒出英文旁白（「Now I'll…」）。整句沒有中文的先扣著：
   // 後面接著用工具就丟掉，後面是正常回覆或這一輪結束才唸出來。
   let held = [];
-  const release = () => { for (const s of held) say(s); held = []; };
+  const speak = (s) => (holding ? holding.push(s) : say(s));
+  const release = () => { for (const s of held) speak(s); held = []; };
   const splitter = new SentenceSplitter((s) => {
     if (!accepting || skipped) return;
     // 大腦判斷剛才聽到的是旁人在說話：什麼都不唸，這一輪結束就回到待命。
     if (s.replace(/[\s〔〕\[\]【】「」。.]/g, '') === '略過') { skipped = true; noFollowUp = true; log('略過：不是對 Jarvis 說的'); return; }
     if (!/[㐀-鿿]/.test(s) && s.length > 12) { held.push(s); return; }
     release();
-    say(s);
+    speak(s);
   });
   resetSpeech = () => { splitter.reset(); held = []; };
   brain.on('text', (d) => { if (accepting) splitter.push(d); });
@@ -485,6 +497,7 @@ function startBrain() {
     if (!accepting) return;                // 這一輪是被打斷的：殘留的話不唸，狀態交給快捷鍵那邊
     splitter.flush();
     release();
+    if (holding) { const lines = holding; holding = null; holdSurprise(r.ok && !skipped ? lines : []); return; }
     if (!r.ok) say('這次沒有做完，原因是：' + String(r.error).slice(0, 80));
     if (sentencesQueued === 0) { if (!runLater()) setState('idle'); }
     else afterSpeech();
@@ -493,6 +506,7 @@ function startBrain() {
     log('大腦錯誤', e.message);
     settleConfirm(false);
     turnDone = true;
+    if (holding) { holding = null; if (state === 'thinking') setState('idle'); return; }   // 主動開口失敗：不出聲
     if (brainFails === 0 && accepting) say('我這邊出了點問題，請再說一次。');
     else if (state === 'thinking') setState('idle', '大腦沒有回應');
   });
@@ -607,7 +621,7 @@ app.whenReady().then(async () => {
     },
   });
   tasks.on('finished', onTaskFinished);
-  tasks.on('change', (n) => send('tasks', n));
+  tasks.on('change', () => { send('tasks', tasks.running().map((t) => t.title)); trayTip(); });
   startBrain();
   if (cfg.bargeIn) {
     judge = new Judge(cfg, brain.env(), log);
@@ -633,7 +647,11 @@ app.whenReady().then(async () => {
     const { bargeTest } = await import('./test/bargetest.mjs');
     let ok = false;
     try {
+      let here = true;                     // 假裝你在不在電腦前
+      presence = { canSpeak: () => here, canLook: () => here };
+      setInterval(checkSurprise, 1000);
       ok = await bargeTest({ tts, log, probe, work: cfg.cwd, ask: (t) => ask(t), state: () => state,
+        surprise, setHere: (v) => { here = v; },
         inject: (pcm) => ipcMain.emit('barge-utterance', {}, new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength)) });
     } catch (e) { log('測試出錯：' + e.stack); }
     try { fs.rmSync(testRoot, { recursive: true, force: true }); } catch {}
@@ -642,20 +660,63 @@ app.whenReady().then(async () => {
 });
 
 // ── 定時觀察與驚喜 ──────────────────────────────────────────────────────
+const isFree = () => state === 'idle' && !confirm && turnDone && !dueQueue.length;
+
+// 主動開口的話準備好了：你在電腦前就馬上說；不在就先留著，等你回來動了滑鼠鍵盤一陣子再說（最多留一小時）。
+function holdSurprise(lines) {
+  if (!lines.length) { if (!runLater()) setState('idle'); return; }
+  pendingSurprise = { lines, at: Date.now() };
+  log('驚喜：準備好了「' + lines.join('').slice(0, 80) + '」');
+  if (!runLater()) setState('idle');
+  if (!presence?.canSpeak()) log('驚喜：你現在不在電腦前，先留著等你回來');
+  checkSurprise();
+}
+
+function dropSurprise(why) {
+  if (!pendingSurprise) return;
+  pendingSurprise = null;
+  log('驚喜：沒說出口（' + why + '）');
+  brain?.note('你剛才準備要主動跟使用者說的話沒有說出口（' + why + '），使用者沒有聽到。');
+}
+
+function checkSurprise() {
+  if (!pendingSurprise) return;
+  if (Date.now() - pendingSurprise.at > 60 * 60000) { dropSurprise('使用者一直不在電腦前'); return; }
+  if (!isFree() || !presence?.canSpeak()) return;
+  const { lines, at } = pendingSurprise;
+  pendingSurprise = null;
+  const late = Math.round((Date.now() - at) / 60000);
+  if (late >= 1) brain?.note(`你剛才準備好的那句話，等到使用者回到電腦前（${late} 分鐘後）才說出口。`);
+  log('驚喜：開口' + (late >= 1 ? `（等了 ${late} 分鐘你才回來）` : ''));
+  setState('speaking');
+  turnDone = true;
+  noFollowUp = false;
+  sentencesQueued = sentencesPlayed = 0;
+  for (const s of lines) say(s);
+}
+
+// 觀察員想到一個驚喜：交給大腦準備要說的話（先不唸），準備好之後確定你在電腦前才說。
+function surprise(obs) {
+  if (state !== 'idle') return;
+  log('驚喜：' + obs.surprise);
+  ask(`你剛才定時醒來看了一眼使用者的螢幕：他在${obs.activity}。你想到一個可以給他的小驚喜：${obs.surprise}
+如果開口真的會讓他開心或對他有幫助，就用一兩句輕鬆、有創意的話說出來；需要的話可以先做一點準備（例如查資料、想好內容），但不要做有風險、花錢、對外發送或改動他檔案的事。系統會等確定他坐在電腦前才把你的話唸出來，可能晚幾分鐘，所以不要寫「剛剛」「現在」這類綁時間的字。不要提到你是看了螢幕才知道的，也不要說「驚喜」這兩個字，自然一點。覺得不適合打擾，整個回覆只寫「〔略過〕」。`, { proactive: true });
+}
+
 function startObserver(dir) {
+  if (!presence) {
+    presence = new Presence({ idleSeconds: () => powerMonitor.getSystemIdleTime(), locked: () => powerMonitor.getSystemIdleState(60) === 'locked' });
+    presence.onSample = checkSurprise;
+    presence.start();
+  }
   observer = new Observer({
     cfg, env: brain.env(), dir, memory: assist.memory, log,
     host: {
       capture: async () => (await captureScreens('cursor')).shots[0]?.jpeg || null,
-      isFree: () => state === 'idle' && !confirm && turnDone && !dueQueue.length,
-      // 你在電腦前（三分鐘內動過滑鼠鍵盤）而且沒有鎖定，才看
-      userActive: () => powerMonitor.getSystemIdleTime() < 180 && powerMonitor.getSystemIdleState(60) !== 'locked',
-      onSurprise: (obs) => {
-        if (state !== 'idle') return;
-        log('驚喜：' + obs.surprise);
-        ask(`你剛才定時醒來看了一眼使用者的螢幕：他在${obs.activity}。你想到一個可以給他的小驚喜：${obs.surprise}
-如果現在開口真的會讓他開心或對他有幫助，就用一兩句輕鬆、有創意的話說出來；需要的話可以先做一點準備（例如查資料、想好內容），但不要做有風險、花錢、對外發送或改動他檔案的事。不要提到你是看了螢幕才知道的，也不要說「驚喜」這兩個字，自然一點。覺得現在不適合打擾，整個回覆只寫「〔略過〕」。`, { proactive: true });
-      },
+      isFree,
+      // 你正在用電腦（一分鐘內動過滑鼠鍵盤、最近幾分鐘一直有在用）而且沒有鎖定，才看
+      userActive: () => presence.canLook(),
+      onSurprise: surprise,
       onLearned: (summary) => brain?.note('你剛根據螢幕觀察更新了使用者的工作習慣（記憶「工作習慣（觀察）」）：' + summary),
     },
   });
@@ -672,14 +733,16 @@ async function shots() {
   send('info', { model: 'OPUS 5.5', hotkey: 'CTRL+ALT+J', wake: 'preview' });
   send('engine', 'remote');
   const steps = [['idle', '說 Hey Jarvis', '', ''], ['listening', '', '', ''], ['thinking', 'Bash', '幫我看一下公司網站現在正不正常', ''], ['speaking', '', '幫我看一下公司網站現在正不正常', '網站正常，登入頁回應兩百，三個模型也都在線上。今天到目前為止有四十二個人登入，尖峰在早上十點左右，平均回應時間零點八秒，比昨天快一點。錯誤紀錄裡有兩筆逾時，都是凌晨備份的時候發生的，看起來不影響使用者。需要我順便看一下今天的使用紀錄，或是把這些整理成一份報告放到桌面嗎？']];
-  send('tasks', 2);
   // 順便把反應爐圖形存成系統匣圖示
   const icon = await win.webContents.executeJavaScript("document.getElementById('reactor').toDataURL('image/png')");
   fs.writeFileSync(path.join(HERE, 'web', 'icon.png'), Buffer.from(icon.split(',')[1], 'base64'));
+  // 待命截一張；接著背景有兩件工作在跑：他有空時顯示 WORKING，其他狀態在右上角顯示
+  steps.splice(1, 0, ['working', '說 Hey Jarvis', '', '']);
   for (const [st, note, user, reply] of steps) {
+    if (st === 'working') send('tasks', ['整理這週的會議記錄', '比較三家機票價格']);
     if (user) send('caption', 'user', user);
     if (reply) send('caption', 'jarvis', reply);
-    send('state', st, note);
+    send('state', st === 'working' ? 'idle' : st, note);
     await new Promise((r) => setTimeout(r, 900));
     fs.writeFileSync(path.join(dir, st + '.png'), (await win.webContents.capturePage()).toPNG());
   }

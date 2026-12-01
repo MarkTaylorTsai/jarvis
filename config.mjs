@@ -31,7 +31,7 @@ export const DEFAULTS = {
   observeModel: 'claude-haiku-5-5',   // 看螢幕、寫觀察用的模型
   surpriseMinutes: 120,               // 主動開口給驚喜，至少間隔幾分鐘
   bargeIn: true,                      // 他在處理或說話時也繼續聽，由另一個小模型判斷要不要讓你插話
-  judgeModel: 'claude-haiku-5-5',     // 判斷插話用的模型，要快
+  judgeModel: 'claude-sonnet-5-5',    // 判斷插話用的模型：判錯會丟掉手上的事，用準一點的
   // Edge 語音，照順序試，用第一個合成得出來的；全部失敗才用 Windows 內建語音。
   voices: ['zh-TW-YunJheNeural', 'zh-CN-YunjianNeural', 'zh-CN-YunxiNeural'],
   voiceRate: '+33%',                  // 比原本的 +6% 快 1.25 倍

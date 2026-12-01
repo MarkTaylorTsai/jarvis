@@ -10,9 +10,10 @@ import { Planner, parseWhen } from '../planner.mjs';
 import { needsConfirm, describe } from '../brain.mjs';
 import { readAnswer, isStandby } from '../answer.mjs';
 import { Tasks, describeTask } from '../tasks.mjs';
-import { isEcho, parseAction } from '../judge.mjs';
+import { isEcho, parseAction, checkStop } from '../judge.mjs';
 import { Observer, parseLook } from '../observer.mjs';
-import { speakable, SentenceSplitter } from '../tts.mjs';
+import { Presence } from '../presence.mjs';
+import { speakable, SentenceSplitter, Tts } from '../tts.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-unit-'));
 let passed = 0;
@@ -265,6 +266,9 @@ t('插話：認出自己的回音、讀懂判斷員的答案', () => {
   assert.equal(parseAction('cut in'), 'CUT_IN');
   assert.equal(parseAction('不知道'), 'IGNORE');                          // 看不懂就當作不理，不會亂打斷
   assert.equal(parseAction(''), 'IGNORE');
+  assert.equal(checkStop('STOP', '美女晚餐要吃什麼?我想說去吃火鍋'), 'LATER');   // 判斷員誤判要停：改成等一下
+  for (const w of ['停', '好了好了，不用講了', 'Jarvis 安靜一下', '算了', '別說了', 'stop']) assert.equal(checkStop('STOP', w), 'STOP');
+  assert.equal(checkStop('IGNORE', '停'), 'IGNORE');
 });
 
 await (async () => {
@@ -308,6 +312,49 @@ await (async () => {
   assert.equal(parseLook('前面有字 {"activity":"  看文件 ","okToSpeak":false} 後面也有').okToSpeak, false);
   assert.equal(parseLook('{"activity":""}'), null);
   passed++; console.log('通過  定時觀察：只在有空且你在時看、截圖不留、驚喜有間隔、整理工作習慣');
+})();
+
+t('在不在電腦前：只看滑鼠鍵盤，剛碰一下不算、離開了就不開口', () => {
+  let clock = 0, idle = 999, locked = false;
+  const p = new Presence({ idleSeconds: () => idle, locked: () => locked, now: () => clock });
+  const step = (sec, idleNow) => { for (let i = 0; i < sec / 5; i++) { clock += 5000; idle = typeof idleNow === 'function' ? idleNow() : idleNow; p.sample(); } };
+  step(600, 999);                                         // 離開十分鐘
+  assert.equal(p.canLook(), false);
+  assert.equal(p.canSpeak(), false);
+  step(5, 1);                                             // 只碰了一下滑鼠
+  assert.equal(p.canSpeak(), false);
+  assert.equal(p.canLook(), false);
+  step(20, 2);                                            // 回來用了二十秒
+  assert.equal(p.canSpeak(), true);
+  assert.equal(p.canLook(), true);
+  locked = true;
+  assert.equal(p.canSpeak(), false);                      // 鎖定了
+  locked = false;
+  let since = 0;
+  step(40, () => (since += 5));                           // 停下來四十秒沒動（例如走開了）
+  assert.equal(p.canSpeak(), false);                      // 不開口
+  assert.equal(p.canLook(), true);                        // 一分鐘內還可以看一眼
+  step(60, () => (since += 5));
+  assert.equal(p.canLook(), false);                       // 超過一分鐘：也不看
+});
+
+await (async () => {
+  let taiwanUp = false;
+  const logs = [];
+  const tts = new Tts({ voices: ['台灣', '備用'] }, (m) => logs.push(m));
+  tts.recoverEvery = 30;
+  tts.once = async (voice) => { if (voice === '台灣' && !taiwanUp) throw new Error('壞了'); return Buffer.from(voice); };
+  assert.equal(String(await tts.synth('第一句')), '備用');                // 台灣語音壞了：換備用
+  assert.equal(String(await tts.synth('第二句')), '備用');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(tts.voice, '備用');                                          // 還沒好：繼續用備用
+  taiwanUp = true;
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(tts.voice, '台灣');                                          // 好了：自動換回來
+  assert.equal(String(await tts.synth('第三句')), '台灣');
+  assert.equal(tts.recovery, null);
+  assert.ok(logs.some((m) => /恢復/.test(m)));
+  passed++; console.log('通過  語音：原本的聲音壞了先換備用，好了自動換回來');
 })();
 
 t('要唸的文字：去掉符號、不會讓語音服務出錯；切句與重設', () => {

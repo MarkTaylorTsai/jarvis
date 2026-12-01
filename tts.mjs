@@ -15,6 +15,12 @@ export function speakable(text) {
     .trim();
 }
 
+// 測試用的句子每次都不一樣：微軟會快取唸過的句子，固定一句的話語音壞了也可能測得過。
+function testLine() {
+  const d = new Date();
+  return `語音測試，現在是${d.getHours()}點${d.getMinutes()}分${d.getSeconds()}秒，一切正常。`;
+}
+
 export class Tts {
   constructor(cfg, log = () => {}) {
     this.cfg = cfg;
@@ -25,13 +31,43 @@ export class Tts {
     this.fails = 0;
     this.downUntil = 0;
     this.queue = Promise.resolve();   // 一次只合成一句：多句同時用同一條連線，一句失敗會把其他句一起拖垮
+    this.recovery = null;             // 換成備用語音之後，定時在背景試原本的語音，好了就換回來
+    this.recoverEvery = 5 * 60000;
+  }
+
+  // 用自己的連線試一個語音合不合成得出來，不影響正在用的那條連線。
+  async probe(voice) {
+    const saved = this.client;
+    this.client = null;
+    try { await this.once(voice, testLine()); return true; } catch { return false; }
+    finally { try { this.client?.close(); } catch {} this.client = saved; }
+  }
+
+  watchRecovery() {
+    if (this.recovery || this.at === 0) return;
+    this.recovery = setInterval(async () => {
+      if (this.at === 0) { clearInterval(this.recovery); this.recovery = null; return; }
+      const first = this.voices[0];
+      // 排進合成的佇列裡試，不會跟正在唸的句子搶連線
+      const ok = await (this.queue = this.queue.then(() => this.probe(first)).catch(() => false));
+      if (ok && this.at !== 0) {
+        try { this.client?.close(); } catch {}
+        this.client = null;
+        this.at = 0;
+        this.fails = 0;
+        clearInterval(this.recovery);
+        this.recovery = null;
+        this.log('語音 ' + first + ' 恢復了，換回來');
+      }
+    }, this.recoverEvery);
+    this.recovery.unref?.();
   }
 
   get voice() { return this.voices[this.at] || null; }
 
   // 啟動時用一句完整的話試一輪，停在第一個合成得出來的語音。
   async pick() {
-    return (await this.synth('語音系統測試，一切正常。')) ? this.voice : null;
+    return (await this.synth(testLine())) ? this.voice : null;
   }
 
   async once(voice, text) {
@@ -80,13 +116,14 @@ export class Tts {
       } catch (e) {
         try { this.client?.close(); } catch {}
         this.client = null;
-        // 這個語音失敗了：還有下一個就換過去（這次啟動期間不再回頭），已經是最後一個就再試一次。
+        // 這個語音失敗了：還有下一個就換過去（背景定時試原本的語音，好了再換回來），已經是最後一個就再試一次。
         this.fails++;
         if (this.fails < 2 && tries === 0) continue;          // 偶發的失敗：同一個聲音再試一次
         if (this.voice === voice && this.at < this.voices.length - 1) {
           this.at++;
           this.fails = 0;
-          this.log('語音 ' + voice + ' 合成失敗，改用 ' + this.voice);
+          this.log('語音 ' + voice + ' 合成失敗，改用 ' + this.voice + '（每 ' + Math.round(this.recoverEvery / 60000) + ' 分鐘試一次原本的語音）');
+          this.watchRecovery();
         } else if (this.voice === voice && tries > 0) {
           this.downUntil = Date.now() + 60000;
           return null;

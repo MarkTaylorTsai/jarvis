@@ -4,8 +4,13 @@ const SR = 16000;
 const LABEL = {
   idle: ['STANDBY', '待命'], listening: ['LISTENING', '聆聽中，請說話'],
   thinking: ['PROCESSING', '處理中'], speaking: ['SPEAKING', '回報中'],
+  working: ['WORKING', '背景工作中'],
 };
 let state = 'idle';
+let stateNote = '';
+let bg = [];                   // 背景正在跑的工作（標題）
+// 畫面上看到的狀態：他有空、但背景有工作在跑，就顯示 WORKING（麥克風和喚醒詞照樣當作待命）
+const look = () => (state === 'idle' && bg.length ? 'working' : state);
 let wakeOn = false;
 
 // ── 麥克風 ────────────────────────────────────────────────────────────
@@ -200,12 +205,23 @@ window.jarvis.on('chime', () => {   // 被喚醒時的兩聲短音
 
 // ── 文字 ──────────────────────────────────────────────────────────────
 let replyTurn = '';
+function paint() {
+  const v = look();
+  $('hud').className = v;
+  const [en, zh] = LABEL[v] || [v.toUpperCase(), ''];
+  $('status-en').textContent = v === 'working' && bg.length > 1 ? en + ' ×' + bg.length : en;
+  // 背景有好幾件時輪流顯示標題，每四秒換一件
+  $('status-zh').textContent = v === 'working' ? bg[Math.floor(Date.now() / 4000) % bg.length] : (stateNote ? zh + '・' + stateNote : zh);
+  // 他在聽、在想、在說話時，背景工作改在右上角顯示
+  const tag = $('tag-tasks');
+  tag.textContent = bg.length && v !== 'working' ? 'WORKING ×' + bg.length : '';
+  tag.title = bg.length ? '背景工作：' + bg.join('、') : '背景工作';
+  tag.className = 'tag' + (tag.textContent ? ' on' : '');
+}
 window.jarvis.on('state', (next, note) => {
   state = next;
-  $('hud').className = next;
-  const [en, zh] = LABEL[next] || [next.toUpperCase(), ''];
-  $('status-en').textContent = en;
-  $('status-zh').textContent = note ? zh + '・' + note : zh;
+  stateNote = note || '';
+  paint();
 });
 window.jarvis.on('caption', (who, text) => {
   if (who === 'detail') { $('user').textContent = text; return; }
@@ -216,9 +232,9 @@ window.jarvis.on('caption', (who, text) => {
   reply.scrollTop = reply.scrollHeight;            // 永遠顯示最新的那幾行
   reply.classList.toggle('more', reply.scrollHeight > reply.clientHeight + 2);
 });
-window.jarvis.on('tasks', (n) => {
-  $('tag-tasks').textContent = n > 0 ? 'BG ×' + n : '';
-  $('tag-tasks').className = 'tag' + (n > 0 ? ' on' : '');
+window.jarvis.on('tasks', (list) => {
+  bg = Array.isArray(list) ? list.map(String) : Array.from({ length: Number(list) || 0 }, () => '背景工作');
+  paint();
 });
 window.jarvis.on('activity', (name) => { $('status-zh').textContent = '處理中・' + name; });
 window.jarvis.on('engine', (engine) => {
@@ -235,11 +251,12 @@ window.jarvis.on('info', async (info) => {
     try { await micReady(); } catch (e) { $('status-zh').textContent = '麥克風打不開：' + e.message; $('tag-wake').className = 'tag off'; }
   }
 });
+setInterval(() => { if (look() === 'working' && bg.length > 1) paint(); }, 4000);
 setInterval(() => { $('clock').textContent = new Date().toLocaleTimeString('zh-TW', { hour12: false }); }, 1000);
 
 // ── HUD 動畫 ──────────────────────────────────────────────────────────
-const TONE = { idle: [56, 200, 255], listening: [77, 255, 195], thinking: [255, 179, 71], speaking: [90, 169, 255] };
-const SPIN = { idle: 0.25, listening: 0.6, thinking: 2.2, speaking: 0.9 };
+const TONE = { idle: [56, 200, 255], listening: [77, 255, 195], thinking: [255, 179, 71], speaking: [90, 169, 255], working: [185, 140, 255] };
+const SPIN = { idle: 0.25, listening: 0.6, thinking: 2.2, speaking: 0.9, working: 1.1 };
 const reactor = $('reactor'), wave = $('wave');
 const dpr = Math.max(1, window.devicePixelRatio || 1);
 for (const c of [reactor, wave]) { c.width = c.clientWidth * dpr; c.height = c.clientHeight * dpr; }
@@ -260,7 +277,8 @@ function arc(r, from, to, width, alpha) {
 function draw(now) {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
-  const target = TONE[state] || TONE.idle;
+  const v = look();
+  const target = TONE[v] || TONE.idle;
   for (let i = 0; i < 3; i++) tone[i] += (target[i] - tone[i]) * 0.12;
 
   // 音量：說話時取輸出的頻譜，其餘取麥克風
@@ -272,12 +290,14 @@ function draw(now) {
     want = Math.min(1, s / 38 / 150);
   } else if (state === 'listening' || state === 'idle') {
     want = Math.min(1, micLevel * (state === 'listening' ? 9 : 4));
+  } else if (v === 'working') {
+    want = 0.15 + 0.12 * Math.sin(now / 420);   // 背景在跑：慢慢地呼吸
   } else {
     want = 0.25 + 0.2 * Math.sin(now / 160);
   }
   level += (want - level) * 0.3;
   outLevel = level;
-  angle += dt * (SPIN[state] || 0.3) * (1 + level * 1.5);
+  angle += dt * (SPIN[v] || 0.3) * (1 + level * 1.5);
 
   // ── 反應爐 ──
   const S = reactor.width, R = S / 2;
