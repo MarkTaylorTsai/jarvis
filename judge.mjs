@@ -3,15 +3,17 @@
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { isLoginError } from './login.mjs';
 
-export const ACTIONS = ['STOP', 'CUT_IN', 'LATER', 'IGNORE'];
+export const ACTIONS = ['STOP', 'CUT_IN', 'LATER', 'IGNORE', 'SAY'];
 
 const SYSTEM = `你是語音助理 Jarvis 的「插話判斷員」。Jarvis 正在處理事情或正在說話時，麥克風聽到了一句話（已經轉成文字，可能有錯字）。
-你要判斷這句話該怎麼處理，只能回覆下面其中一個詞，不要寫任何其他字：
+你要判斷這句話該怎麼處理，只能回覆下面其中一個詞，不要寫任何其他字（只有 SAY 後面要接回答）：
 
 STOP：使用者要 Jarvis 停下來、別說了、安靜、算了、不用了。
 CUT_IN：使用者在對 Jarvis 說話，而且要他立刻改變正在做的事：糾正他（「不對」「不是那個」「我是說…」）、改需求、補上會讓目前這件事做法不同的資訊、或是很急的新要求。
 LATER：使用者在對 Jarvis 說話，但不需要打斷目前的事：另一個獨立的要求或問題、「順便也幫我…」、閒聊。等 Jarvis 這一輪做完再處理。
 IGNORE：不是對 Jarvis 說的或沒有意義：旁人聊天、講電話、電視或影片的聲音、Jarvis 自己聲音的回音（內容跟 Jarvis 正在說的話很像）、只有「嗯」「喔」「對對」之類的附和、不完整的片段。
+
+SAY：<回答>：只有題目附了「目前的狀態」時才能用。使用者在問 Jarvis 的進度、現在在做什麼、做到哪裡、做好了沒，或是在確認他聽不聽得到、還在不在。只根據題目給的狀態，用一兩句口語的台灣繁體中文直接回答，寫在「SAY：」後面，不要條列、不要符號。Jarvis 手上的事不會停。狀態裡沒有的事不要編；要查東西、要動手才答得出來的，選 LATER。
 
 判斷原則：
 - 使用者有叫「Jarvis」或內容明顯在回應 Jarvis 正在說的話，就是在對他說。對 Jarvis 剛說的內容有反應（評論、驚訝、懷疑、抱怨、罵他笨、反問他）也是在對他說：要他改做法選 CUT_IN，其他選 LATER，不要選 IGNORE。
@@ -24,11 +26,19 @@ IGNORE：不是對 Jarvis 說的或沒有意義：旁人聊天、講電話、電
 「對了，順便提醒我五點開會」→ LATER；「Jarvis 等一下幫我查天氣」→ LATER；
 「欸你晚餐要吃什麼？」→ IGNORE；「喂，我晚點回你電話」→ IGNORE；「嗯嗯」→ IGNORE。
 （Jarvis 正在說明管理員和業務的權限）「好像都是全能的耶」→ LATER；「你不是很笨嗎？」→ LATER；「不是這個頁面啦」→ CUT_IN。
+- 題目寫了「聲紋確認是使用者本人」時：除非明顯是在跟別人講話或講電話，不然就是對 Jarvis 說的，不要選 IGNORE。
 - 每一題都是獨立的，只看這一題給的資料。`;
 
 export function parseAction(text) {
   const m = String(text || '').toUpperCase().match(/STOP|CUT_IN|CUT IN|LATER|IGNORE/);
   return m ? m[0].replace(' ', '_') : 'IGNORE';
+}
+
+// 判斷員的回覆 → { action, say }。SAY 要有內容才算。
+export function parseReply(text) {
+  const m = String(text || '').match(/^\s*SAY\s*[：:]\s*([\s\S]+)/i);
+  const say = m ? m[1].replace(/\s+/g, ' ').trim().slice(0, 300) : '';
+  return say ? { action: 'SAY', say } : { action: parseAction(text), say: '' };
 }
 
 export class Judge {
@@ -83,7 +93,7 @@ export class Judge {
     if (!p) return;
     this.pending = null;
     clearTimeout(p.timer);
-    p.resolve(parseAction(text));
+    p.resolve(parseReply(text));
   }
 
   stop() {
@@ -96,17 +106,20 @@ export class Judge {
   }
 
   // ctx = { doing, saying, lastUser, heard } → 'STOP' | 'CUT_IN' | 'LATER' | 'IGNORE'
-  decide(ctx) {
-    const job = this.chain.then(() => this.ask(ctx)).then((a) => {
-      const b = checkStop(a, ctx.heard);
-      if (b !== a) this.log(`插話判斷說要停，但「${ctx.heard}」裡沒有要他停的字，改成等一下再看`);
-      return b;
+  decide(ctx) { return this.decideFull(ctx).then((r) => (r.action === 'SAY' ? 'LATER' : r.action)); }
+
+  // 有附 status（目前的狀態）時，判斷員可以直接回答進度：→ { action, say }
+  decideFull(ctx) {
+    const job = this.chain.then(() => this.ask(ctx)).then((r) => {
+      const b = checkStop(r.action, ctx.heard);
+      if (b !== r.action) this.log(`插話判斷說要停，但「${ctx.heard}」裡沒有要他停的字，改成等一下再看`);
+      return { ...r, action: b };
     });
     this.chain = job.catch(() => {});
     return job;
   }
 
-  ask({ doing = '', saying = '', lastUser = '', heard = '', earlier = [] }) {
+  ask({ doing = '', saying = '', lastUser = '', heard = '', earlier = [], status = '', mine = false }) {
     // 工作階段的內容會越積越多，問了一陣子就換一個新的，保持快。
     if (!this.s || this.used >= 30) { this.stop(); this.start(); }
     this.used++;
@@ -114,9 +127,9 @@ export class Judge {
 使用者上一句交代 Jarvis 的話：${lastUser || '（沒有）'}
 Jarvis 最近說出口的話：${saying || '（還沒開口）'}
 ${earlier.length ? '在這之前聽到、還沒處理的話：' + earlier.map((h) => '「' + h.text + '」').join('') + '\n' : ''}剛才聽到的話：「${heard}」
-回覆 STOP、CUT_IN、LATER 或 IGNORE。`;
+${status ? '目前的狀態：\n' + status + '\n' : ''}${mine ? '聲紋確認是使用者本人說的。\n' : ''}回覆 STOP、CUT_IN、LATER${status ? '、IGNORE，或「SAY：」加上回答' : ' 或 IGNORE'}。`;
     return new Promise((resolve) => {
-      const timer = setTimeout(() => { if (this.pending?.resolve === resolve) { this.pending = null; this.log('插話判斷逾時，當作略過'); resolve('IGNORE'); this.stop(); } }, 15000);
+      const timer = setTimeout(() => { if (this.pending?.resolve === resolve) { this.pending = null; this.log('插話判斷逾時，當作略過'); resolve({ action: 'IGNORE', say: '' }); this.stop(); } }, 15000);
       this.pending = { resolve, timer };
       const cur = this.s;
       cur.waiting.push(prompt);

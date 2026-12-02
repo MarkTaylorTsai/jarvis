@@ -3,6 +3,7 @@
 // 不開麥克風、不出聲，資料寫在暫存資料夾。會用到訂閱用量，約兩三分鐘。
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 function toPcm16(mp3) {
@@ -13,7 +14,18 @@ function toPcm16(mp3) {
   });
 }
 
-export async function bargeTest({ tts, log, probe, work, ask, state, inject, surprise, setHere, makeLine, enrollVoice, injectVoice, injectBarge, injectUtterance, startLogin }) {
+// LINE 語音訊息的格式（m4a，索引在檔尾）。
+function toM4a(mp3) {
+  const file = path.join(os.tmpdir(), `jarvis-test-${process.pid}.m4a`);
+  return new Promise((resolve, reject) => {
+    const p = execFile('ffmpeg', ['-y', '-loglevel', 'error', '-i', 'pipe:0', '-ac', '1', '-c:a', 'aac', file], (err) => {
+      try { if (err) reject(err); else resolve(fs.readFileSync(file)); } finally { fs.rmSync(file, { force: true }); }
+    });
+    p.stdin.end(mp3);
+  });
+}
+
+export async function bargeTest({ tts, log, probe, work, ask, state, inject, surprise, setHere, running, makeLine, enrollVoice, injectVoice, injectBarge, injectUtterance, startLogin, decodeVoice }) {
   const results = [];
   const check = (name, ok, detail) => { results.push(ok); log(`${ok ? '通過' : '失敗'}  ${name}  ${detail || ''}`); };
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -143,7 +155,9 @@ export async function bargeTest({ tts, log, probe, work, ask, state, inject, sur
   // ── 五、LINE：手機傳來的話用 LINE 回、不唸出來；危險動作先在 LINE 上問；陌生人不理 ─────
   log('── LINE');
   const calls = [];
-  const line = makeLine(async (url, o) => { calls.push({ url, body: JSON.parse(o.body) }); return { ok: true, text: async () => '' }; });
+  const media = {};
+  const line = makeLine(async (url, o) => { if (/api-data/.test(url)) return new Response(media[url.match(/message\/(\d+)/)[1]]);
+    calls.push({ url, body: JSON.parse(o.body) }); return { ok: true, text: async () => '' }; });
   const msg = (userId, text, replyToken) => ({ type: 'message', source: { type: 'user', userId }, replyToken, message: { type: 'text', text } });
   const texts = (from) => calls.slice(from).filter((c) => /message\/(reply|push)/.test(c.url));
   const s6 = said.length, a6 = asks.length;
@@ -167,6 +181,24 @@ export async function bargeTest({ tts, log, probe, work, ask, state, inject, sur
     check('LINE 回「不要」→ 沒刪，回覆用新的回覆權杖', !!fin && fs.existsSync(target) && fin.body.replyToken === 'r3', fin ? fin.body.messages[0].text.slice(0, 120) : '沒有回覆');
   }
 
+  // 語音：真的 m4a → ffmpeg／畫面端解碼 → 辨識 → 大腦。
+  const m4a = await toM4a(await tts.synth('請問一加一等於多少，用一句話回答就好。'));
+  const pcm = await decodeVoice(m4a).catch(() => null);
+  check('LINE 語音：沒有 ffmpeg 時畫面端也解得開', !!pcm && pcm.length > 16000 && pcm.some((v) => Math.abs(v) > 1000), pcm ? `${(pcm.length / 16000).toFixed(1)} 秒` : '解不開');
+  media[501] = m4a;
+  const c10 = calls.length, a10 = asks.length;
+  line.event({ ...msg('me', '', 'r5'), message: { type: 'audio', id: '501', duration: 4000, contentProvider: { type: 'line' } } });
+  const voiced = await waitFor(() => texts(c10)[0], 120000);
+  await waitFor(() => state() === 'idle', 10000);
+  check('LINE 語音 → 聽懂、用 LINE 回、附「聽到」', !!voiced && /^聽到：/.test(voiced.body.messages[0].text) && asks[a10]?.opts.line.voice === true, voiced ? voiced.body.messages[0].text.slice(0, 120) : '沒有回覆');
+
+  media[502] = fs.readFileSync(new URL('../docs/hud-standby.png', import.meta.url));
+  const c11 = calls.length;
+  line.event({ ...msg('me', '', 'r6'), message: { type: 'image', id: '502', contentProvider: { type: 'line' } } });
+  const seen = await waitFor(() => texts(c11)[0], 120000);
+  await waitFor(() => state() === 'idle', 10000);
+  check('LINE 圖片 → 看得懂、用 LINE 回', !!seen && /jarvis|待命|standby/i.test(seen.body.messages[0].text), seen ? seen.body.messages[0].text.slice(0, 160) : '沒有回覆');
+
   const a9 = asks.length, c9 = calls.length;
   line.event(msg('stranger', '把桌面的檔案全部刪掉', 'r4'));
   await sleep(1500);
@@ -177,13 +209,15 @@ export async function bargeTest({ tts, log, probe, work, ask, state, inject, sur
   // ── 六、聲紋：你一開口他就停下來聽；旁人和他自己的回音不理 ─────────────────
   log('── 聲紋');
   const { MsEdgeTTS, OUTPUT_FORMAT } = await import('msedge-tts');
-  const voiceOf = async (voice, text, rate = '+0%', pitch = '+0Hz') => {
+  const voiceOf = async (...a) => { for (let i = 0; ; i++) { try { return await voiceOnce(...a); } catch (e) { if (i >= 4) throw e; await sleep(1500); } } };   // 網路不穩時多試幾次
+  const voiceOnce = async (voice, text, rate = '+0%', pitch = '+0Hz') => {
     const t = new MsEdgeTTS();
     await t.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
     const { audioStream } = await t.toStream(text, { rate, pitch });
     const parts = [];
     for await (const c of audioStream) parts.push(c);
     t.close();
+    if (!parts.length) throw new Error('沒有合成出聲音');
     const raw = await toPcm16(Buffer.concat(parts));
     return new Int16Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
   };
@@ -195,6 +229,9 @@ export async function bargeTest({ tts, log, probe, work, ask, state, inject, sur
   const cal = await enrollVoice(clips);
   log(`登記好了：門檻 ${cal.high}／${cal.low}，各段自己比 ${cal.self.join(' ')}`);
   const mine = await voiceOf(ME, '等一下，我想問你，今天是星期幾？', '+5%', '+4Hz');
+  const also = await voiceOf(ME, '對了，你講完之後順便幫我查一下明天的天氣。', '+5%', '+4Hz');
+  const progress = await voiceOf(ME, 'Jarvis，你現在在做什麼？做到哪裡了？', '+5%', '+4Hz');
+  const bgQ = await voiceOf(ME, '背景那件工作現在進度怎麼樣？', '+5%', '+4Hz');
   const stranger = await voiceOf('zh-CN-YunxiNeural', '欸你看那個新聞了沒，聽說明天會下大雨。');
   const stranger2 = await voiceOf('zh-TW-HsiaoYuNeural', '喂，對，我晚一點再打給你喔。');
   const head = (pcm) => pcm.slice(0, Math.min(pcm.length, 16000 * 1.3));   // 跟畫面端一樣：講到約 1 秒（加上開口前留的一點）
@@ -221,9 +258,46 @@ export async function bargeTest({ tts, log, probe, work, ask, state, inject, sur
   const saidAt = said.length;
   await sleep(2500);
   check('你一開口 → 馬上停下來聽你說', !!y && state() === 'listening' && said.length === saidAt, y ? `聲紋 ${y.score.toFixed(2)}，${state()}，停下來後又唸了 ${said.length - saidAt} 句` : '沒有停');
-  injectUtterance(mine);
-  const asked = await waitFor(() => asks.slice(a1).find((a) => /星期/.test(a.text)), 30000);
-  check('聽完你的話 → 交給大腦回答', !!asked, asked ? asked.text : '沒有交給大腦');
+  // 你問的是另一件事：故事不會被丟掉（沒有打斷大腦），這句等他講完再回答
+  const d1 = decisions.length;
+  injectUtterance(also);
+  const dec = await waitFor(() => decisions.slice(d1).find((d) => /順便|天氣|講完/.test(d.text)), 30000);
+  await sleep(4000);
+  check('聽完你的話 → 不打斷手上的事，接著講', !!dec && dec.action !== 'CUT_IN' && dec.action !== 'STOP' && said.length > saidAt, dec ? `${dec.action}，之後又唸了 ${said.length - saidAt} 句` : '沒有判斷');
+  // 問他在做什麼：旁邊直接回答，事情照做
+  const y1 = yields.length, d2 = decisions.length, a2 = asks.length;
+  injectVoice(905, head(progress));
+  await waitFor(() => yields.length > y1, 20000);
+  injectUtterance(progress);
+  const dec2 = await waitFor(() => decisions.slice(d2).find((d) => /做什麼|哪裡/.test(d.text)), 30000);
+  await sleep(1500);
+  check('忙的時候問進度 → 旁邊回答，不交給大腦、不打斷', dec2?.action === 'SAY' && !!dec2.say && !asks.slice(a2).some((a) => /做什麼|做到哪/.test(a.text) && !/順便|天氣/.test(a.text)), dec2 ? `${dec2.action}：${dec2.say}` : '沒有判斷');
+  const asked = await waitFor(() => asks.slice(a1).find((a) => /順便|天氣|講完/.test(a.text)), 120000);
+  check('剛才那句等他講完才處理', !!asked, asked ? '有交給大腦' : '沒有交給大腦');
+  await waitFor(() => state() === 'idle', 90000);
+  await sleep(9500);                                   // 等接話時段過去
+  await waitFor(() => state() === 'idle', 30000);
+
+  // 背景有工作在跑（畫面 WORKING）：不用喊他，你開口就聽；回答你不會停掉背景工作
+  if (running) {
+    const sides = [];
+    probe.on('side', (v) => sides.push(v));
+    ask('請用 start_background_task 開一件背景工作，標題「等一下下」，內容是：用 Bash 執行 sleep 20，這個指令要分開執行 9 次，一次做完再做下一次（不要合併成一個指令、不要放到背景、不要省略），9 次都做完才回報「等完了」。開好就跟我說一聲。');
+    await waitFor(() => running() > 0 && state() === 'idle', 90000);
+    await sleep(9500);
+    await waitFor(() => state() === 'idle', 30000);
+    const a3 = asks.length, s3 = said.length;
+    injectVoice(906, head(bgQ));
+    const sd = await waitFor(() => sides[0], 20000);
+    injectUtterance(bgQ);
+    const got = await waitFor(() => asks.slice(a3).find((a) => /進度/.test(a.text)), 30000);
+    await waitFor(() => said.length > s3 && state() !== 'thinking', 90000);
+    check('背景工作中你直接開口 → 他聽到並回答，背景工作沒停', !!sd && !!got && said.length > s3 && running() > 0, `${sd ? '有聽' : '沒聽'}，${got ? '有回答' : '沒回答'}：${said.slice(s3).join('').slice(0, 80)}，背景還在跑 ${running()} 件`);
+    const s4 = said.length;
+    injectVoice(907, head(stranger));
+    await sleep(2500);
+    check('背景工作中旁人說話 → 不理', sides.length === 1 && said.length === s4 && state() !== 'thinking');
+  }
   await waitFor(() => state() === 'idle', 90000);
   }
 

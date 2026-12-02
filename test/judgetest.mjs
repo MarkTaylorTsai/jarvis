@@ -1,11 +1,10 @@
 // 插話判斷測試（npm run judgetest）：用真的小模型判斷一組情境，看準不準、多快。會用到一點訂閱用量。
-import os from 'node:os';
-import path from 'node:path';
 import { Judge } from '../judge.mjs';
 import { loadConfig } from '../config.mjs';
+import { DATA_DIR } from '../datadir.mjs';
 import { Brain } from '../brain.mjs';
 
-const cfg = loadConfig(path.join(process.env.APPDATA || path.join(os.homedir(), '.config'), 'jarvis'));
+const cfg = loadConfig(DATA_DIR);
 const env = new Brain(cfg).env();
 const judge = new Judge(cfg, env, console.log);
 

@@ -18,6 +18,7 @@ let wakeOn = false;
 // ── 麥克風 ────────────────────────────────────────────────────────────
 let ctx, stream, node, listening = false;
 let chunks = [], speechMs = 0, silenceMs = 0, started = false, floor = 0.004, waitTimer = null, skipMs = 0;
+let maxMs = 180000;            // 一次最多聽多久（設定檔的 listenMaxSeconds），到了就先送出去
 let micLevel = 0;
 
 async function micReady() {
@@ -47,7 +48,7 @@ function onAudio(f32) {
   // 待命時把聲音交給主程式判斷有沒有人喊「Hey Jarvis」（只在這台電腦上判斷）。
   if (!listening) {
     if (barge) bargeVad(f32, rms);
-    else if (wakeOn && state === 'idle') window.jarvis.send('audio', new Uint8Array(toPcm([f32]).buffer));
+    if (wakeOn && state === 'idle') window.jarvis.send('audio', new Uint8Array(toPcm([f32]).buffer));
     return;
   }
   const ms = (f32.length / SR) * 1000;
@@ -66,7 +67,7 @@ function onAudio(f32) {
   }
   chunks.push(f32);
   if (loud) { speechMs += ms; silenceMs = 0; } else silenceMs += ms;
-  if (silenceMs >= 900 || chunks.length * ms >= 28000) finish();
+  if (silenceMs >= 900 || chunks.length * ms >= maxMs) finish();
 }
 
 // 他在處理或說話時也一直聽：門檻比平常高（他自己的聲音會從喇叭漏進來），
@@ -116,7 +117,8 @@ function finish() {
   window.jarvis.send('utterance', new Uint8Array(pcm.buffer));
 }
 
-window.jarvis.on('listen', async (waitSeconds, afterWake) => {
+window.jarvis.on('listen', async (waitSeconds, afterWake, maxSeconds) => {
+  if (maxSeconds > 0) maxMs = maxSeconds * 1000;
   try {
     await micReady();
   } catch (e) {
@@ -382,3 +384,35 @@ function draw(now) {
   requestAnimationFrame(draw);
 }
 requestAnimationFrame(draw);
+
+// ── LINE 傳來的媒體：用 Chromium 解開（在沙箱裡），不寫檔 ──────────────────────
+async function decodeVoice(bytes) {
+  const buf = await new OfflineAudioContext(1, 1, SR).decodeAudioData(bytes.slice().buffer);   // 會順便轉成 16 kHz
+  const pcm = new Int16Array(buf.length);
+  const chans = Array.from({ length: buf.numberOfChannels }, (_, i) => buf.getChannelData(i));
+  for (let i = 0; i < pcm.length; i++) {
+    let v = 0;
+    for (const c of chans) v += c[i];
+    pcm[i] = Math.max(-32768, Math.min(32767, (v / chans.length) * 32768));
+  }
+  return new Uint8Array(pcm.buffer);
+}
+
+// 縮到長邊 1920 以內、照 EXIF 轉正、重新存成 JPEG（拍攝地點之類的資訊也就不留了）。
+async function shrinkImage(bytes, type) {
+  const bmp = await createImageBitmap(new Blob([bytes], { type }));
+  const k = Math.min(1, 1920 / Math.max(bmp.width, bmp.height));
+  const c = new OffscreenCanvas(Math.max(1, Math.round(bmp.width * k)), Math.max(1, Math.round(bmp.height * k)));
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff';            // 透明的地方補白底
+  g.fillRect(0, 0, c.width, c.height);
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(bmp, 0, 0, c.width, c.height);
+  bmp.close();
+  return new Uint8Array(await (await c.convertToBlob({ type: 'image/jpeg', quality: 0.85 })).arrayBuffer());
+}
+
+window.jarvis.on('media-job', async (id, kind, bytes, type) => {
+  try { window.jarvis.send('media-done', id, kind === 'voice' ? await decodeVoice(bytes) : await shrinkImage(bytes, type)); }
+  catch (e) { window.jarvis.send('media-done', id, null, String(e?.message || e)); }
+});

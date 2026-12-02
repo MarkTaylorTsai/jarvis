@@ -1,4 +1,4 @@
-// 設定：預設值在這裡，使用者可在 %APPDATA%\jarvis\config.json 覆寫任何一項。
+// 設定：預設值在這裡，使用者可在 家目錄的 .jarvis\config.json 覆寫任何一項。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,6 +25,7 @@ export const DEFAULTS = {
   wakeWord: true,                     // 待命時聽「Hey Jarvis」（在這台電腦上判斷，聲音不外送）
   wakeThreshold: 0.5,                 // 0 到 1，越高越不容易誤觸發、也越不容易叫醒
   followUpSeconds: 8,                 // 說完之後繼續聽你接話的秒數，0 = 不接續
+  listenMaxSeconds: 180,              // 一段話最多聽幾秒（10 到 300）。停頓不到一秒不會被切斷
   confirm: 'bypass',                  // 'bypass'：一律不問直接做；'ask'：刪除、推送、對外發送等動作先口頭問你
   // 定時觀察：每隔一段時間（你在電腦前、他在待命時）看一眼螢幕，用一句話記下你在做什麼（截圖不留），
   // 慢慢整理出你的工作習慣存進記憶；看到好時機會主動給你一個小驚喜。截圖會送到 Anthropic，所以預設關閉。
@@ -32,6 +33,8 @@ export const DEFAULTS = {
   observeMinutes: 20,                 // 多久看一次
   observeModel: 'claude-haiku-5-5',   // 看螢幕、寫觀察用的模型
   surpriseMinutes: 120,               // 主動開口給驚喜，至少間隔幾分鐘
+  taskMinutes: 120,                   // 一件背景工作最多做幾分鐘（5 到 720），超過就先停下來
+  sideChat: true,                     // 背景有工作在跑時，不用喊 Hey Jarvis 也聽你說（要先登記聲紋，只聽你的聲音）；問進度不會打斷背景工作
   bargeIn: true,                      // 他在處理或說話時也繼續聽，由另一個小模型判斷要不要讓你插話
   // 聲紋：登記過你的聲音之後，旁人、電視、他自己從喇叭漏進來的聲音都不理；你一開口他就停下來聽你。
   // 說「記住我的聲音」或從系統匣選單登記。設成 false：登記過也不比對。

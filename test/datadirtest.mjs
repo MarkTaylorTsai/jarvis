@@ -1,0 +1,16 @@
+﻿import { oldRunning, migrate } from '../datadir.mjs';
+import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path'; import assert from 'node:assert';
+const t=fs.mkdtempSync(path.join(os.tmpdir(),'jmig-')),src=t+'/a',dir=t+'/b';
+const w=(f,s)=>{fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,s)}, r=f=>fs.readFileSync(f,'utf8');
+const go=()=>migrate(console.log,{dir,from:[src]});
+w(src+'/config.json',JSON.stringify({line:{cloudflaredConfig:'C:\\Users\\x\\AppData\\Roaming\\jarvis\\line-tunnel.yml'}}));
+w(src+'/journal/d.jsonl','{"at":"2026-01-01"}\n'); w(src+'/memory/m.md','m1'); w(src+'/memory/n.md','n1');
+w(src+'/planner.json',JSON.stringify({nextId:2,todos:[{id:1,text:'a'}]}));
+go(); assert.equal(JSON.parse(r(dir+'/config.json')).line.cloudflaredConfig,path.join(dir,'line-tunnel.yml'));
+assert.equal(go(),0);
+w(dir+'/journal/d.jsonl','{"at":"2026-01-01"}\n{"at":"2026-01-03"}\n'); w(src+'/journal/d.jsonl','{"at":"2026-01-01"}\n{"at":"2026-01-02"}\n');
+w(src+'/planner.json',JSON.stringify({nextId:3,todos:[{id:1,text:'a'},{id:2,text:'b'}]})); w(dir+'/planner.json',JSON.stringify({nextId:3,todos:[{id:1,text:'a'},{id:2,text:'c'}]}));
+w(src+'/memory/m.md','m2'); fs.unlinkSync(src+'/memory/n.md');
+go(); assert.equal(r(dir+'/journal/d.jsonl').trim().split('\n').length,3); assert.equal(JSON.parse(r(dir+'/planner.json')).todos.length,3);
+assert.equal(r(dir+'/memory/m.md'),'m2'); assert(!fs.existsSync(dir+'/memory/n.md')); assert.equal(go(),0);
+fs.rmSync(t,{recursive:true}); console.log('unit ok; oldRunning =',oldRunning());

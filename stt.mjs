@@ -3,9 +3,20 @@
 import { spawn, execFile } from 'node:child_process';
 import net from 'node:net';
 import * as OpenCC from 'opencc-js';
+import { splitPcm } from './media.mjs';
 
 const toTW = OpenCC.Converter({ from: 'cn', to: 'tw' });
 const SR = 16000;
+const ONCE = 29 * SR;          // 模型一次吃得下的長度（Whisper 一次 30 秒）
+
+// 把幾段辨識結果接起來：中文跟中文之間不加空白，其他情況加一個。
+export function joinText(parts) {
+  let out = '';
+  for (const p of parts.map((s) => String(s || '').trim()).filter(Boolean)) {
+    out += (out && !(/[^\x00-\x7f]$/.test(out) && /^[^\x00-\x7f]/.test(p)) ? ' ' : '') + p;
+  }
+  return out;
+}
 
 function wavBase64(pcm16) {
   const data = Buffer.from(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
@@ -105,7 +116,7 @@ export class Stt {
       ],
     };
     const r = await fetch(`http://127.0.0.1:${d.localPort}/v1/chat/completions`, {
-      method: 'POST', signal: AbortSignal.timeout(10000),
+      method: 'POST', signal: AbortSignal.timeout(Math.round(Math.max(10000, 5000 + (pcm16.length / SR) * 800))),   // 錄音越長等越久
       headers: { 'Content-Type': 'application/json', ...(this.token ? { Authorization: 'Bearer ' + this.token } : {}) },
       body: JSON.stringify(body),
     });
@@ -135,9 +146,8 @@ export class Stt {
     return (out.text || '').trim();
   }
 
-  // pcm16：Int16Array，16 kHz 單聲道。回傳 { text, engine, ms }，text 一律是台灣繁體。
-  async transcribe(pcm16) {
-    const t0 = Date.now();
+  // 一段（不超過模型一次吃得下的長度）：遠端優先，失敗改本機。
+  async one(pcm16) {
     let text, engine = 'remote';
     if (this.remoteReady) {
       try {
@@ -149,6 +159,21 @@ export class Stt {
       }
     }
     if (text === undefined) { engine = 'local'; text = await this.viaLocal(pcm16); }
-    return { text: toTW(text), engine, ms: Date.now() - t0 };
+    return { text, engine };
+  }
+
+  // pcm16：Int16Array，16 kHz 單聲道，長度不限：太長就在安靜的地方切成幾段，分別辨識再接起來。
+  // 回傳 { text, engine, ms }，text 一律是台灣繁體。
+  async transcribe(pcm16) {
+    const t0 = Date.now();
+    const parts = pcm16.length > ONCE ? splitPcm(pcm16).filter((p) => p.length >= SR / 5) : [pcm16];
+    const texts = [];
+    let engine = 'remote';
+    for (const p of parts) {
+      const r = await this.one(p);
+      texts.push(r.text);
+      if (r.engine === 'local') engine = 'local';
+    }
+    return { text: toTW(joinText(texts)), engine, ms: Date.now() - t0 };
   }
 }

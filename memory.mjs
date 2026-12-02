@@ -1,4 +1,4 @@
-// 長期記憶：一件事一個純文字檔，放在使用者自己的資料夾（預設 %APPDATA%\jarvis\memory），可以直接打開看、改、刪。
+// 長期記憶：一件事一個純文字檔，放在使用者自己的資料夾（預設 家目錄的 .jarvis\memory），可以直接打開看、改、刪。
 // 每一筆有：名稱、類型、一句話摘要（每次啟動都會帶進大腦）、細節（需要時才讀）。
 import fs from 'node:fs';
 import path from 'node:path';

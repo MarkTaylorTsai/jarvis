@@ -21,7 +21,7 @@ export class Tasks extends EventEmitter {
     instructions = String(instructions || '').trim();
     if (!instructions) throw new Error('沒有寫要做什麼。');
     if (this.running().length >= this.max) throw new Error(`背景已經有 ${this.max} 件工作在跑，等其中一件做完，或先取消一件。`);
-    const task = { id: this.nextId++, title, instructions, status: 'running', started: Date.now(), ended: 0, result: '', error: '' };
+    const task = { id: this.nextId++, title, instructions, status: 'running', started: Date.now(), ended: 0, result: '', error: '', steps: [], latest: '', changes: 0 };
     this.list.push(task);
     while (this.list.length > this.keep) {
       const i = this.list.findIndex((t) => t.status !== 'running');
@@ -43,14 +43,23 @@ export class Tasks extends EventEmitter {
       this.emit('finished', task);
       this.emit('change', this.running().length);
     };
-    worker.on('text', (d) => { text += d; });
-    worker.on('done', (r) => finish(r.ok ? 'done' : 'failed', r.result || text, r.ok ? '' : r.error));
+    worker.on('text', (d) => { text += d; task.latest = text.slice(-240); });
+    // 進度：記下最近做的幾步，使用者問「做到哪了」時答得出來。
+    worker.on('tool', (name, input) => { task.steps.push({ at: Date.now(), label: stepLabel(name, input) }); if (task.steps.length > 8) task.steps.shift(); });
+    worker.on('done', (r) => {
+      if (task.swallow) { task.swallow = false; return; }     // 中途改指示時被打斷的那一輪：不算做完
+      finish(r.ok ? 'done' : 'failed', r.result || text, r.ok ? '' : r.error);
+    });
     worker.on('error', (e) => finish('failed', text, e.message));
     worker.on('closed', () => finish('failed', text, '背景工作階段意外結束了'));
-    task.timer = setTimeout(async () => {
-      try { await worker.interrupt(); } catch {}
-      finish('failed', text, `超過 ${Math.round(this.timeout / 60000)} 分鐘還沒做完，先停下來了`);
-    }, this.timeout);
+    task.arm = () => {
+      clearTimeout(task.timer);
+      task.timer = setTimeout(async () => {
+        try { await worker.interrupt(); } catch {}
+        finish('failed', text, `超過 ${Math.round(this.timeout / 60000)} 分鐘還沒做完，先停下來了`);
+      }, this.timeout);
+    };
+    task.arm();
     worker.start();
     worker.send(instructions);
     this.emit('change', this.running().length);
@@ -73,15 +82,57 @@ export class Tasks extends EventEmitter {
     return true;
   }
 
+  // 中途補充或更改：背景那邊先停下手邊的步驟，照新的指示接著做（同一個工作階段，前面做過的它都記得）。
+  async tell(id, message) {
+    const t = this.get(id);
+    message = String(message || '').trim();
+    if (!t || t.status !== 'running' || !t.worker || !message) return false;
+    const w = t.worker;
+    t.swallow = true;
+    try { await w.interrupt(); } catch {}
+    for (const until = Date.now() + 4000; w.busy === true && Date.now() < until;) await new Promise((r) => setTimeout(r, 50));   // 等被打斷的那一輪真的結束
+    if (w.busy === false) t.swallow = false;
+    if (t.status !== 'running') return false;
+    t.changes++;
+    t.steps.push({ at: Date.now(), label: '收到新的指示：' + message.replace(/\s+/g, ' ').slice(0, 40) });
+    t.arm();
+    w.send(`使用者中途有新的指示（你剛才做到一半的步驟已經先停下來了）：\n${message}\n\n前面已經做好的部分保留，照這個新的指示調整之後繼續把工作做完；新的指示跟原本的要求衝突時，以新的為準。`);
+    return true;
+  }
+
   stopAll() { for (const t of this.running()) this.cancel(t.id); }
 }
 
 const STATUS = { running: '進行中', done: '完成', failed: '沒有完成', cancelled: '已取消' };
 const ago = (ms) => (ms < 60000 ? Math.round(ms / 1000) + ' 秒' : Math.round(ms / 60000) + ' 分鐘');
 
+// 一個步驟用幾個字說：做了什麼、對象是誰。
+export function stepLabel(name, input = {}) {
+  const n = String(name || '').replace(/^mcp__[^_]+__/, '');
+  const base = (p) => String(p || '').split(/[\\/]/).pop();
+  const short = (s) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+  if (n === 'Bash' || n === 'PowerShell') return '執行：' + short(input?.description || input?.command);
+  if (n === 'Read') return '讀 ' + base(input?.file_path);
+  if (n === 'Edit' || n === 'Write' || n === 'NotebookEdit') return '改 ' + base(input?.file_path || input?.notebook_path);
+  if (n === 'Grep' || n === 'Glob') return '搜尋 ' + short(input?.pattern);
+  if (n === 'WebSearch') return '上網查 ' + short(input?.query);
+  if (n === 'WebFetch') return '讀網頁 ' + short(input?.url);
+  if (n === 'Agent' || n === 'Task') return '派小幫手：' + short(input?.description);
+  return n;
+}
+
 export function describeTask(t, now = Date.now()) {
   const time = t.status === 'running' ? '已經做了 ' + ago(now - t.started) : '花了 ' + ago(t.ended - t.started);
-  return `#${t.id}「${t.title}」${STATUS[t.status]}，${time}`;
+  let more = '';
+  if (t.status === 'running') {
+    const steps = (t.steps || []).slice(-5);
+    if (steps.length) more += `\n  最近的步驟（由舊到新，最後一步在 ${ago(now - steps[steps.length - 1].at)}前）：${steps.map((s) => s.label).join(' → ')}`;
+    else more += '\n  還沒有開始動手（剛啟動，或還在想）';
+    const said = String(t.latest || '').replace(/\s+/g, ' ').trim();
+    if (said) more += `\n  它最近寫的說明：…${said.slice(-160)}`;
+    if (t.changes) more += `\n  中途改過 ${t.changes} 次指示`;
+  }
+  return `#${t.id}「${t.title}」${STATUS[t.status]}，${time}${more}`;
 }
 
 export function taskTools({ tool, z, tasks }) {
@@ -101,7 +152,11 @@ export function taskTools({ tool, z, tasks }) {
           return text(`已在背景開始 #${t.id}「${t.title}」。現在用一句話告訴使用者你在背後處理、好了會主動跟他說，然後就結束這一輪，不要等它。`);
         } catch (e) { return fail(e.message); }
       }, opts),
-    tool('list_background_tasks', '列出背景工作和它們的狀態。使用者問「做好了沒」「進度」時使用。', {},
+    tool('tell_background_task',
+      '使用者要補充或更改一件正在進行的背景工作時使用（改需求、糾正方向、加條件）：背景那邊會先停下手邊的步驟，照新的指示接著做，前面做好的不會丟。只是問進度不要用這個；整件不要了才用 cancel_background_task。',
+      { id: z.number().int(), message: z.string().describe('新的指示，寫完整：要改成什麼、為什麼、哪些照舊') },
+      async (a) => ((await tasks.tell(a.id, a.message)) ? text(`已經把新的指示交給 #${a.id}，它會照新的做。用一句話跟使用者說已經轉達了。`) : fail(`#${a.id} 不在進行中，沒辦法轉達。`)), opts),
+    tool('list_background_tasks', '列出背景工作、狀態，以及進行中的工作最近在做哪幾步。使用者問「做好了沒」「進度」「現在在做什麼」時使用。', {},
       async () => text(tasks.list.length ? tasks.list.map((t) => describeTask(t)).join('\n') : '目前沒有背景工作。'), opts),
     tool('get_background_result', '讀某一件背景工作的完整結果。', { id: z.number().int() },
       async (a) => {
