@@ -1,6 +1,7 @@
 // 觀察：定時醒來看一眼螢幕，記下你在做什麼（只記一句話，截圖不留），慢慢整理出你的工作習慣；
 // 看到好時機時想一個小驚喜，交給 Jarvis 決定要不要開口。預設關閉，在設定檔打開（"observe": true）。
 import fs from 'node:fs';
+import { isLoginError } from './login.mjs';
 import path from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 
@@ -49,6 +50,7 @@ async function oneShot({ model, env, cwd, content }) {
       canUseTool: async () => ({ behavior: 'deny', message: '不能用工具' }) },
   });
   for await (const msg of q) {
+    if (msg.type === 'assistant' && isLoginError(msg.error)) { try { q.close?.(); } catch {} throw Object.assign(new Error('Claude 登入過期了'), { login: true }); }
     if (msg.type === 'assistant') for (const b of msg.message.content || []) if (b.type === 'text') text += b.text;
     if (msg.type === 'result') break;
   }
@@ -92,7 +94,7 @@ export class Observer {
     for (const f of fs.readdirSync(this.dir)) if (/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f) && f.slice(0, 10) < cut) { try { fs.unlinkSync(path.join(this.dir, f)); } catch {} }
   }
 
-  start() { this.timer = setInterval(() => this.tick().catch((e) => this.log('觀察失敗：' + e.message)), 60000); }
+  start() { this.timer = setInterval(() => this.tick().catch((e) => { this.log('觀察失敗：' + e.message); if (e.login) this.host.onLogin?.(); }), 60000); }
   stop() { clearInterval(this.timer); this.timer = null; }
 
   recent(days = 7) {

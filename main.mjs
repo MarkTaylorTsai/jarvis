@@ -17,6 +17,9 @@ import { Tasks } from './tasks.mjs';
 import { Judge, isEcho, overheardPrompt, verdictText } from './judge.mjs';
 import { Observer } from './observer.mjs';
 import { Presence } from './presence.mjs';
+import { LoginWatch, LOGIN_SAY, LOGIN_WHY, claudeExe, readStatus } from './login.mjs';
+import { Line, isYes } from './line.mjs';
+import { Voiceprint, MODEL_FILE as VOICE_MODEL } from './voice.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import { EventEmitter } from 'node:events';
@@ -38,6 +41,20 @@ if (!GOT_LOCK) app.quit();
 let cfg, win, tray, stt, tts, brain, wake, control, assist, tasks, observer, presence;
 let holding = null;            // 主動開口的這一輪：大腦的話先收著，確定你在電腦前才唸
 let pendingSurprise = null;    // 準備好、但你不在電腦前而還沒說的話：{ lines, at }
+let line = null;               // LINE 官方帳號（line.mjs），沒設定就是 null
+let lineTurn = null;           // 正在處理的 LINE 訊息：{ userId, text, replyToken, at, blocks, cur, typing }
+let lineAsk = null;            // 正在 LINE 上等你回答「可以嗎」：{ resolve, timer, msg }
+const lineQueue = [];          // Jarvis 忙的時候傳來的 LINE 訊息，等他有空再處理
+let login = null;              // Claude 登入狀態（login.mjs）
+let brainTimer = null;
+let unanswered = '';           // 登入失效時沒回答到的那句話
+let voiceprint = null;         // 聲紋（voice.mjs）：分辨說話的是不是使用者本人
+const voiceChecks = new Map(); // 插話那段聲音的聲紋比對結果：id → Promise<{ score, who }>
+let tookOver = -1;             // 聲紋認出是你、已經改成聽你說的那段插話 id
+let yielding = null;           // 停下手上的事、等大腦真的停好（Promise）
+let interrupted = null;        // 被你打斷時他在做什麼：{ doing, saying }
+let fromKey = false;           // 這次聆聽是按快捷鍵開始的（一定是你，不比對聲紋）
+let enrolling = null;          // 正在登記聲紋：{ take }
 const dueQueue = [];           // 還沒唸的提醒和背景工作結果（Jarvis 正在忙時先排著）：{ kind, item }
 let state = 'idle';            // idle | listening | thinking | speaking
 let listenMode = 'direct';     // direct：你喊了他或按了快捷鍵；followup：他說完話後順便聽你接話；confirm：等你回答可以嗎
@@ -57,14 +74,17 @@ const send = (channel, ...args) => { if (win && !win.isDestroyed()) win.webConte
 
 function trayTip() {
   const n = tasks?.running().length || 0;
-  if (tray) tray.setToolTip('Jarvis：' + { idle: '待命', listening: '聆聽中', thinking: '處理中', speaking: '說話中' }[state] + (n ? `・背景 ${n} 件工作` : ''));
+  if (tray) tray.setToolTip('Jarvis：' + { idle: '待命', listening: '聆聽中', thinking: '處理中', speaking: '說話中' }[state] + (login?.lost ? '・Claude 登入過期' : '') + (n ? `・背景 ${n} 件工作` : ''));
 }
 
 function setState(next, note) {
+  if (next === 'idle' && login?.lost) note = 'Claude 登入過期，請重新登入';
   state = next;
+  probe.emit('state', next);
   send('state', next, note || '');
   trayTip();
   if (next === 'idle' && dueQueue.length) setImmediate(deliverDue);
+  if (next === 'idle' && lineQueue.length) setImmediate(pumpLine);
   updateBarge();
 }
 
@@ -78,7 +98,8 @@ let standbyWanted = false;     // 這一輪你叫他待機了
 let lastOverheardTurn = false; // 上一輪是在處理「忙的時候聽到的話」
 let overheard = [];            // 他忙的時候聽到、還沒交給大腦的每一句話：{ text, verdict }（判斷員說不理的也留著）
 
-const bargeWanted = () => !!judge && (state === 'thinking' || state === 'speaking') && !confirm;
+// 處理 LINE 訊息時不聽插話：你可能不在電腦前，電視或旁人的聲音不該打斷手機交代的事（要打斷用快捷鍵）。
+const bargeWanted = () => !!judge && (state === 'thinking' || state === 'speaking') && !confirm && !lineTurn && !enrolling;
 function updateBarge() {
   const want = bargeWanted();
   if (want !== bargeOn) { bargeOn = want; if (!BARGE_TEST) send('barge', want); }   // 測試時不開真的麥克風
@@ -112,11 +133,14 @@ function say(text) {
     if (seq !== speakSeq) return;           // 播到一半被打斷：這句不算數
     sentencesPlayed++;
     afterSpeech();
+    probe.emit('played', { allPlayed: sentencesPlayed >= sentencesQueued, turnDone, state });
   }).catch((e) => log('播放失敗', e.message));
 }
 
 function afterSpeech() {
-  if (sentencesPlayed < sentencesQueued || !turnDone || confirm) return;
+  if (sentencesPlayed < sentencesQueued || confirm || enrolling) return;
+  // 講完一句（例如「我查一下」）但這一輪還在做事：畫面回到處理中，不要一直停在 SPEAKING。
+  if (!turnDone) { if (state === 'speaking') setState('thinking', doing.replace(/^正在/, '')); return; }
   if (runLater()) return;
   if (noFollowUp) { noFollowUp = false; setState('idle'); return; }
   if (cfg.followUpSeconds > 0 && !SELF_TEST) listen(cfg.followUpSeconds, false, 'followup');
@@ -135,6 +159,7 @@ function hush() {
 // skipStart：開頭先略過約四分之一秒（剛響過提示音、或 Jarvis 自己的話尾還在）。
 function listen(waitSeconds = 12, skipStart = false, mode = 'direct') {
   listenMode = confirm ? 'confirm' : mode;
+  fromKey = false;
   setState('listening');
   send('listen', waitSeconds, skipStart);
 }
@@ -172,6 +197,7 @@ function runLater() {
 async function cutOff() {
   accepting = false;
   holding = null;
+  if (lineTurn) { const t = lineTurn; lineTurn = null; clearInterval(t.typing); lineSend(t, '電腦前有人把我打斷了，剛才那件事沒有做完。'); }
   send('stop-listening');
   hush();
   settleConfirm(false);
@@ -182,9 +208,65 @@ async function cutOff() {
   turnDone = true;
 }
 
-ipcMain.on('barge-utterance', async (_e, bytes) => {
-  if (!bargeOn) return;
+// 插話的那段聲音講了大約 1 秒：比對聲紋。是你 → 馬上停下來聽你說；不是你 → 整段不理。
+ipcMain.on('barge-voice', async (_e, id, bytes) => {
+  if (!bargeOn || !voiceOn()) return;
   const pcm = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 1);
+  const job = voiceprint.check(pcm).catch((e) => { log('聲紋比對失敗', e.message); return null; });
+  voiceChecks.set(id, job);
+  for (const k of voiceChecks.keys()) if (voiceChecks.size > 6) voiceChecks.delete(k);
+  const v = await job;
+  if (!v) return;
+  log(`插話聲紋 ${v.score.toFixed(2)}（${v.ms}ms）→ ${{ me: '是你', other: '不是你', unsure: '不確定' }[v.who]}`);
+  probe.emit('voice', { id, ...v });
+  if (v.who === 'me' && bargeWanted()) yieldToUser(id, v);
+});
+
+// 你開口了：不管他在說話還是在做事，先全部停下來聽你說，聽完再決定（被打斷的事大腦會接著做）。
+function yieldToUser(id, v) {
+  log(`聽到你的聲音（聲紋 ${v.score.toFixed(2)}）：停下來聽你說`);
+  interrupted = { doing: turnDone ? '' : (doing || '處理事情'), saying: state === 'speaking' ? recentSpoken().slice(-120) : '' };
+  if (!interrupted.doing && !interrupted.saying) interrupted = null;
+  accepting = false;
+  holding = null;
+  hush();
+  noFollowUp = false;
+  if (id != null) { tookOver = id; send('take-over', id); }   // 同一段聲音直接接成一般聆聽，開頭不會丟
+  listenMode = 'direct';
+  setState('listening', '在聽你說');
+  probe.emit('yield', v);
+  yielding = (async () => {
+    await brain.interrupt();
+    const until = Date.now() + 4000;
+    while (brain.busy && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+    turnDone = true;
+  })().finally(() => { yielding = null; });
+  return yielding;
+}
+
+ipcMain.on('barge-utterance', async (_e, bytes, id) => {
+  const pcm = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 1);
+  const v = voiceChecks.has(id) ? await voiceChecks.get(id) : null;
+  if (v?.who === 'other') { log('插話不是你的聲音，整段不理'); return; }
+  if (id === tookOver) return;            // 已經改成一般聆聽了，會從 utterance 那邊進來
+  if (v?.who === 'me') {                  // 聲紋比完之前你就講完了：一樣停下來，這段話直接當成你說的
+    if (!bargeWanted()) return;
+    yieldToUser(null, v);
+    setState('thinking', '辨識中');
+    let heard;
+    try { heard = await stt.transcribe(pcm); } catch (e) { log('辨識失敗', e.message); await yielding; resumeAfterYield(); return; }
+    log(`聽到（${heard.engine} ${heard.ms}ms）：${heard.text}`);
+    if (yielding) await yielding;
+    if (!heard.text) { resumeAfterYield(); return; }
+    send('caption', 'user', heard.text);
+    if (isStandby(heard.text)) { interrupted = null; standby(); return; }
+    const w = interrupted;
+    interrupted = null;
+    if (w) brain.note(`使用者剛才開口打斷了你：你原本${w.doing ? '正在' + w.doing.replace(/^正在/, '') : ''}${w.saying ? '（正在說「' + w.saying.slice(-80) + '」）' : ''}，系統已經讓你停下來聽他說。先回應他下面這句話；他沒有要你停掉或改變原本的事的話，回應完就接著把原本的事做完`);
+    ask(heard.text);
+    return;
+  }
+  if (!bargeOn) return;
   let heard;
   try { heard = await stt.transcribe(pcm); } catch (e) { log('插話辨識失敗', e.message); return; }
   const text = (heard.text || '').trim();
@@ -252,6 +334,7 @@ function unclearAnswer() {
 
 ipcMain.on('silence', () => {
   if (state !== 'listening') return;
+  if (enrolling?.take) { const t = enrolling.take; enrolling.take = null; t(null); return; }
   if (confirm) unclearAnswer();           // 問了沒人回：再問一次，還是沒有就不做
   else setState('idle');
 });
@@ -259,6 +342,9 @@ ipcMain.on('silence', () => {
 ipcMain.on('utterance', async (_e, bytes) => {
   if (state !== 'listening') return;
   const pcm = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 1);
+  if (enrolling?.take) { const t = enrolling.take; enrolling.take = null; setState('thinking', '記下你的聲音'); t(pcm); return; }
+  const tookOverTurn = !!yielding;
+  const voiceJob = voiceOn() && !fromKey && !tookOverTurn ? voiceprint.check(pcm).catch((e) => { log('聲紋比對失敗', e.message); return null; }) : null;
   setState('thinking', '辨識中');
   let heard;
   try {
@@ -270,6 +356,15 @@ ipcMain.on('utterance', async (_e, bytes) => {
   }
   log(`聽到（${heard.engine} ${heard.ms}ms）：${heard.text}`);
   if (state !== 'thinking') return;       // 辨識期間被快捷鍵打斷了
+  const v = await voiceJob;
+  if (v) log(`聲紋 ${v.score.toFixed(2)} → ${{ me: '是你', other: '不是你', unsure: '不確定' }[v.who]}`);
+  if (v?.who === 'other' && heard.text) {   // 旁人或電視說的：不理
+    log('不是你的聲音，不理：「' + heard.text + '」');
+    probe.emit('not-me', heard.text);
+    if (confirm) { listen(15, false); return; }
+    setState('idle');
+    return;
+  }
   if (confirm) {
     const answer = heard.text ? readAnswer(heard.text) : 'unclear';
     if (heard.text) send('caption', 'user', heard.text);
@@ -278,17 +373,34 @@ ipcMain.on('utterance', async (_e, bytes) => {
     setState('thinking');
     return;
   }
-  if (!heard.text) { setState('idle'); return; }
+  if (yielding) await yielding;            // 剛打斷他：等大腦真的停好，這一輪才不會跟被打斷的那一輪混在一起
+  if (!heard.text) { if (interrupted) resumeAfterYield(); else setState('idle'); return; }
   send('caption', 'user', heard.text);
-  if (isStandby(heard.text)) { standby(); return; }
-  ask(heard.text, { followUp: listenMode === 'followup' });
+  if (isStandby(heard.text)) { interrupted = null; standby(); return; }
+  if (WANT_ENROLL.test(heard.text)) { interrupted = null; setState('idle'); enrollVoice(); return; }
+  if (interrupted) {
+    const w = interrupted;
+    interrupted = null;
+    brain.note(`使用者剛才開口打斷了你：你原本${w.doing ? '正在' + w.doing.replace(/^正在/, '') : ''}${w.doing && w.saying ? '，而且' : ''}${w.saying ? '正在說「' + w.saying.slice(-80) + '」' : ''}，系統已經讓你停下來聽他說。先回應他下面這句話；他沒有要你停掉或改變原本的事的話，回應完就接著把原本的事做完`);
+  }
+  ask(heard.text, { followUp: listenMode === 'followup' && !tookOverTurn });
 });
+
+// 聽完你說的話卻是空的（沒聽清楚）：讓大腦接著做原本的事。
+function resumeAfterYield() {
+  const w = interrupted;
+  interrupted = null;
+  if (!w.doing) { setState('idle'); return; }
+  brain.note('剛才好像有人開口，系統讓你停了一下，但沒聽到內容');
+  ask('（剛才沒聽清楚使用者說什麼）請接著把剛才被打斷的事做完。', { overheard: true });
+}
 
 function ask(text, opts = {}) {
   probe.emit('ask', { text, opts });
   lastUser = opts.overheard || opts.proactive ? lastUser : text;
-  holding = opts.proactive ? [] : null;
-  if (pendingSurprise && !opts.proactive && !opts.overheard) dropSurprise('使用者回來後先跟你說了別的事');
+  holding = opts.proactive || opts.line ? [] : null;   // LINE 的這一輪也不唸，回覆另外收集起來傳回 LINE
+  lineTurn = opts.line || null;
+  if (pendingSurprise && !opts.proactive && !opts.overheard && !opts.line) dropSurprise('使用者回來後先跟你說了別的事');
   // 最近看過一眼螢幕的話，讓大腦知道你剛才在做什麼（每次觀察只講一次）。
   const o = observer?.last;
   if (o && !o.noted && Date.now() - o.at < 40 * 60000) { o.noted = true; brain.note(`你 ${Math.round((Date.now() - o.at) / 60000)} 分鐘前看了一眼螢幕：使用者在${o.activity}`); }
@@ -319,12 +431,14 @@ function standby() {
 
 // ── 快捷鍵：待命時開始聽；其他時候打斷 ────────────────────────────────
 async function onHotkey() {
-  if (state === 'idle') { listen(); return; }
+  if (enrolling) return;                   // 登記聲紋中：一句一句照著唸就好
+  if (state === 'idle') { listen(); fromKey = true; return; }
   if (state === 'listening' && !confirm) { send('stop-listening'); setState('idle'); return; }
   // 正在說話、做事、或在等你回答「可以嗎」：全部停下來，沒同意的動作一律不做。
   await cutOff();
   noteOverheard();
   listen();
+  fromKey = true;
 }
 
 // ── 個人助理：記憶、對話紀錄、提醒待辦，以及剪貼簿／通知／開啟 ──────────
@@ -367,6 +481,8 @@ function makeAssist(dir, onDue) {
 // 提醒到了：先跳通知（就算 Jarvis 正在忙也看得到），等他待命時再開口。唸完才從清單上劃掉。
 function onDue(r) {
   notify('Jarvis 提醒', r.text);
+  // 你不在電腦前：提醒也用 LINE 傳一份（line.remindWhenAway 設成 false 就不傳）。
+  if (line && cfg.line.remindWhenAway !== false && presence && !presence.canSpeak()) for (const id of line.owners) lineSend({ userId: id }, '提醒你：' + r.text);
   dueQueue.push({ kind: 'reminder', item: r });
   if (state === 'idle') deliverDue();
 }
@@ -375,6 +491,13 @@ function onDue(r) {
 function onTaskFinished(t) {
   log(`背景工作 #${t.id}「${t.title}」${t.status}${t.error ? '：' + t.error : ''}`);
   if (t.status === 'cancelled') return;
+  if (t.lineTo && line) {
+    const ok = t.status === 'done';
+    const body = (t.result || '').trim() || (ok ? '做好了。' : '');
+    lineSend({ userId: t.lineTo }, ok ? `背景的「${t.title}」做好了。\n${body}` : `背景的「${t.title}」沒有做完，原因是${(t.error || '不明').slice(0, 120)}。\n${body}`);
+    brain?.note(`背景工作 #${t.id}「${t.title}」${ok ? '完成' : '沒有完成'}，系統已經把結果用 LINE 傳給使用者了：${body.slice(0, 120)}`);
+    return;
+  }
   notify('Jarvis 背景工作' + (t.status === 'done' ? '完成' : '沒有完成') + '：' + t.title, t.result || t.error);
   dueQueue.push({ kind: 'task', item: t });
   if (state === 'idle') deliverDue();
@@ -389,7 +512,7 @@ function sayAll(text) {
 }
 
 function deliverDue() {
-  if (state !== 'idle' || !dueQueue.length) return;
+  if (state !== 'idle' || !dueQueue.length || enrolling) return;
   const { kind, item } = dueQueue.shift();
   setState('speaking');                    // 馬上佔住狀態，同時到期的下一則才不會插進來
   send('chime');
@@ -476,10 +599,12 @@ function startBrain() {
     speak(s);
   });
   resetSpeech = () => { splitter.reset(); held = []; };
-  brain.on('text', (d) => { if (accepting) splitter.push(d); });
-  brain.on('break', () => { if (accepting) splitter.flush(); });
+  brain.on('text', (d) => { if (lineTurn) lineTurn.cur += d; if (accepting) splitter.push(d); });
+  brain.on('break', () => { if (lineTurn) lineBlock(lineTurn); if (accepting) splitter.flush(); });
   const TOOL_LABEL = { Agent: '派小幫手', Task: '派小幫手', start_background_task: '交給背景', list_background_tasks: '查背景工作', get_background_result: '讀背景結果', cancel_background_task: '取消背景工作', go_standby: '待機', remember: '寫入記憶', recall: '讀取記憶', forget: '刪除記憶', search_history: '查對話紀錄', set_reminder: '設定提醒', list_reminders: '查提醒', cancel_reminder: '取消提醒', add_todo: '加待辦', list_todos: '查待辦', complete_todo: '完成待辦', read_clipboard: '讀剪貼簿', write_clipboard: '寫剪貼簿', show_notification: '發通知', open_item: '開啟', look_at_screen: '看螢幕', mouse_click: '操作滑鼠', mouse_drag: '操作滑鼠', mouse_scroll: '操作滑鼠', type_text: '輸入文字', press_keys: '按鍵' };
   brain.on('tool', (name) => {
+    probe.emit('tool', name);
+    if (lineTurn) lineTurn.cur = '';     // 用工具之前的過場話不傳
     if (!accepting) return;
     held = [];
     const label = TOOL_LABEL[name.replace('mcp__jarvis__', '')] || name;
@@ -490,11 +615,15 @@ function startBrain() {
   brain.on('done', (r) => {
     brainFails = 0;
     turnDone = true;
+    if (r.login) { if (!lastOverheardTurn && !holding) unanswered = lastUser; login?.fail('大腦'); }
+    else if (r.ok) login?.ok();
     if (!accepting) return;                // 這一輪是被打斷的：殘留的話不唸，狀態交給快捷鍵那邊
     splitter.flush();
     release();
+    if (lineTurn) { finishLine(r); return; }
     if (holding) { const lines = holding; holding = null; holdSurprise(r.ok && !skipped ? lines : []); return; }
-    if (!r.ok) say('這次沒有做完，原因是：' + String(r.error).slice(0, 80));
+    if (r.login) { noFollowUp = true; say(LOGIN_SAY); }
+    else if (!r.ok) say('這次沒有做完，原因是：' + String(r.error).slice(0, 80));
     if (sentencesQueued === 0) {
       if (runLater()) return;
       // 忙的時候聽到的話，大腦覺得不是對他說的：別馬上待機，再聽幾秒。
@@ -507,21 +636,33 @@ function startBrain() {
   brain.on('error', (e) => {
     log('大腦錯誤', e.message);
     settleConfirm(false);
+    const midTurn = !turnDone;
     turnDone = true;
+    // 登入失效：SDK 報完結果還會再丟一次錯，那時已經說過了，不要再說一次。
+    if (e.login) {
+      login?.fail('大腦');
+      if (lineTurn) { failLine(LOGIN_WHY); return; }
+      if (holding) { holding = null; if (state === 'thinking') setState('idle'); return; }
+      if (midTurn && accepting) { unanswered = lastUser; noFollowUp = true; say(LOGIN_SAY); }
+      else if (state === 'thinking') setState('idle');
+      return;
+    }
+    if (lineTurn) { failLine('我這邊出了點問題：' + e.message); return; }
     if (holding) { holding = null; if (state === 'thinking') setState('idle'); return; }   // 主動開口失敗：不出聲
     if (brainFails === 0 && accepting) say('我這邊出了點問題，請再說一次。');
     else if (state === 'thinking') setState('idle', '大腦沒有回應');
   });
   brain.on('closed', () => {
     settleConfirm(false);
+    if (lineTurn) failLine('我的大腦剛才重新啟動了，那件事沒有做完，請再傳一次。');
     brainFails++;
     const wait = Math.min(60000, 1000 * 2 ** Math.min(brainFails, 6));   // 2 秒、4 秒…最多一分鐘
     log(`大腦工作階段結束，${Math.round(wait / 1000)} 秒後重新啟動（連續第 ${brainFails} 次）`);
     if (brainFails === 4) notify('Jarvis 的大腦一直啟動失敗', '請確認 Claude Code 已安裝並登入（在終端機執行 claude 試試）。');
     if (state === 'thinking') setState('idle', '大腦重新啟動中');
-    setTimeout(startBrain, wait);
+    brainTimer = setTimeout(startBrain, wait);
   });
-  brain.confirm = askConsent;
+  brain.confirm = (q, d) => (lineTurn ? lineConsent(lineTurn, q, d) : askConsent(q, d));
   brain.on('standby', () => { noFollowUp = true; standbyWanted = true; log('大腦判斷要待機'); });
   brain.start();
 }
@@ -587,6 +728,8 @@ function createTray() {
       { label: '完整面板（顯示文字）', type: 'radio', checked: !isOrb(), click: () => setLook('full') },
       { label: '只有核心（圓圈）', type: 'radio', checked: isOrb(), click: () => setLook('orb') },
     ] },
+    { label: '記住我的聲音（聲紋）', click: () => enrollVoice() },
+    { label: '忘記我的聲音', click: () => { voiceprint?.clear(); log('聲紋：清掉了'); notify('Jarvis', '已經忘記你的聲音了，現在誰說話都會聽。'); } },
     { label: '開啟設定檔', click: () => shell.openPath(cfg.file) },
     { type: 'separator' },
     { label: '結束 Jarvis', click: () => app.quit() },
@@ -645,13 +788,18 @@ app.whenReady().then(async () => {
   }
   const testRoot = BARGE_TEST ? fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-barge-')) : '';
   if (BARGE_TEST) { cfg.cwd = path.join(testRoot, 'work'); fs.mkdirSync(cfg.cwd); }
+  if (BARGE_TEST && process.env.BARGE_ONLY === 'login') { process.env.CLAUDE_CONFIG_DIR = path.join(testRoot, 'nologin'); fs.mkdirSync(process.env.CLAUDE_CONFIG_DIR); }   // 用空的設定資料夾假裝沒登入
   assist = makeAssist(BARGE_TEST ? path.join(testRoot, 'data') : (process.env.JARVIS_DATA_DIR || DATA_DIR), onDue);
   tasks = new Tasks({
     makeWorker: (task) => {
       // 背景工作者：自己一個 Claude Code 工作階段；記憶只讀不寫，危險動作等 Jarvis 有空時再問你。
       const w = new Brain(cfg, { memory: assist.memory, host: assist.host, readOnly: true }, { role: 'worker' });
       w.control = control;
-      w.confirm = (q, d) => backgroundConsent(task, q, d);
+      w.on('done', (r) => { if (r.login) login?.fail('背景工作'); });
+      w.on('error', (e) => { if (e.login) login?.fail('背景工作'); });
+      // 從 LINE 交代的背景工作：要你同意的事在 LINE 上問，做完的結果也傳到 LINE。
+      if (lineTurn) { task.lineTo = lineTurn.userId; w.fromLine = true; }
+      w.confirm = (q, d) => (task.lineTo ? lineConsent({ userId: task.lineTo }, `背景的「${task.title}」要先問你：${q}`, d) : backgroundConsent(task, q, d));
       return w;
     },
   });
@@ -660,9 +808,13 @@ app.whenReady().then(async () => {
   startBrain();
   if (cfg.bargeIn) {
     judge = new Judge(cfg, brain.env(), log);
+    judge.onLogin = () => login?.fail('插話判斷員');
     judge.start();                         // 先暖機，第一次插話才不用等它啟動
   }
   assist.planner.start();
+  if (!TESTING) startLine();
+  if (!TESTING) startLogin();
+  if (!TESTING || BARGE_TEST) startVoiceprint(BARGE_TEST ? path.join(testRoot, 'data') : (process.env.JARVIS_DATA_DIR || DATA_DIR));
   if (cfg.observe && !BARGE_TEST) startObserver(path.join(BARGE_TEST ? testRoot : (process.env.JARVIS_DATA_DIR || DATA_DIR), 'observations'));
   if (cfg.wakeWord) {
     try {
@@ -687,6 +839,12 @@ app.whenReady().then(async () => {
       setInterval(checkSurprise, 1000);
       ok = await bargeTest({ tts, log, probe, work: cfg.cwd, ask: (t) => ask(t), state: () => state,
         surprise, setHere: (v) => { here = v; },
+        startLogin: () => { startLogin(1500); return login; },
+        enrollVoice: (clips) => voiceprint.enroll(clips),
+        injectVoice: (id, pcm) => ipcMain.emit('barge-voice', {}, id, new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength)),
+        injectBarge: (pcm, id) => ipcMain.emit('barge-utterance', {}, new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), id),
+        injectUtterance: (pcm) => ipcMain.emit('utterance', {}, new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength)),
+        makeLine: (fetch) => { const l = new Line({ channelSecret: 's', channelAccessToken: 't', owners: ['me'], fetch, log }); startLine(l); return l; },
         inject: (pcm) => ipcMain.emit('barge-utterance', {}, new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength)) });
     } catch (e) { log('測試出錯：' + e.stack); }
     try { fs.rmSync(testRoot, { recursive: true, force: true }); } catch {}
@@ -694,8 +852,221 @@ app.whenReady().then(async () => {
   }
 });
 
+// ── Claude 登入 ──────────────────────────────────────────────────────────
+function startLogin(every) {
+  const exe = claudeExe(HERE);
+  login = new LoginWatch({ status: () => readStatus(exe, brain.env()), log, every });
+  login.on('lost', () => {
+    notify('Jarvis：Claude 登入過期了', '請在終端機執行 claude auth login 重新登入，登入好他會自己恢復。');
+    if (state === 'idle') setState('idle');
+    trayTip();
+  });
+  login.on('soon', (at) => {
+    const d = new Date(at);
+    const when = `${d.getMonth() + 1} 月 ${d.getDate()} 日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    log('Claude 登入快到期：' + when);
+    notify('Jarvis：Claude 登入快到期了', when + ' 到期，先在終端機執行 claude auth login 重新登入，就不會中斷。');
+  });
+  login.on('back', (why) => { trayTip(); notify('Jarvis：Claude 登入恢復了', unanswered ? '剛才沒回答到：' + unanswered : '可以繼續用了。'); if (why === '大腦回答成功') unanswered = ''; else comeBack(); });
+  login.start();
+}
+
+// 重新登入之後：等他有空，換一個新的大腦和判斷員（用新的登入），你在電腦前就說一聲。
+// 剛才沒回答到的話不會自己補做（可能已經過時了），請你再說一次。
+function comeBack() {
+  if (!isFree()) { setTimeout(comeBack, 2000); return; }
+  clearTimeout(brainTimer);                // 正在等著重啟的話，別開出兩個
+  brain.stop();
+  brain.removeAllListeners();
+  brain.on('error', () => {});             // 舊的大腦收尾時出錯不用管
+  brainFails = 0;
+  startBrain();
+  if (judge) { judge.stop(); judge.start(); }
+  setState('idle');
+  const lostLine = unanswered;
+  unanswered = '';
+  if (presence && !presence.canSpeak()) return;
+  setState('speaking');
+  turnDone = true;
+  noFollowUp = false;
+  sentencesQueued = sentencesPlayed = 0;
+  say('登入好了，我回來了。');
+  if (lostLine) say('剛才那句我沒處理到，要的話再跟我說一次。');
+}
+
+// ── 聲紋 ────────────────────────────────────────────────────────────────
+const voiceOn = () => !!voiceprint?.enrolled && cfg.voiceLock !== false;
+const WANT_ENROLL = /(記住|記得|錄|學|認識|登記|重錄).{0,6}(我的)?(聲音|聲紋|聲線)/;
+const ENROLL = [
+  ['用平常的語氣唸', 'Jarvis，幫我看一下今天的行程。'],
+  ['小聲一點唸', '不對，我是說明天下午那個會議。'],
+  ['大聲一點，像在叫遠處的人', 'Jarvis，先停一下！'],
+  ['快一點、隨便一點唸', '好啦好啦，就照你說的做。'],
+  ['用問問題的語氣唸', '你剛剛說的那個檔案放在哪裡？'],
+  ['最後隨便跟我聊幾句，大概十秒，講什麼都可以', ''],
+];
+
+// 一步：唸出要你說的話 → 聽你說 → 拿到錄音（沒聽到就是 null）
+function enrollStep(line) {
+  return new Promise((resolve) => {
+    enrolling.take = resolve;
+    const seq = speakSeq;
+    setState('speaking');
+    turnDone = true;
+    sentencesQueued = sentencesPlayed = 0;
+    say(line);
+    playChain = playChain.then(() => { if (enrolling && seq === speakSeq) { send('chime'); listen(line.includes('聊幾句') ? 20 : 12, true, 'enroll'); } });
+  });
+}
+
+async function enrollVoice() {
+  if (enrolling) return;
+  if (state !== 'idle' || !turnDone) { notify('Jarvis', '等他忙完再登記聲音'); return; }
+  if (!voiceprint.available) { say('還沒有聲紋模型，請先在 Jarvis 的資料夾執行 npm run setup 下載，再跟我說記住我的聲音。'); return; }
+  enrolling = { take: null };
+  updateBarge();
+  log('聲紋：開始登記');
+  const load = voiceprint.load().catch((e) => e);
+  send('caption', 'user', '〔登記聲紋〕');
+  const clips = [];
+  try {
+    await new Promise((r) => { say('好，我來記住你的聲音。我會請你唸幾句話，每句換一種語氣，聽到提示音再開始說。'); playChain = playChain.then(r); });
+    for (const [how, text] of ENROLL) {
+      let pcm = null;
+      for (let tries = 0; tries < 2 && !pcm; tries++) {
+        send('caption', 'detail', text ? `${how}：「${text}」` : how);
+        pcm = await enrollStep(tries ? '我沒聽到，再一次。' + how + (text ? '：' + text : '') : how + (text ? '：' + text : ''));
+        if (pcm && pcm.length < 16000 * 0.8) pcm = null;   // 太短的不算
+      }
+      if (!pcm) { say('一直沒聽到聲音，這次先不錄了，之後再跟我說「記住我的聲音」就好。'); log('聲紋：沒錄到，取消'); return; }
+      clips.push(pcm);
+    }
+    const err = await load;
+    if (err instanceof Error) throw err;
+    setState('thinking', '記下你的聲音');
+    const cal = await voiceprint.enroll(clips);
+    log(`聲紋：登記好了，門檻 ${cal.high}／${cal.low}，各段自己比 ${cal.self.join(' ')}`);
+    noFollowUp = true;
+    say('好了，我記住你的聲音了。之後旁邊有別人在講話，或是電視的聲音，我就不會理；你一開口，我會先停下來聽你說。');
+  } catch (e) {
+    log('聲紋登記失敗：' + e.message);
+    say('記聲音的時候出了問題：' + String(e.message).slice(0, 60));
+  } finally {
+    enrolling = null;
+    noFollowUp = true;
+    turnDone = true;
+    updateBarge();
+    if (state !== 'speaking') setState('idle');
+  }
+}
+
+function startVoiceprint(dir) {
+  voiceprint = new Voiceprint({ file: path.join(dir, 'voiceprint.json'), modelPath: path.join(HERE, 'models', VOICE_MODEL), log });
+  if (voiceprint.enrolled) voiceprint.load().catch((e) => log('聲紋模型載入失敗：' + e.message));
+  else if (cfg.voiceLock !== false && !TESTING && !fs.existsSync(path.join(dir, 'voiceprint-hint'))) {
+    try { fs.writeFileSync(path.join(dir, 'voiceprint-hint'), new Date().toISOString()); } catch {}
+    notify('Jarvis 還不認得你的聲音', '說「記住我的聲音」，或右鍵系統匣圖示 → 記住我的聲音。登記之後旁人說話他就不會理，你一開口他會先停下來聽你。');
+  }
+}
+
+// ── LINE 官方帳號 ──────────────────────────────────────────────────────
+// made：測試時傳進來一個不開伺服器、不連 LINE 的 Line。
+function startLine(made) {
+  const c = cfg.line;
+  if (made) line = made;
+  else {
+    if (!c?.enabled) return;
+    if (!c.channelSecret || !c.channelAccessToken) { log('LINE：設定檔裡還沒填 channelSecret 和 channelAccessToken，先不開'); return; }
+    line = new Line({ ...c, dataFile: path.join(process.env.JARVIS_DATA_DIR || DATA_DIR, 'line.json'), log });
+  }
+  line.on('pair-code', (code) => {
+    log('LINE：還沒配對。用手機 LINE 傳 ' + code + ' 給官方帳號就配對好了');
+    notify('Jarvis LINE 配對', '用手機 LINE 傳「' + code + '」給 Jarvis 的官方帳號，就完成配對。');
+  });
+  line.on('paired', () => notify('Jarvis LINE', '配對好了，之後可以用 LINE 打字給 Jarvis。'));
+  line.on('message', (m) => {
+    log('LINE 收到：' + m.text.slice(0, 60));
+    if (lineAsk) {                          // 正在等你回答「可以嗎」
+      const a = lineAsk;
+      lineAsk = null;
+      clearTimeout(a.timer);
+      // 這則回答的回覆權杖還很新鮮，留給這一輪最後的回覆用，比較不會用到推播額度。
+      if (lineTurn && a.msg === lineTurn) Object.assign(lineTurn, { replyToken: m.replyToken, at: m.at, replied: false });
+      line.loading(m.userId);
+      a.resolve(isYes(m.text));
+      return;
+    }
+    lineQueue.push(m);
+    line.loading(m.userId);
+    pumpLine();
+  });
+  if (!made) line.start();
+}
+
+// Jarvis 有空就處理排著的 LINE 訊息；排了好幾則就合成一輪，回覆用最新那則的回覆權杖。
+function pumpLine() {
+  if (!line || lineTurn || !lineQueue.length || !isFree()) return;
+  const all = lineQueue.splice(0);
+  const m = { ...all[all.length - 1], text: all.map((x) => x.text).join('\n'), blocks: [], cur: '' };
+  m.typing = setInterval(() => line.loading(m.userId), 55000);
+  send('caption', 'user', '〔LINE〕' + m.text);
+  ask(m.text, { line: m });
+}
+
+function lineBlock(t) {
+  const b = t.cur.trim();
+  t.cur = '';
+  if (b) t.blocks.push(b);
+}
+
+function finishLine(r) {
+  const t = lineTurn;
+  lineTurn = null;
+  holding = null;
+  clearInterval(t.typing);
+  lineBlock(t);
+  // 整段沒有中文的英文旁白（「Now I'll…」）不傳。
+  let text = t.blocks.filter((b) => /[㐀-鿿]/.test(b) || b.length <= 12).join('\n\n').replace(/〔略過〕/g, '').trim();
+  if (!r.ok) text += (text ? '\n\n' : '') + '這次沒有做完，原因是：' + String(r.error).slice(0, 200);
+  lineSend(t, text || '好了。');
+  send('caption', 'jarvis', '〔已用 LINE 回覆〕' + (text || '好了。').slice(0, 120));
+  if (!runLater()) setState('idle');
+}
+
+function failLine(why) {
+  const t = lineTurn;
+  lineTurn = null;
+  holding = null;
+  clearInterval(t.typing);
+  lineSend(t, why);
+  if (state === 'thinking') setState('idle');
+}
+
+function lineSend(to, text, quick) {
+  if (!line) return Promise.resolve();
+  return line.answer(to.replyToken ? to : { userId: to.userId }, text, quick).catch((e) => {
+    log('LINE 傳送失敗：' + e.message);
+    notify('Jarvis 傳 LINE 失敗', e.message);
+  });
+}
+
+// 從 LINE 交代的事要做危險動作：在 LINE 上問你，回「可以」才做；10 分鐘沒回就當作不要。一次問一件。
+let lineAskChain = Promise.resolve();
+function lineConsent(msg, question, detail) {
+  const job = lineAskChain.then(() => new Promise((resolve) => {
+    if (!line) { resolve(false); return; }
+    const a = { resolve, msg, timer: null };
+    a.timer = setTimeout(() => { if (lineAsk === a) { lineAsk = null; resolve(false); lineSend({ userId: msg.userId }, '等不到你回答，那一步我就不做了。'); } }, 10 * 60000);
+    lineAsk = a;
+    const q = String(question).replace(/完整(指令|內容)在畫面上。?/g, '');
+    lineSend(msg, `要先問你：${q}${detail ? '\n實際要做的是：' + detail : ''}\n回「可以」我才做，其他回答都當作不要。`, ['可以', '不要']);
+  }));
+  lineAskChain = job.catch(() => {});
+  return job;
+}
+
 // ── 定時觀察與驚喜 ──────────────────────────────────────────────────────
-const isFree = () => state === 'idle' && !confirm && turnDone && !dueQueue.length;
+const isFree = () => state === 'idle' && !confirm && turnDone && !dueQueue.length && !enrolling;
 
 // 主動開口的話準備好了：你在電腦前就馬上說；不在就先留著，等你回來動了滑鼠鍵盤一陣子再說（最多留一小時）。
 function holdSurprise(lines) {
@@ -748,7 +1119,8 @@ function startObserver(dir) {
     cfg, env: brain.env(), dir, memory: assist.memory, log,
     host: {
       capture: async () => (await captureScreens('cursor')).shots[0]?.jpeg || null,
-      isFree,
+      isFree: () => isFree() && !login?.lost,   // 登入失效時不看螢幕
+      onLogin: () => login?.fail('定時觀察'),
       // 你正在用電腦（一分鐘內動過滑鼠鍵盤、最近幾分鐘一直有在用）而且沒有鎖定，才看
       userActive: () => presence.canLook(),
       onSurprise: surprise,

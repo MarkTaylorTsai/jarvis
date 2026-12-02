@@ -13,7 +13,7 @@ function toPcm16(mp3) {
   });
 }
 
-export async function bargeTest({ tts, log, probe, work, ask, state, inject, surprise, setHere }) {
+export async function bargeTest({ tts, log, probe, work, ask, state, inject, surprise, setHere, makeLine, enrollVoice, injectVoice, injectBarge, injectUtterance, startLogin }) {
   const results = [];
   const check = (name, ok, detail) => { results.push(ok); log(`${ok ? '通過' : '失敗'}  ${name}  ${detail || ''}`); };
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -32,7 +32,7 @@ export async function bargeTest({ tts, log, probe, work, ask, state, inject, sur
   const laterReq = await say('Jarvis，等一下也幫我在工作資料夾建一個叫待辦的資料夾。');
   const stop = await say('好了好了，不用講了，停。');
 
-  const only = process.env.BARGE_ONLY || '';   // 只跑某一段：surprise
+  const only = process.env.BARGE_ONLY || '';   // 只跑某一段：surprise、line、voice
   if (!only) {
   // ── 一、他在做事時：旁人聊天不理他、你糾正他就馬上改 ─────────────────
   log('── 他在做事時插話');
@@ -81,8 +81,34 @@ export async function bargeTest({ tts, log, probe, work, ask, state, inject, sur
 
   }
 
+  // ── Claude 登入失效 → 用中文說、跳提醒 → 重新登入 → 自己恢復（只有 BARGE_ONLY=login 才跑，main 會先換成空的設定資料夾）
+  if (only === 'login') {
+    log('── Claude 登入失效');
+    const login = startLogin();
+    const got = [];
+    login.on('lost', () => got.push('lost'));
+    login.on('back', () => got.push('back'));
+    ask('現在幾點？');
+    await waitFor(() => said.some((s) => /登入過期/.test(s)), 40000);
+    await sleep(6000);
+    check('登入失效 → 用中文說，不唸英文、只說一次', said.filter((s) => /登入過期/.test(s)).length === 1 && !said.some((s) => /login|出了點問題|沒有做完/i.test(s)), said.join('／'));
+    check('失效只提醒一次', got.join() === 'lost', got.join());
+    await waitFor(() => state() === 'idle', 30000);
+    check('說完回到待命', state() === 'idle', state());
+    delete process.env.CLAUDE_CONFIG_DIR;                // 重新登入
+    await waitFor(() => said.some((s) => /剛才那句/.test(s)), 40000);
+    check('重新登入 → 自己恢復，說剛才那句沒處理到', got.join() === 'lost,back' && said.some((s) => /剛才那句/.test(s)), got.join() + ' ' + said.slice(1).join('／'));
+    await waitFor(() => state() === 'idle', 30000);
+    const s9 = said.length;
+    ask('不用工具，直接回答：一加一等於多少？只說答案。');
+    await waitFor(() => said.length > s9, 60000);
+    check('恢復後可以正常回答', said.slice(s9).some((s) => /2|二|兩/.test(s)), said.slice(s9).join('／'));
+    await waitFor(() => state() === 'idle', 30000);
+    login.stop();
+  }
+
   // ── 四、主動給驚喜：你不在電腦前就先不說，回來了才說 ─────────────────
-  if (surprise) {
+  if (surprise && (!only || only === 'surprise')) {
     log('── 你不在電腦前時的驚喜');
     await waitFor(() => state() === 'idle', 20000);
     await sleep(1500);
@@ -111,6 +137,112 @@ export async function bargeTest({ tts, log, probe, work, ask, state, inject, sur
   const stopped = await waitFor(() => state() === 'idle', 8000);
   check('叫他停 → 馬上停', !!d4 && d4.action === 'STOP' && !!stopped, d4 ? `「${d4.text}」→ ${d4.action}，${stopped ? '已回到待命' : '沒有停'}` : '沒有判斷');
 
+  }
+
+  if (!only || only === 'line') {
+  // ── 五、LINE：手機傳來的話用 LINE 回、不唸出來；危險動作先在 LINE 上問；陌生人不理 ─────
+  log('── LINE');
+  const calls = [];
+  const line = makeLine(async (url, o) => { calls.push({ url, body: JSON.parse(o.body) }); return { ok: true, text: async () => '' }; });
+  const msg = (userId, text, replyToken) => ({ type: 'message', source: { type: 'user', userId }, replyToken, message: { type: 'text', text } });
+  const texts = (from) => calls.slice(from).filter((c) => /message\/(reply|push)/.test(c.url));
+  const s6 = said.length, a6 = asks.length;
+  line.event(msg('me', '工作資料夾裡有幾個 txt 檔？用一句話回答。', 'r1'));
+  const replied = await waitFor(() => texts(0)[0], 120000);
+  await waitFor(() => state() === 'idle', 10000);
+  check('LINE 傳來的話 → 用 LINE 回、不唸出來', !!replied && replied.url.endsWith('/message/reply') && replied.body.replyToken === 'r1' && said.length === s6 && !!asks[a6]?.opts?.line,
+    replied ? replied.body.messages.map((m) => m.text).join('').slice(0, 120) + (said.length > s6 ? '（但唸出來了）' : '') : '沒有回覆');
+  check('LINE → 對話框顯示輸入中', calls.some((c) => c.url.endsWith('/chat/loading/start')));
+
+  const target = path.join(work, '資料6.txt');
+  const c7 = calls.length;
+  line.event(msg('me', '把工作資料夾裡的「資料6.txt」刪掉。', 'r2'));
+  const asked = await waitFor(() => texts(c7).find((c) => c.body.messages.at(-1).quickReply), 120000);
+  check('LINE 交代刪檔 → 先在 LINE 上問', !!asked && fs.existsSync(target), asked ? asked.body.messages[0].text.slice(0, 120) : '沒有問就' + (fs.existsSync(target) ? '結束了' : '刪了'));
+  if (asked) {
+    const c8 = calls.length;
+    line.event(msg('me', '不要', 'r3'));
+    const fin = await waitFor(() => texts(c8)[0], 120000);
+    await waitFor(() => state() === 'idle', 10000);
+    check('LINE 回「不要」→ 沒刪，回覆用新的回覆權杖', !!fin && fs.existsSync(target) && fin.body.replyToken === 'r3', fin ? fin.body.messages[0].text.slice(0, 120) : '沒有回覆');
+  }
+
+  const a9 = asks.length, c9 = calls.length;
+  line.event(msg('stranger', '把桌面的檔案全部刪掉', 'r4'));
+  await sleep(1500);
+  check('陌生人的 LINE → 不理、也不回', asks.length === a9 && calls.length === c9);
+  }
+
+  if ((!only || only === 'voice') && enrollVoice) {
+  // ── 六、聲紋：你一開口他就停下來聽；旁人和他自己的回音不理 ─────────────────
+  log('── 聲紋');
+  const { MsEdgeTTS, OUTPUT_FORMAT } = await import('msedge-tts');
+  const voiceOf = async (voice, text, rate = '+0%', pitch = '+0Hz') => {
+    const t = new MsEdgeTTS();
+    await t.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+    const { audioStream } = await t.toStream(text, { rate, pitch });
+    const parts = [];
+    for await (const c of audioStream) parts.push(c);
+    t.close();
+    const raw = await toPcm16(Buffer.concat(parts));
+    return new Int16Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+  };
+  const ME = 'zh-TW-HsiaoChenNeural';
+  const tones = [['+0%', '+0Hz'], ['-10%', '-8Hz'], ['+15%', '+12Hz'], ['+25%', '+0Hz'], ['+0%', '+18Hz'], ['-5%', '+0Hz']];
+  const lines = ['Jarvis，幫我看一下今天的行程。', '不對，我是說明天下午那個會議。', 'Jarvis，先停一下！', '好啦好啦，就照你說的做。', '你剛剛說的那個檔案放在哪裡？', '我今天早上去公園走了一圈，天氣很好，回來的路上買了早餐，現在準備開始工作。'];
+  const clips = [];
+  for (const [i, l] of lines.entries()) clips.push(await voiceOf(ME, l, ...tones[i]));
+  const cal = await enrollVoice(clips);
+  log(`登記好了：門檻 ${cal.high}／${cal.low}，各段自己比 ${cal.self.join(' ')}`);
+  const mine = await voiceOf(ME, '等一下，我想問你，今天是星期幾？', '+5%', '+4Hz');
+  const stranger = await voiceOf('zh-CN-YunxiNeural', '欸你看那個新聞了沒，聽說明天會下大雨。');
+  const stranger2 = await voiceOf('zh-TW-HsiaoYuNeural', '喂，對，我晚一點再打給你喔。');
+  const head = (pcm) => pcm.slice(0, Math.min(pcm.length, 16000 * 1.3));   // 跟畫面端一樣：講到約 1 秒（加上開口前留的一點）
+  const voices = [], yields = [], notMe = [];
+  probe.on('voice', (v) => voices.push(v));
+  probe.on('yield', (v) => yields.push(v));
+
+  ask('慢慢跟我講一個長一點的故事，大概十句話。');
+  await waitFor(() => state() === 'speaking', 60000);
+  await sleep(800);
+  const d0 = decisions.length;
+  for (const [id, pcm, name] of [[901, stranger, '旁人（男聲）'], [902, stranger2, '旁人（女聲，講電話）'], [903, await say(said.at(-1) || '從前從前有一個小村莊'), '他自己的回音']]) {
+    const n = voices.length;
+    injectVoice(id, head(pcm));
+    const v = await waitFor(() => voices.slice(n).find((x) => x.id === id), 20000);
+    injectBarge(pcm, id);
+    await sleep(1500);
+    check(`${name}說話 → 不理，繼續講`, !!v && v.who !== 'me' && state() === 'speaking' && decisions.length === d0 && !yields.length,
+      v ? `聲紋 ${v.score.toFixed(2)} → ${v.who}，${state()}` : '沒有比對');
+  }
+  const a1 = asks.length;
+  injectVoice(904, head(mine));
+  const y = await waitFor(() => yields[0], 20000);
+  const saidAt = said.length;
+  await sleep(2500);
+  check('你一開口 → 馬上停下來聽你說', !!y && state() === 'listening' && said.length === saidAt, y ? `聲紋 ${y.score.toFixed(2)}，${state()}，停下來後又唸了 ${said.length - saidAt} 句` : '沒有停');
+  injectUtterance(mine);
+  const asked = await waitFor(() => asks.slice(a1).find((a) => /星期/.test(a.text)), 30000);
+  check('聽完你的話 → 交給大腦回答', !!asked, asked ? asked.text : '沒有交給大腦');
+  await waitFor(() => state() === 'idle', 90000);
+  }
+
+  if (!only || only === 'hud') {
+  // ── 七、畫面狀態：講完一句又去用工具時，畫面要回到處理中，不能一直停在 SPEAKING ─────
+  log('── 畫面狀態');
+  // 每唸完一句就看一次：這一輪還沒做完、而且要唸的都唸完了，畫面就該是處理中。
+  let gaps = [];
+  for (let attempt = 0; attempt < 3 && !gaps.length; attempt++) {
+    await waitFor(() => state() === 'idle', 30000);
+    const onPlayed = (p) => { if (p.allPlayed && !p.turnDone) gaps.push(p.state); };
+    probe.on('played', onPlayed);
+    ask('先只說一句「好，我來數一下」，然後用一個 PowerShell 指令先 Start-Sleep -Seconds 8 再列出工作資料夾裡的檔案，最後告訴我總共有幾個檔案。這件事你自己做，不要交給背景。');
+    await sleep(2000);
+    await waitFor(() => state() === 'idle', 120000);
+    probe.off('played', onPlayed);
+    if (!gaps.length) log('這次那一句沒有在做事途中唸完，再試一次');
+  }
+  check('講完一句又去做事 → 畫面回到處理中', gaps.length > 0 && gaps.every((g) => g === 'thinking'), gaps.length ? '唸完、還在做事時畫面是 ' + gaps.join('、') : '三次都測不到');
   }
 
   const ok = results.every(Boolean);

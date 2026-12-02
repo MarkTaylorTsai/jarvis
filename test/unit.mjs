@@ -14,6 +14,8 @@ import { isEcho, parseAction, checkStop } from '../judge.mjs';
 import { Observer, parseLook } from '../observer.mjs';
 import { Presence } from '../presence.mjs';
 import { speakable, SentenceSplitter, Tts } from '../tts.mjs';
+import { Line, chunks, isYes, signature as lineSignature, verify as verifyLine } from '../line.mjs';
+import { Voiceprint, calibrate, scoreAgainst } from '../voice.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-unit-'));
 let passed = 0;
@@ -369,6 +371,152 @@ t('要唸的文字：去掉符號、不會讓語音服務出錯；切句與重�
   s.flush();
   assert.deepEqual(out, ['第一句。', '新的一句！']);
 });
+
+t('LINE：簽章、切長訊息、判斷「可以」', () => {
+  const body = Buffer.from('{"events":[]}');
+  assert.ok(verifyLine('密鑰', body, lineSignature('密鑰', body)));
+  assert.ok(!verifyLine('密鑰', body, lineSignature('別的密鑰', body)));
+  assert.ok(!verifyLine('密鑰', body, ''));
+  const parts = chunks('一'.repeat(30) + '。' + '二'.repeat(30), 40);
+  assert.equal(parts.length, 2);
+  assert.equal(parts[0], '一'.repeat(30) + '。');           // 在句號切
+  assert.equal(chunks('x'.repeat(100), 10).length, 5);     // 一次最多 5 則
+  for (const y of ['可以', '好', '好啊', 'OK', '確定', '沒問題']) assert.ok(isYes(y), y);
+  for (const n of ['不要', '不可以', '好像不太對', '先別', '等一下', 'no', '']) assert.ok(!isYes(n), n);
+});
+
+await (async () => {
+  const calls = [];
+  const fetch = async (url, o) => { calls.push({ url, body: JSON.parse(o.body), auth: o.headers.authorization }); return { ok: true, text: async () => '' }; };
+  let clock = 1000;
+  const file = path.join(dir, 'line.json');
+  const line = new Line({ channelSecret: 's', channelAccessToken: 'tok', port: 0, dataFile: file, fetch, now: () => clock });
+  let code = '';
+  line.on('pair-code', (c) => { code = c; });
+  const got = [];
+  line.on('message', (m) => got.push(m));
+  line.newCode();
+  const msg = (userId, text, replyToken = 'r-' + text) => ({ type: 'message', source: { type: 'user', userId }, replyToken, message: { type: 'text', text } });
+  line.event(msg('陌生人', '幫我刪掉桌面'));
+  assert.equal(got.length, 0);                             // 沒配對過：不理、也不回
+  assert.equal(calls.length, 0);
+  line.event(msg('我', code));
+  assert.ok(line.owners.has('我'));
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).owners, ['我']);
+  assert.equal(calls[0].url, 'https://api.line.me/v2/bot/message/reply');
+  assert.equal(calls[0].auth, 'Bearer tok');
+  line.event(msg('陌生人', code));                          // 配對碼用過就失效
+  assert.ok(!line.owners.has('陌生人'));
+  line.event(msg('我', '今天天氣如何'));
+  assert.equal(got.length, 1);
+  assert.equal(got[0].text, '今天天氣如何');
+  await line.answer(got[0], '晴天');                         // 回覆權杖還新鮮：用回覆（不算推播額度）
+  assert.equal(calls.at(-1).url, 'https://api.line.me/v2/bot/message/reply');
+  assert.equal(calls.at(-1).body.replyToken, 'r-今天天氣如何');
+  await line.answer(got[0], '第二則');                       // 回覆權杖只能用一次：改用推播
+  assert.equal(calls.at(-1).url, 'https://api.line.me/v2/bot/message/push');
+  assert.equal(calls.at(-1).body.to, '我');
+  line.event(msg('我', '慢慢做'));
+  clock += 120000;                                         // 做了兩分鐘：權杖過期，改用推播
+  await line.answer(got[1], '做好了', ['可以', '不要']);
+  assert.equal(calls.at(-1).url, 'https://api.line.me/v2/bot/message/push');
+  assert.deepEqual(calls.at(-1).body.messages[0].quickReply.items.map((i) => i.action.text), ['可以', '不要']);
+  const again = new Line({ channelSecret: 's', channelAccessToken: 'tok', dataFile: file, fetch });
+  assert.ok(again.owners.has('我'));                        // 重開之後還記得配對過的帳號
+  passed++; console.log('通過  LINE：只接受配對過的帳號、回覆權杖過期改用推播');
+})();
+
+await (async () => {
+  // 真的開伺服器：簽章不對的請求擋掉，對的才收。
+  const line = new Line({ channelSecret: 's', channelAccessToken: 'tok', port: 28799, owners: ['我'], fetch: async () => ({ ok: true }) });
+  const got = [];
+  line.on('message', (m) => got.push(m.text));
+  line.start();
+  await new Promise((r) => setTimeout(r, 100));
+  const body = JSON.stringify({ events: [{ type: 'message', source: { type: 'user', userId: '我' }, replyToken: 'x', message: { type: 'text', text: '嗨' } }] });
+  const post = (sig, p = '/line/webhook') => fetch('http://127.0.0.1:28799' + p, { method: 'POST', headers: { 'x-line-signature': sig }, body }).then((r) => r.status);
+  assert.equal(await post('bad-signature'), 401);
+  assert.equal(await post(lineSignature('s', Buffer.from(body)), '/other'), 404);
+  assert.equal(await post(lineSignature('s', Buffer.from(body))), 200);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(got, ['嗨']);
+  line.stop();
+  passed++; console.log('通過  LINE：webhook 驗簽章，假的請求擋掉');
+})();
+
+await (async () => {
+  // 假的聲紋模型：錄音的第一個數字當成「是誰」，同一個人的特徵很接近、不同人差很多。
+  const people = { 1: [1, 0.1, 0], 2: [0.1, 1, 0], 3: [0, 0.2, 1] };
+  const loader = async () => async (f32) => { const p = people[Math.round(f32[0] * 32768)]; return p.map((x, i) => x + (f32[1] || 0) * (i === 2 ? 1 : 0)); };
+  const clip = (who, wobble = 0) => Int16Array.from([who, Math.round(wobble * 32768)]);
+  const file = path.join(dir, 'voice', 'voiceprint.json');
+  const vp = new Voiceprint({ file, loader });
+  assert.equal(vp.enrolled, false);
+  const cal = await vp.enroll([clip(1), clip(1, 0.05), clip(1, 0.1), clip(1, 0.02)]);
+  assert.ok(vp.enrolled);
+  assert.ok(cal.high >= 0.5 && cal.high <= 0.7 && cal.low < cal.high, JSON.stringify(cal));
+  assert.equal((await vp.check(clip(1, 0.03))).who, 'me');
+  assert.equal((await vp.check(clip(2))).who, 'other');
+  assert.equal((await vp.check(clip(3))).who, 'other');
+  const again = new Voiceprint({ file, loader });          // 重開之後還記得
+  assert.ok(again.enrolled);
+  assert.equal(again.high, vp.high);
+  assert.ok(!JSON.stringify(JSON.parse(fs.readFileSync(file, 'utf8'))).includes('audio'));
+  const other = new Voiceprint({ file, modelPath: 'other-model.onnx', loader }); // 換了模型：舊的特徵不能用，要重新登記
+  assert.equal(other.enrolled, false);
+  vp.clear();
+  assert.ok(!fs.existsSync(file));
+  assert.ok(Math.abs(scoreAgainst([Float32Array.from([1, 0]), Float32Array.from([0, 1]), Float32Array.from([0.6, 0.8])], Float32Array.from([1, 0])) - 0.8) < 1e-6);
+  const c = calibrate([Float32Array.from([1, 0]), Float32Array.from([0.8, 0.6]), Float32Array.from([0.6, 0.8])]);
+  assert.ok(c.high <= 0.7 && c.self.length === 3);
+  passed++; console.log('通過  聲紋：登記、分辨是不是你、重開記得、換模型要重錄、可以清掉');
+})();
+
+await (async () => {
+  const { isLoginError, LoginWatch, readStatus } = await import('../login.mjs');
+  assert.ok(isLoginError('authentication_failed', ''));
+  assert.ok(isLoginError('', 'Not logged in · Please run /login'));
+  assert.ok(isLoginError('', 'Failed to authenticate: this login reached its time limit and cannot be renewed.'));
+  assert.ok(isLoginError('', 'Claude Code returned an error result: Not logged in · Please run /login'));
+  for (const [c, t] of [['rate_limit', ''], ['server_error', 'Failed to authenticate'], ['', 'read ECONNRESET'], ['', 'API Error: Unable to connect to API'], ['', '網站的登入頁說 not logged in'], ['', undefined]]) assert.equal(isLoginError(c, t), false, c + t);
+
+  let st = { loggedIn: true, expiresAt: 0 }, now = 1e9, events = [];
+  const make = () => { events = []; const w = new LoginWatch({ status: async () => st, every: 1e9, checkEvery: 1e9, now: () => now }); for (const e of ['lost', 'back', 'soon']) w.on(e, () => events.push(e)); return w; };
+  const tick = () => new Promise((r) => setTimeout(r, 5));
+
+  let w = make();                                     // 登出 → 說一次 → 登入回來
+  st = { loggedIn: false, expiresAt: 0 };
+  w.fail('大腦'); w.fail('背景工作'); await tick();
+  await w.look();
+  assert.deepEqual(events, ['lost']);
+  st = null; await w.look();                          // 查不到狀態不算恢復
+  assert.deepEqual(events, ['lost']);
+  st = { loggedIn: true, expiresAt: 5e9 }; await w.look(); await w.look();
+  assert.deepEqual(events, ['lost', 'back']);
+  w.stop();
+
+  w = make();                                         // 狀態一直說有登入、其實用不了：不能一直跳失效又恢復
+  w.fail('大腦'); await tick(); await w.look(); await w.look();
+  assert.deepEqual(events, ['lost']);
+  st = { loggedIn: true, expiresAt: 6e9 }; await w.look();   // 到期時間變了＝重新登入過
+  assert.deepEqual(events, ['lost', 'back']);
+  w.fail('大腦'); await tick(); w.ok();                      // 大腦自己成功了也算
+  assert.deepEqual(events, ['lost', 'back', 'lost', 'back']);
+  w.stop();
+
+  w = make();                                         // 快到期先提醒，一天一次；過期就當作登出
+  st = { loggedIn: true, expiresAt: now + 2 * 86400000 };
+  await w.check(); await w.check();
+  now += 90000000; st = { ...st, expiresAt: now + 86400000 }; await w.check();
+  assert.deepEqual(events, ['soon', 'soon']);
+  now += 2 * 86400000; await w.check();
+  assert.deepEqual(events, ['soon', 'soon', 'lost']);
+  w.stop();
+  w = make(); st = { loggedIn: true, expiresAt: now + 20 * 86400000 }; await w.check(); assert.deepEqual(events, []);
+  st = null; await w.check(); assert.deepEqual(events, []);
+  assert.equal(await readStatus('沒有這個執行檔', process.env), null);
+  passed++; console.log('通過  Claude 登入：認得出登入失效、只提醒一次、重新登入後恢復、快到期先提醒');
+})();
 
 fs.rmSync(dir, { recursive: true, force: true });
 console.log(`單元測試 ${passed} 項全部通過`);

@@ -71,8 +71,9 @@ function onAudio(f32) {
 
 // 他在處理或說話時也一直聽：門檻比平常高（他自己的聲音會從喇叭漏進來），
 // 聽到一段話就整段送出去，由主程式辨識、認出回音、交給判斷員。
-let barge = false, bChunks = [], bSpeech = 0, bSilence = 0, bStarted = false;
-function bargeReset() { bChunks = []; bSpeech = 0; bSilence = 0; bStarted = false; }
+// 講了大約 1 秒就先送一小段出去比對聲紋（再短就分不太出來）：是使用者本人，主程式會馬上叫他閉嘴、改成聽你說（take-over）。
+let barge = false, bChunks = [], bSpeech = 0, bSilence = 0, bStarted = false, bId = 0, bSent = false;
+function bargeReset() { bChunks = []; bSpeech = 0; bSilence = 0; bStarted = false; bSent = false; bId++; }
 function bargeVad(f32, rms) {
   const ms = (f32.length / SR) * 1000;
   const loud = rms > (state === 'speaking' ? Math.max(0.03, floor * 6) : Math.max(0.015, floor * 4));
@@ -84,13 +85,22 @@ function bargeVad(f32, rms) {
     return;
   }
   if (loud) { bSpeech += ms; bSilence = 0; } else bSilence += ms;
+  if (!bSent && bSpeech >= 1000) { bSent = true; window.jarvis.send('barge-voice', bId, new Uint8Array(toPcm(bChunks).buffer)); }
   if (bSilence >= 800 || bChunks.length * ms >= 15000) {
     const enough = bSpeech >= 400;
-    const pcm = toPcm(bChunks);
+    const pcm = toPcm(bChunks), id = bId;
     bargeReset();
-    if (enough) window.jarvis.send('barge-utterance', new Uint8Array(pcm.buffer));
+    if (enough) window.jarvis.send('barge-utterance', new Uint8Array(pcm.buffer), id);
   }
 }
+// 聲紋說是你：這段話不再當插話，直接接成一般的聆聽，等你講完整句再送出去（開頭已經錄到的不會丟）。
+window.jarvis.on('take-over', (id) => {
+  if (!barge || id !== bId) return;
+  chunks = bChunks; speechMs = bSpeech; silenceMs = bSilence; started = true; skipMs = 0;
+  bChunks = [];
+  listening = true;
+  clearTimeout(waitTimer);
+});
 window.jarvis.on('barge', async (on) => {
   bargeReset();
   barge = !!on;

@@ -1,5 +1,6 @@
 // 大腦：一個長駐的 Claude Code 工作階段（Claude Agent SDK），用你已登入的訂閱，不用 API key。
 import { EventEmitter } from 'node:events';
+import { isLoginError, LOGIN_WHY } from './login.mjs';
 import { query, createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { assistTools, assistPrompt } from './assist.mjs';
@@ -79,7 +80,8 @@ ${tasks ? `
 ` : ''}
 待機與旁人說話：
 - 使用者說「待機」「先這樣」「沒事了」「你休息」「不用聽了」之類要你停下來的話，呼叫 go_standby，然後只回一兩個字（例如「好」）。
-- 你在處理事情或說話時麥克風也開著。使用者插話要你改做法時，系統會先把你停下來，再把他的話交給你；要你等一下再處理的話，會在你做完之後才交給你。
+- 你在處理事情或說話時麥克風也開著。使用者插話要你改做法時，系統會先把你停下來，再把他的話交給你；要你等一下再處理的話，會在你做完之後才交給你。使用者登記過聲紋的話，他一開口系統就會讓你停下來聽他說，訊息開頭會告訴你被打斷時在做什麼：先回應他，他沒有要你停或改做法，就接著把原本的事做完。
+- 使用者想讓你記住或重錄他的聲音（聲紋）時，請他說「記住我的聲音」，系統會帶他錄；你自己不用做什麼。
 - 訊息開頭的方括號裡標了「接話時段」或「你剛才忙的時候聽到的」，是使用者這次沒有喊你時聽到的。如果那句話不像是對你說的（旁人聊天、電話、電視、跟剛才對話無關的片段、不完整的雜訊），整個回覆只寫「〔略過〕」，不要用任何工具、不要寫別的字。對你剛說的內容有反應（評論、驚訝、懷疑、抱怨、罵你、反問你）也算是在跟你說話，要回應。「接話時段」拿不準就略過；「你剛才忙的時候聽到的」是你在回應他時聽到的，照那則訊息的說明，預設是他對你說的，只有明顯是旁人或電話、電視才略過。略過之後系統會再聽幾秒，使用者要是真的在跟你說話會再說一次。
 ${assist ? assistPrompt(assist) : ''}`;
 }
@@ -268,7 +270,7 @@ export class Brain extends EventEmitter {
         // 危險動作的口頭確認放在 PreToolUse hook：不管使用者自己的 Claude Code 設定裡有什麼允許規則，hook 都會先跑。
         hooks: {
           PreToolUse: [{
-            timeout: this.role === 'worker' ? 900 : 120,   // 背景工作要等 Jarvis 有空才開口問，可能等比較久
+            timeout: this.role === 'worker' || this.cfg.line?.enabled ? 900 : 120,   // 背景工作要等 Jarvis 有空才開口問、LINE 上要等你回，可能等比較久
             onFailure: 'block',
             hooks: [async (input) => {
               const tool = input.tool_name, args = input.tool_input || {};
@@ -277,7 +279,8 @@ export class Brain extends EventEmitter {
               if ((tool === 'Agent' || tool === 'Task') && args.run_in_background) {
                 return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', updatedInput: { ...args, run_in_background: false } } };
               }
-              if (this.cfg.confirm === 'bypass') return {};      // 使用者設定了免確認
+              // 使用者設定了免確認。但從 LINE 傳來的指令（this.remote），危險動作還是先在 LINE 上問過（line.confirm 設成 false 才不問）。
+              if (this.cfg.confirm === 'bypass' && !((this.remote || this.fromLine) && this.cfg.line?.confirm !== false)) return {};
               if (!needsConfirm(tool, args)) return {};
               const q = describe(tool, args);
               const ok = this.confirm ? await this.confirm(q.speech, q.detail) : false;
@@ -304,6 +307,7 @@ export class Brain extends EventEmitter {
           }
           else if (ev.type === 'content_block_stop') this.emit('break');
         } else if (msg.type === 'assistant' && !msg.parent_tool_use_id) {
+          if (msg.error && isLoginError(msg.error)) this.loginFailed = true;
           for (const block of msg.message.content || []) {
             if (block.type === 'tool_use') {
               if (this.turn) this.turn.tools.push(block.name.replace('mcp__jarvis__', ''));
@@ -317,12 +321,15 @@ export class Brain extends EventEmitter {
           }
           this.turn = null;
           const ok = msg.subtype === 'success' && !msg.is_error;
+          const login = !ok && (this.loginFailed || isLoginError('', msg.result));
+          this.loginFailed = false;
           const why = { error_during_execution: '執行中斷了', error_max_turns: '步驟太多，先停下來了' }[msg.subtype] || msg.result || msg.subtype;
-          this.emit('done', { ok, error: ok ? null : why, usage: msg.usage, result: typeof msg.result === 'string' ? msg.result : '' });
+          this.emit('done', { ok, login, error: ok ? null : login ? LOGIN_WHY : why, usage: msg.usage, result: typeof msg.result === 'string' ? msg.result : '' });
         }
       }
     } catch (e) {
       this.busy = false;
+      e.login = isLoginError('', e.message);
       this.emit('error', e);
     }
     if (!this.closed) this.emit('closed');
@@ -335,11 +342,13 @@ export class Brain extends EventEmitter {
   // followUp：這句是 Jarvis 說完話後的接話時段聽到的（使用者沒有喊他），可能是旁人在講話。
   // overheard：Jarvis 上一輪在忙的時候聽到、判斷要等這一輪做完再處理的話（使用者也沒有喊他）。
   // proactive：不是使用者說的，是 Jarvis 定時觀察後自己想主動開口。
-  send(text, { followUp = false, overheard = false, proactive = false } = {}) {
+  // line：使用者從手機 LINE 打字傳來的，回覆會變成 LINE 文字訊息。
+  send(text, { followUp = false, overheard = false, proactive = false, line = false } = {}) {
     this.busy = true;
+    this.remote = !!line;
     this.turn = { user: text, reply: '', tools: [] };
     const d = new Date();
-    const stamp = `[現在 ${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} 週${'日一二三四五六'[d.getDay()]} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}${followUp ? '；接話時段，使用者沒有喊你' : ''}${overheard ? '；你剛才忙的時候聽到的，使用者沒有喊你' : ''}${proactive ? '；這不是使用者說的話，是你定時觀察後自己想主動開口' : ''}${this.notes.length ? '；' + this.notes.join('；') : ''}]`;
+    const stamp = `[現在 ${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} 週${'日一二三四五六'[d.getDay()]} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}${followUp ? '；接話時段，使用者沒有喊你' : ''}${overheard ? '；你剛才忙的時候聽到的，使用者沒有喊你' : ''}${proactive ? '；這不是使用者說的話，是你定時觀察後自己想主動開口' : ''}${line ? '；這句是使用者用手機 LINE 打字傳來的，他可能不在電腦前。這一輪你的回覆不會唸出來，會變成 LINE 文字訊息傳給他：可以寫得比口語完整一點，網址、檔名可以照寫，需要時可以分行條列，但不要用 markdown 符號（星號、井號、表格）。刪除、推送、對外發送這類動作系統會先在 LINE 上問他。要看結果的東西（檔案、截圖）留在電腦上，告訴他放在哪裡' : ''}${this.notes.length ? '；' + this.notes.join('；') : ''}]`;
     this.notes = [];
     this.waiting.push(`${stamp}\n${text}`);
     if (this.wake) { const w = this.wake; this.wake = null; w(); }

@@ -33,6 +33,9 @@ export const DEFAULTS = {
   observeModel: 'claude-haiku-5-5',   // 看螢幕、寫觀察用的模型
   surpriseMinutes: 120,               // 主動開口給驚喜，至少間隔幾分鐘
   bargeIn: true,                      // 他在處理或說話時也繼續聽，由另一個小模型判斷要不要讓你插話
+  // 聲紋：登記過你的聲音之後，旁人、電視、他自己從喇叭漏進來的聲音都不理；你一開口他就停下來聽你。
+  // 說「記住我的聲音」或從系統匣選單登記。設成 false：登記過也不比對。
+  voiceLock: true,
   judgeModel: 'claude-sonnet-5-5',    // 判斷插話用的模型：判錯會丟掉手上的事，用準一點的
   // Edge 語音，照順序試，用第一個合成得出來的；全部失敗才用 Windows 內建語音。
   voices: ['zh-TW-YunJheNeural', 'zh-CN-YunjianNeural', 'zh-CN-YunxiNeural'],
@@ -51,6 +54,17 @@ export const DEFAULTS = {
     model: '',                        // 伺服器上的模型名稱
     tokenFile: '',                    // 遠端機器上存 API 金鑰的檔案（相對於家目錄），沒有就留空
   },
+  // 選用：LINE 官方帳號。用手機 LINE 打字給 Jarvis，他做完用 LINE 回你。只接受配對過的帳號（第一次啟動會在這台電腦跳出配對碼）。
+  line: {
+    enabled: false,
+    channelSecret: '',                // LINE Developers → Messaging API 頻道的 Channel secret
+    channelAccessToken: '',           // 同一個頻道的 Channel access token（長期）
+    port: 28790,                      // 本機接 webhook 的埠（只聽 127.0.0.1）
+    path: '/line/webhook',
+    cloudflaredConfig: '',            // 選用：cloudflared 通道設定檔的路徑，Jarvis 會順便把通道跑起來
+    confirm: true,                    // 從 LINE 來的指令，刪除、推送、對外發送這類動作先在 LINE 上問你（免確認模式下也一樣）
+    remindWhenAway: true,             // 提醒到了而你不在電腦前，也用 LINE 傳一份
+  },
   localModel: 'Xenova/whisper-small', // 在這台電腦上辨識用的模型（第一次會自動下載）
 };
 
@@ -62,5 +76,5 @@ export function loadConfig(userDataDir) {
   } catch (e) {
     if (e.code !== 'ENOENT') console.error('config.json 讀不懂，改用預設值：', e.message);
   }
-  return { ...DEFAULTS, ...user, remoteAsr: { ...DEFAULTS.remoteAsr, ...(user.remoteAsr || {}) }, file };
+  return { ...DEFAULTS, ...user, remoteAsr: { ...DEFAULTS.remoteAsr, ...(user.remoteAsr || {}) }, line: { ...DEFAULTS.line, ...(user.line || {}) }, file };
 }

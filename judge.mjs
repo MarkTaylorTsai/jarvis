@@ -1,6 +1,7 @@
 // 插話判斷：Jarvis 正在做事或說話時聽到有人說話，交給一個又小又快的模型判斷要怎麼處理。
 // 一個長駐的工作階段，沒有任何工具，只回一個詞。走你的 Claude 訂閱，不用 API key。
 import { query } from '@anthropic-ai/claude-agent-sdk';
+import { isLoginError } from './login.mjs';
 
 export const ACTIONS = ['STOP', 'CUT_IN', 'LATER', 'IGNORE'];
 
@@ -68,8 +69,9 @@ export class Judge {
       let text = '';
       try {
         for await (const msg of s.q) {
+          if (msg.type === 'assistant' && isLoginError(msg.error)) { this.onLogin?.(); continue; }
           if (msg.type === 'assistant') for (const b of msg.message.content || []) if (b.type === 'text') text += b.text;
-          if (msg.type === 'result') { if (this.s === s) this.settle(text || msg.result || ''); text = ''; }
+          if (msg.type === 'result') { if (this.s === s) this.settle(text || (msg.is_error ? '' : msg.result) || ''); text = ''; }
         }
       } catch (e) { if (!s.closed) this.log('插話判斷出錯：' + e.message); }
       if (this.s === s) { this.s = null; this.settle(''); }
