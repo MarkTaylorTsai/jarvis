@@ -1,6 +1,6 @@
-# Jarvis — Windows 上的 Claude Code 語音助理
+# Jarvis — Windows 和 Mac 上的 Claude Code 語音助理
 
-> A Windows voice assistant for Claude Code. Say "Hey Jarvis", talk to it like a person, and it does the work — it can see your screen, use the mouse and keyboard, run commands — then reports back by voice. Runs on your own Claude subscription (no API key). The assistant speaks Traditional Chinese by default; the persona is one function you can edit.
+> A Windows and macOS voice assistant for Claude Code. Say "Hey Jarvis", talk to it like a person, and it does the work — it can see your screen, use the mouse and keyboard, run commands — then reports back by voice. Runs on your own Claude subscription (no API key). The assistant speaks Traditional Chinese by default; the persona is one function you can edit.
 
 說「Hey Jarvis」，像跟人講話一樣交代事情，他會動手去做，做完用語音回報。大腦是你已經登入的 Claude Code，走你的 Claude 訂閱用量，不需要 API key。
 
@@ -39,7 +39,7 @@
 
 ## 需求
 
-- Windows 10／11
+- Windows 10／11，或 macOS（Apple 晶片的 Mac；見下面的「在 Mac 上用」）
 - Node.js 20 以上
 - [Claude Code](https://claude.com/claude-code) 已安裝並登入（`claude` 指令可以用）
 - 麥克風
@@ -68,6 +68,29 @@ npm start
 ```
 
 `npm run setup` 會裝好 Electron 執行檔，並下載 openWakeWord 的「Hey Jarvis」模型（約 4 MB）和聲紋模型（約 28 MB）。第一次用本機語音辨識時，還會自動下載 Whisper 模型（約 250 MB）。
+
+### 在 Mac 上用
+
+安裝指令跟上面一樣，在「終端機」裡執行。另外需要 Xcode Command Line Tools（沒裝過的話執行 `xcode-select --install`），`npm run setup` 會用它編譯滑鼠鍵盤小幫手。
+
+第一次用的時候，macOS 會問三個權限，都在「系統設定 → 隱私權與安全性」裡：
+
+| 權限 | 什麼時候問 | 沒開會怎樣 |
+|---|---|---|
+| 麥克風 | 第一次啟動 | 聽不到你說話 |
+| 螢幕與系統錄音 | 第一次叫他看螢幕 | 他會說看不到螢幕；開了之後要重新啟動 Jarvis |
+| 輔助使用 | 第一次叫他動滑鼠鍵盤 | 他會說還不能控制滑鼠鍵盤 |
+
+用 `npm start` 從終端機啟動時，macOS 把這些權限算在那個終端機（終端機、iTerm…）頭上，清單裡要打開的是終端機；設定檔裡開了 `autoStart`、由系統在登入後啟動時，要打開的是 Electron。
+
+跟 Windows 不一樣的地方：
+
+- 圖示在右上角的選單列，不在 Dock。
+- 快捷鍵預設是 Control+Option+J。
+- 叫他按快捷鍵時用的是 Mac 的按法（存檔是 cmd+s）。
+- 設定檔、記憶和紀錄放在 `~/.jarvis`。
+- `autoStart` 是在 `~/Library/LaunchAgents` 放一個登入項目（`com.jarvis.assistant.plist`），關掉就會刪除。由它啟動時，紀錄寫在 `~/.jarvis/jarvis.log`。
+- 開著中文輸入法時，他用鍵盤打字有可能被輸入法攔下來；遇到的話先切到英文輸入再叫他打。
 
 ## 安全須知（請先看）
 
@@ -290,7 +313,7 @@ npm run controltest
 
 ## 已知限制
 
-- 只支援 Windows。
+- 支援 Windows 和 Apple 晶片的 Mac。Mac 版的滑鼠鍵盤操作、螢幕截圖要你親自在 Mac 上授權後才能用，多螢幕和中文輸入法開著時打字還沒有完整實測。
 - 從你說完到他開始回答約 3 到 6 秒；用滑鼠做事每一步約 3 到 6 秒。
 - 行事曆和電子郵件沒有內建。Jarvis 會沿用你在 Claude Code 裡已經授權的 MCP 連接器（Gmail、Google 日曆等），所以要先在終端機的 `claude` 裡用 `/mcp` 完成授權。
 - 記憶要不要存是他自己判斷的，偶爾會漏記；你可以直接說「記住這件事」。手動改了記憶檔之後，要重啟 Jarvis 才會生效。

@@ -725,6 +725,61 @@ await (async () => {
   passed++; console.log('通過  Claude 登入：認得出登入失效、只提醒一次、重新登入後恢復、快到期先提醒');
 })();
 
+await (async () => {
+  const { keyCodes } = await import('../input.mjs');
+  const { fixPath, agentPlist, setAutoStart, AGENT_LABEL } = await import('../mac.mjs');
+  // 按鍵：兩個系統各用各的代碼
+  assert.deepEqual(keyCodes('ctrl+s', 'win32'), [17, 83]);
+  assert.deepEqual(keyCodes('Alt + Tab', 'win32'), [18, 9]);
+  assert.deepEqual(keyCodes('f5', 'win32'), [116]);
+  assert.deepEqual(keyCodes('cmd+shift+t', 'darwin'), [55, 56, 17]);
+  assert.deepEqual(keyCodes('command+space', 'darwin'), [55, 49]);
+  assert.deepEqual(keyCodes('alt+tab', 'darwin'), [58, 48]);
+  assert.deepEqual(keyCodes('ctrl+a', 'darwin'), [59, 0]);
+  assert.deepEqual(keyCodes('delete', 'darwin'), [51]);
+  assert.deepEqual(keyCodes('del', 'darwin'), [117]);
+  assert.deepEqual(keyCodes('\\', 'darwin'), [42]);
+  assert.deepEqual(keyCodes('1', 'darwin'), [18]);
+  for (const [k, p] of [['insert', 'darwin'], ['constructor', 'darwin'], ['toString', 'win32'], ['', 'darwin'], ['a+b+c+d+e+f', 'win32'], ['printscreen', 'darwin']]) assert.throws(() => keyCodes(k, p), k);
+
+  // PATH：只在 Mac 補，補過不重複
+  const env = { PATH: '/usr/bin:/bin' };
+  assert.equal(fixPath(env, '/Users/me', 'darwin'), '/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin:/Users/me/.local/bin');
+  assert.equal(fixPath(env, '/Users/me', 'darwin'), '/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin:/Users/me/.local/bin');
+  const winEnv = { PATH: 'C:\\Windows' };
+  fixPath(winEnv, 'C:\\Users\\me', 'win32');
+  assert.equal(winEnv.PATH, 'C:\\Windows');
+
+  // 登入後自動啟動：開 → 寫登入項目；沒變不重寫；關 → 刪掉
+  const home = path.join(dir, 'machome');
+  const file = path.join(home, 'Library', 'LaunchAgents', AGENT_LABEL + '.plist');
+  const o = { exe: '/Apps/A&B <x>/Electron', dir: '/Users/me/jarvis', home };
+  assert.equal(setAutoStart(false, o), false);
+  assert.equal(setAutoStart(true, o), true);
+  const plist = fs.readFileSync(file, 'utf8');
+  assert.ok(plist.includes('<string>/Apps/A&amp;B &lt;x&gt;/Electron</string>') && plist.includes('<string>/Users/me/jarvis</string>') && plist.includes('<key>RunAtLoad</key><true/>'));
+  assert.equal(plist, agentPlist(o.exe, o.dir, path.join(home, '.jarvis', 'jarvis.log')));
+  assert.ok(plist.includes('jarvis.log</string>') && plist.includes('jarvis.log.err</string>'));
+  assert.equal(setAutoStart(true, o), false);
+  assert.equal(setAutoStart(true, { ...o, dir: '/Users/me/other' }), true);
+  assert.equal(setAutoStart(false, o), true);
+  assert.ok(!fs.existsSync(file));
+
+  // Mac 上的危險指令也要先問；常見的無害指令不擋
+  const risky = ['sudo rm -rf /tmp/x', 'sudo softwareupdate -i -a', 'diskutil eraseDisk APFS X disk2', 'dd if=/dev/zero of=/dev/disk2', 'launchctl load ~/Library/LaunchAgents/x.plist',
+    'defaults write com.apple.dock autohide -bool true', 'osascript -e \'tell application "Finder" to delete file "a"\'', 'osascript ~/x.scpt', 'osascript -e \'tell application "System Events" to keystroke "a"\'',
+    'tccutil reset All', 'security delete-generic-password -s x', 'crontab -r', 'crontab my.cron', 'brew uninstall node', 'reboot',
+    'echo hi >> ~/.zshrc', 'cp x ~/Library/LaunchAgents/a.plist', 'cat ~/.jarvis/config.json'];
+  const safe = ['osascript -e \'set volume output volume 30\'', 'osascript -e \'tell application "System Events" to get name of first process whose frontmost is true\'', 'crontab -l', 'defaults read com.apple.dock',
+    'diskutil list', 'launchctl list', 'brew list', 'brew install ffmpeg', 'open -a Safari', 'pbpaste', 'ls ~/Library', 'echo add dd of the day', 'security find-identity -v'];
+  for (const c of risky) assert.equal(needsConfirm('Bash', { command: c }), true, '應該要問：' + c);
+  for (const c of safe) assert.equal(needsConfirm('Bash', { command: c }), false, '不該擋：' + c);
+  assert.equal(needsConfirm('Write', { file_path: '/Users/me/Library/LaunchAgents/x.plist' }), true);
+  assert.equal(needsConfirm('Edit', { file_path: '/Users/me/.zshrc' }), true);
+  assert.equal(needsConfirm('Write', { file_path: '/Users/me/notes/.profile.md' }), false);
+  passed++; console.log('通過  macOS：按鍵代碼、PATH、登入後自動啟動、危險指令');
+})();
+
 fs.rmSync(dir, { recursive: true, force: true });
 console.log(`單元測試 ${passed} 項全部通過`);
 process.exit(0);

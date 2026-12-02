@@ -1,5 +1,6 @@
 // 讓 Jarvis 看螢幕：截一張目前的畫面交給大腦。只在大腦要求時才截，不會自動一直截。
-import { desktopCapturer, screen } from 'electron';
+import { desktopCapturer, screen, systemPreferences } from 'electron';
+import { NEED } from './mac.mjs';
 
 const MAX_WIDTH = 1920;   // 縮到這個寬度以內，字還看得清楚，又不會太耗用量
 
@@ -10,6 +11,12 @@ export async function captureScreens(which = 'cursor') {
   if (which === 'all') wanted = displays;
   else if (/^\d+$/.test(String(which))) wanted = [displays[Number(which) - 1] || screen.getPrimaryDisplay()];
   else wanted = [screen.getDisplayNearestPoint(screen.getCursorScreenPoint())];
+
+  // macOS：沒有螢幕錄製權限時，截到的只有桌布，看起來像成功其實什麼都沒有。先問清楚。
+  if (process.platform === 'darwin' && systemPreferences.getMediaAccessStatus('screen') !== 'granted') {
+    try { await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 16, height: 16 } }); } catch {}   // 讓系統跳出授權視窗、把他列進設定裡
+    if (systemPreferences.getMediaAccessStatus('screen') !== 'granted') throw new Error(NEED.screen);
+  }
 
   const shots = [];
   for (const d of wanted) {

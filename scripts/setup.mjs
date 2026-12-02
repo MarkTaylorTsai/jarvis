@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MODEL_FILE as VOICE_FILE, MODEL_URL as VOICE_URL } from '../voice.mjs';
+import { buildMacHelper } from '../input.mjs';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BASE = 'https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/';
@@ -25,5 +26,9 @@ for (const [f, url] of FILES) {
   const r = await fetch(url);
   if (!r.ok) throw new Error(f + ' 下載失敗：HTTP ' + r.status);
   fs.writeFileSync(to, Buffer.from(await r.arrayBuffer()));
+}
+if (process.platform === 'darwin') {
+  console.log('編譯滑鼠鍵盤小幫手…');
+  try { await buildMacHelper(root); } catch (e) { console.log('（先跳過）' + e.message); }
 }
 console.log('完成。執行 npm start 啟動 Jarvis。');

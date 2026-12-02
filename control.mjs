@@ -4,14 +4,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { screen } from 'electron';
 import { captureScreens } from './screen.mjs';
-
-const VK = {
-  ctrl: 17, control: 17, alt: 18, shift: 16, win: 91, enter: 13, return: 13, tab: 9, esc: 27, escape: 27, space: 32,
-  backspace: 8, delete: 46, del: 46, insert: 45, home: 36, end: 35, pageup: 33, pagedown: 34,
-  left: 37, up: 38, right: 39, down: 40, printscreen: 44,
-  '-': 189, '=': 187, ',': 188, '.': 190, '/': 191, ';': 186, "'": 222, '[': 219, ']': 221, '\\': 220, '`': 192,
-};
-for (let i = 1; i <= 12; i++) VK['f' + i] = 111 + i;
+import { keyCodes, buildMacHelper, NO_ACCESS } from './input.mjs';
 
 const START_TIMEOUT = 30000;   // 第一次要編譯一小段程式，冷機或有防毒時會比較慢
 const CMD_TIMEOUT = 15000;
@@ -29,6 +22,8 @@ export class Control {
     this.last = null;      // 最近一次截圖：是哪個螢幕、圖多大
     this.placed = null;    // 我們最後把滑鼠放在哪、什麼時候
     this.shield = null;    // 外面提供：(on) => 讓 Jarvis 自己的視窗暫時可以被點穿
+    this.mac = process.platform === 'darwin';
+    this.built = null;     // macOS：編譯好的小幫手在哪（編譯中是 Promise）
   }
 
   // 等小幫手回一行；逾時就把它關掉，下次會重新啟動一個，不會永遠卡住。
@@ -56,8 +51,10 @@ export class Control {
 
   helper() {
     if (this.proc && this.ready) return this.ready;
-    const p = spawn('powershell', ['-NoProfile', '-NoLogo', '-ExecutionPolicy', 'Bypass', '-File', path.join(this.dir, 'input-helper.ps1')],
-      { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    const p = this.mac
+      ? spawn(path.join(this.dir, 'bin', 'input-helper'), [], { stdio: ['pipe', 'pipe', 'ignore'] })
+      : spawn('powershell', ['-NoProfile', '-NoLogo', '-ExecutionPolicy', 'Bypass', '-File', path.join(this.dir, 'input-helper.ps1')],
+        { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
     this.proc = p;
     this.buf = '';
     const fail = (why) => {
@@ -77,7 +74,7 @@ export class Control {
         const w = this.waiting;
         if (!w || !line) continue;
         this.waiting = null;
-        line.startsWith('ERR') ? w.reject(new Error(line.slice(4))) : w.resolve(line);
+        line.startsWith('ERR') ? w.reject(new Error(line === 'ERR NOACCESS' ? NO_ACCESS : line.slice(4))) : w.resolve(line);
       }
     });
     this.ready = this.expect(START_TIMEOUT, '啟動時');
@@ -87,6 +84,10 @@ export class Control {
 
   cmd(line) {
     const run = async () => {
+      if (this.mac) {
+        if (!this.built) { this.built = buildMacHelper(this.dir); this.built.catch(() => { this.built = null; }); }
+        await this.built;
+      }
       await this.helper();
       const reply = this.expect(CMD_TIMEOUT, '這個動作');
       this.proc.stdin.write(line + '\n');
@@ -113,7 +114,7 @@ export class Control {
     const d = screen.getAllDisplays().find((v) => v.id === s.displayId);
     if (!d) throw new Error('截圖的那個螢幕已經不在了（可能拔掉了），請重新看一次螢幕。');
     const dip = { x: d.bounds.x + (x / s.width) * d.bounds.width, y: d.bounds.y + (y / s.height) * d.bounds.height };
-    const px = screen.dipToScreenPoint(dip);
+    const px = this.mac ? dip : screen.dipToScreenPoint(dip);   // macOS 的滑鼠座標本來就是用點，不用換算
     return { x: Math.round(px.x), y: Math.round(px.y) };
   }
 
@@ -161,13 +162,7 @@ export class Control {
 
   async keys(combo) {
     await this.guard();
-    const vks = String(combo).toLowerCase().split('+').map((k) => k.trim()).filter(Boolean).map((k) => {
-      if (VK[k]) return VK[k];
-      if (/^[a-z0-9]$/.test(k)) return k.toUpperCase().charCodeAt(0);
-      throw new Error('不認得的按鍵：' + k);
-    });
-    if (!vks.length || vks.length > 5) throw new Error('按鍵組合不對：' + combo);
-    await this.cmd('key ' + vks.join('+'));
+    await this.cmd('key ' + keyCodes(combo).join('+'));
   }
 
   // 打字：把文字直接當成鍵盤輸入送出去，不經過剪貼簿，所以不會動到使用者複製的東西。

@@ -1,5 +1,5 @@
 // Jarvis 主程式：系統匣、快捷鍵、聽 → 辨識 → 大腦 → 語音回報 的流程控制。
-import { app, BrowserWindow, Tray, Menu, Notification, clipboard, globalShortcut, ipcMain, nativeImage, powerMonitor, screen, session, shell } from 'electron';
+import { app, BrowserWindow, Tray, Menu, Notification, clipboard, globalShortcut, ipcMain, nativeImage, powerMonitor, screen, session, shell, systemPreferences } from 'electron';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from './config.mjs';
@@ -9,6 +9,7 @@ import { Tts, SentenceSplitter } from './tts.mjs';
 import { Brain } from './brain.mjs';
 import { Wake } from './wake.mjs';
 import { captureScreens } from './screen.mjs';
+import { IS_MAC, fixPath, setAutoStart, NEED, SETTINGS_URL } from './mac.mjs';
 import { Control } from './control.mjs';
 import { Memory } from './memory.mjs';
 import { Journal } from './journal.mjs';
@@ -27,6 +28,7 @@ import os from 'node:os';
 import { EventEmitter } from 'node:events';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+fixPath();
 const SELF_TEST = process.argv.includes('--self-test');
 const CONTROL_TEST = process.argv.includes('--control-test');
 const SHOT = process.argv.includes('--shot');   // 只截幾張畫面就結束（檢查介面用）
@@ -806,6 +808,8 @@ function createWindow() {
     webPreferences: { preload: path.join(HERE, 'preload.cjs'), backgroundThrottling: false, zoomFactor: scale },
   });
   win.setAlwaysOnTop(true, 'screen-saver');
+  // macOS：換桌面、別的程式全螢幕時也看得到他
+  if (IS_MAC) win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
   // 不讓自己的視窗出現在截圖裡，Jarvis 看螢幕時才看得到被它蓋住的東西。
   if (!SHOT) win.setContentProtection(true);
   win.loadFile(path.join(HERE, 'web', 'index.html'), isOrb() ? { query: { mode: 'orb' } } : {});
@@ -859,6 +863,7 @@ function createTray() {
 
 app.whenReady().then(async () => {
   if (!GOT_LOCK) return;                   // 已經有一個 Jarvis 在跑了
+  if (IS_MAC) app.dock?.hide();            // 跟 Windows 一樣只留選單列的圖示，不佔 Dock
   if (!TESTING) migrate(log);              // 以前放在別處的資料帶過來（每次啟動都看一下，沒變就不動）
   cfg = loadConfig(DATA_DIR);
   session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'media'));
@@ -868,7 +873,7 @@ app.whenReady().then(async () => {
   control = new Control(HERE);
   // Jarvis 點滑鼠時讓自己的視窗可以被點穿，才不會點到自己。
   control.shield = (on) => { if (win && !win.isDestroyed()) win.setIgnoreMouseEvents(on); };
-  const voiceReady = tts.pick().then((v) => log(v ? '語音：' + v : '語音：Edge 語音都不能用，改用 Windows 內建語音'));
+  const voiceReady = tts.pick().then((v) => log(v ? '語音：' + v : '語音：Edge 語音都不能用，改用系統內建語音'));
   createWindow();
   if (SELF_TEST) {
     await voiceReady;
@@ -904,7 +909,9 @@ app.whenReady().then(async () => {
   if (cfg.hotkey !== wanted) log(cfg.hotkey ? '快捷鍵 ' + wanted + ' 被佔用，改用 ' + cfg.hotkey : '沒有可用的快捷鍵，請點系統匣圖示開始說話');
   createTray();
   // 登入後自動啟動（還沒打包，所以要連同專案資料夾一起登記）。
-  app.setLoginItemSettings({ openAtLogin: !!cfg.autoStart, path: process.execPath, args: [HERE] });
+  if (IS_MAC) { try { if (setAutoStart(!!cfg.autoStart, { exe: process.execPath, dir: HERE })) log('登入後自動啟動：' + (cfg.autoStart ? '開' : '關')); } catch (e) { log('登入後自動啟動設定不了：' + e.message); } }
+  else app.setLoginItemSettings({ openAtLogin: !!cfg.autoStart, path: process.execPath, args: [HERE] });
+  if (IS_MAC) askMic();
   app.setAppUserModelId('Jarvis');
   }
   const testRoot = BARGE_TEST ? fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-barge-')) : '';
@@ -944,7 +951,7 @@ app.whenReady().then(async () => {
       await wake.load();
     } catch (e) { wake = null; log('喚醒詞模型載入失敗（先執行 npm run setup 下載模型）：' + e.message); }
   }
-  const pretty = (k) => k.replace(/Control/, 'Ctrl').toUpperCase();
+  const pretty = (k) => k.replace(/Control/, 'Ctrl').replace(/Alt/, IS_MAC ? 'Option' : 'Alt').toUpperCase();   // Mac 鍵盤上那顆叫 option
   const info = () => send('info', { model: cfg.model.replace(/^claude-/, '').replace('-', ' ').replace(/-/g, '.').toUpperCase(), hotkey: cfg.hotkey ? pretty(cfg.hotkey) : '', wake: !!wake, robot: !!cfg.robotEffect });
   win.webContents.isLoading() ? win.webContents.once('did-finish-load', info) : info();
   const engine = await stt.start();
@@ -974,6 +981,16 @@ app.whenReady().then(async () => {
     app.exit(ok ? 0 : 1);
   }
 });
+
+// macOS：第一次啟動時系統會問要不要讓他用麥克風。被拒絕過就不會再問，要請使用者自己去設定裡打開。
+async function askMic() {
+  try {
+    if (await systemPreferences.askForMediaAccess('microphone')) return;
+    log('麥克風：macOS 沒有允許');
+    notify('Jarvis 聽不到你說話', NEED.mic);
+    shell.openExternal(SETTINGS_URL.mic);
+  } catch (e) { log('麥克風權限問不到：' + e.message); }
+}
 
 // ── Claude 登入 ──────────────────────────────────────────────────────────
 function startLogin(every) {

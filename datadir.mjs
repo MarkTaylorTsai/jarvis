@@ -36,7 +36,7 @@ function relocate(buf, dir) {
   try {
     const c = JSON.parse(buf.toString('utf8').replace(/^﻿/, ''));
     const f = c.line?.cloudflaredConfig;
-    if (f && /[\\/]AppData[\\/].*[\\/]jarvis[\\/][^\\/]+$/i.test(f)) c.line.cloudflaredConfig = path.join(dir, path.basename(f));
+    if (f && /[\\/]AppData[\\/].*[\\/]jarvis[\\/][^\\/]+$/i.test(f)) c.line.cloudflaredConfig = path.join(dir, path.win32.basename(f));   // win32 的寫法兩種斜線都認得，在 Mac 上跑測試也對
     return Buffer.from(JSON.stringify(c, null, 2));
   } catch { return buf; }
 }

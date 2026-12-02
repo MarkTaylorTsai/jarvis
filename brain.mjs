@@ -98,8 +98,15 @@ const RISKY_SHELL = new RegExp([
   String.raw`\bfind\b.*\s-delete\b`, String.raw`::Delete\(`, String.raw`\b(?:os\.remove|os\.unlink|shutil\.rmtree|unlinkSync|rmSync|rmdirSync)\b`,
   // 磁碟、系統
   'Format-Volume', 'Clear-Disk', String.raw`(?:^|[\s;&|("'])format(?:\.com)?\s+[a-z]:`,
-  at('shutdown'), 'Restart-Computer', 'Stop-Computer', String.raw`\breg(?:\.exe)?\s+(?:delete|add|import)\b`, 'Set-ExecutionPolicy',
+  at('shutdown'), at('reboot'), at('halt'), 'Restart-Computer', 'Stop-Computer', String.raw`\breg(?:\.exe)?\s+(?:delete|add|import)\b`, 'Set-ExecutionPolicy',
   String.raw`-(?:EncodedCommand|enc)\b`,
+  // macOS：用管理員身分、清磁碟、改登入項目和系統設定、用腳本操作別的程式、動鑰匙圈和隱私權限
+  at('sudo'), String.raw`\bdd\s+.*\bof=`, at('srm'), String.raw`\bdiskutil\s+(?:erase\w*|partitionDisk|reformat|zeroDisk|randomDisk|secureErase|apfs\s+delete\w*)`,
+  String.raw`\blaunchctl\s+(?:load|unload|bootstrap|bootout|enable|disable|remove|kickstart)\b`, String.raw`\bdefaults\s+(?:write|delete|import)\b`,
+  // osascript：調音量、問現在開著什麼這類小事不問；會刪、會送、會代按鍵盤或執行指令的，還有看不到內容的腳本檔，要問
+  String.raw`\bosascript\b(?![^|;&]*\s-e\s)`, String.raw`\bosascript\b.*\b(?:delete|send|keystroke|key code|do shell script|empty|click|quit|make new|move|duplicate|shut ?down|restart|log ?out|set the clipboard)\b`,
+  at('tccutil'), at('csrutil'), at('spctl'), String.raw`\bsecurity\s+(?:delete-\S+|add-\S+|import|set-\S+|unlock-keychain|dump-keychain|find-\S+-password)`,
+  String.raw`\bcrontab\s+(?!-l\b)\S`, String.raw`\bbrew\s+(?:uninstall|remove|rm)\b`,
   // git、發布
   String.raw`\bgit(?:\.exe)?\s+(?:-\S+\s+\S+\s+)*(?:push|clean)\b`, String.raw`git\s+reset\s+--hard`, String.raw`git\s+branch\s+-D`,
   String.raw`git\s+checkout\s+--(?:\s|$)`, String.raw`git\s+restore\b`, String.raw`git\s+stash\s+(?:drop|clear)`,
@@ -114,7 +121,7 @@ const RISKY_SHELL = new RegExp([
 ].join('|'), 'i');
 
 // 這些位置的檔案被改掉，等於改掉 Jarvis 或 Claude Code 自己的行為、金鑰或開機啟動，所以寫入前也要問。
-const SENSITIVE_PATH = /[\\/]\.claude(?:[\\/]|$)|[\\/]\.ssh(?:[\\/]|$)|[\\/]\.aws(?:[\\/]|$)|AppData[\\/]Roaming[\\/]jarvis|Start Menu[\\/]Programs[\\/]Startup|[\\/]\.git[\\/]hooks/i;
+const SENSITIVE_PATH = /[\\/]\.claude(?:[\\/]|$)|[\\/]\.ssh(?:[\\/]|$)|[\\/]\.aws(?:[\\/]|$)|AppData[\\/]Roaming[\\/]jarvis|Application Support[\\/]jarvis|[\\/]\.jarvis(?:[\\/]|$)|Library[\\/]Launch(?:Agents|Daemons)|[\\/]\.(?:zshrc|zprofile|zshenv|zlogin|bash_profile|bashrc|profile)(?![\w.])|Start Menu[\\/]Programs[\\/]Startup|[\\/]\.git[\\/]hooks/i;
 
 // 別人寫的 MCP 工具：名稱看起來只是「讀」的才直接放行，其他一律先問。
 const READONLY_MCP = /^(?:get|list|read|search|find|query|fetch|view|show|describe|status|whoami|check|count|preview|lookup|look|navigate|screenshot|snapshot)(?:_|$)|(?:^|_)(?:get|list|read|search|status|info|context|stats|transcript)(?:_|$)/i;
@@ -240,7 +247,9 @@ export class Brain extends EventEmitter {
       tool('type_text', '在目前游標所在的輸入位置打字（中英文都可以）。要先點到正確的輸入框。不要用來輸入密碼、卡號或驗證碼。',
         { text: z.string() },
         act((a) => c().type(a.text)), opts),
-      tool('press_keys', '按一個鍵或組合鍵，例如 enter、esc、tab、ctrl+s、alt+tab、win、ctrl+shift+t、f5。',
+      tool('press_keys', process.platform === 'darwin'
+        ? '按一個鍵或組合鍵，例如 enter、esc、tab、cmd+s、cmd+tab、cmd+space、cmd+shift+t、f5。這台是 Mac：存檔、複製、貼上這類快捷鍵用 cmd，不是 ctrl；option 寫成 alt；delete 是往回刪，往前刪寫 del。'
+        : '按一個鍵或組合鍵，例如 enter、esc、tab、ctrl+s、alt+tab、win、ctrl+shift+t、f5。',
         { keys: z.string() },
         act((a) => c().keys(a.keys)), opts),
     ];

@@ -109,7 +109,7 @@ export function assistTools({ tool, z, assist }) {
         safe(async () => { const t = await host.readClipboard(); return text(t ? t.slice(0, 20000) : '剪貼簿裡沒有文字。'); }), opts),
       tool('write_clipboard', '把文字放進使用者的剪貼簿，讓他可以直接貼上。', { text: z.string() },
         safe(async (a) => { await host.writeClipboard(a.text); return text('已放進剪貼簿。'); }), opts),
-      tool('show_notification', '在 Windows 右下角跳出一則通知。內容太長不適合唸、或要留一個看得到的紀錄時使用。',
+      tool('show_notification', '跳出一則系統通知（Windows 在右下角，Mac 在右上角）。內容太長不適合唸、或要留一個看得到的紀錄時使用。',
         { title: z.string(), body: z.string() },
         safe(async (a) => { await host.notify(a.title, a.body); return text('通知已顯示。'); }), opts),
       tool('open_item', '用預設程式打開檔案、資料夾或網址（http／https）。比用指令開更直接。',
