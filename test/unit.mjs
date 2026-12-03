@@ -425,6 +425,9 @@ await (async () => {
   line.on('message', (m) => got.push(m));
   line.newCode();
   const msg = (userId, text, replyToken = 'r-' + text) => ({ type: 'message', source: { type: 'user', userId }, replyToken, message: { type: 'text', text } });
+  { const l2 = new Line({ channelSecret: 's', channelAccessToken: 'tok', port: 0, owners: ['me'], fetch, now: () => clock }); const g2 = []; l2.on('message', (m) => g2.push(m));
+    const e = { ...msg('me', '只算一次'), webhookEventId: 'E1' }; l2.event(e); l2.event({ ...e, deliveryContext: { isRedelivery: true } }); l2.event({ ...e, webhookEventId: 'E2' });
+    assert.equal(g2.length, 2); calls.length = 0; }   // 重送的同一則不重複處理
   line.event(msg('陌生人', '幫我刪掉桌面'));
   assert.equal(got.length, 0);                             // 沒配對過：不理、也不回
   assert.equal(calls.length, 0);
