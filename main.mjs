@@ -60,6 +60,7 @@ let fromKey = false;           // 這次聆聽是按快捷鍵開始的（一定�
 let enrolling = null;          // 正在登記聲紋：{ take }
 const dueQueue = [];           // 還沒唸的提醒和背景工作結果（Jarvis 正在忙時先排著）：{ kind, item }
 let state = 'idle';            // idle | listening | thinking | speaking
+let stateNote = '';            // 狀態後面的那句說明
 let listenMode = 'direct';     // direct：你喊了他或按了快捷鍵；followup：他說完話後順便聽你接話；confirm：等你回答可以嗎
 let skipped = false;           // 這一輪大腦判斷是旁人在說話，略過不回應
 let confirm = null;            // 正在等使用者口頭回答「可以嗎？」：{ resolve, tries, timer }
@@ -83,6 +84,7 @@ function trayTip() {
 function setState(next, note) {
   if (next === 'idle' && login?.lost) note = 'Claude 登入過期，請重新登入';
   state = next;
+  stateNote = note || '';
   probe.emit('state', next);
   send('state', next, note || '');
   trayTip();
@@ -957,6 +959,8 @@ app.whenReady().then(async () => {
   win.webContents.isLoading() ? win.webContents.once('did-finish-load', info) : info();
   const engine = await stt.start();
   send('engine', engine);
+  // 主程式可能比畫面還早準備好（快的電腦不到一秒），那時送的狀態畫面收不到，會一直停在「啟動中」：畫面載好再送一次。
+  if (win.webContents.isLoading()) win.webContents.once('did-finish-load', () => { send('engine', stt.engine()); send('state', state, stateNote); });
   stt.onEngine = (e) => send('engine', e);
   setState('idle', wake ? '說 Hey Jarvis' : (cfg.hotkey ? '按 ' + pretty(cfg.hotkey) + ' 說話' : '點系統匣圖示說話'));
   log(`Jarvis 就緒。按 ${cfg.hotkey} 開始說話。`);

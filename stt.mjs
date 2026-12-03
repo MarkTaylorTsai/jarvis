@@ -131,7 +131,9 @@ export class Stt {
     if (!this.local) {
       this.local = (async () => {
         const { pipeline } = await import('@huggingface/transformers');
-        return pipeline('automatic-speech-recognition', this.cfg.localModel, { dtype: 'q8' });
+        // macOS 的 Electron 一次最多只給不到 2 GB 的記憶體區塊，onnxruntime 的記憶體池會加倍成長到剛好 2 GB，整個程式直接當掉：不用記憶體池。
+        const session_options = process.platform === 'darwin' ? { enableCpuMemArena: false } : {};
+        return pipeline('automatic-speech-recognition', this.cfg.localModel, { dtype: 'q8', session_options });
       })();
       this.local.catch(() => { this.local = null; });
     }
