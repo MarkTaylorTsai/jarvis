@@ -12,7 +12,8 @@ import { MediaError, MAX_VOICE_SECONDS } from './media.mjs';
 const API = 'https://api.line.me/v2/bot';
 const DATA_API = 'https://api-data.line.me/v2/bot';
 const MAX_BYTES = 12e6;          // 語音、圖片最大的下載大小
-const DOWNLOAD_MS = 30000;       // 一則媒體從開始下載（含等 LINE 準備好）最多多久
+const DOWNLOAD_MS = 100000;      // 一則媒體從開始下載（含等 LINE 準備好、斷線重試）最多多久
+const ATTEMPT_MS = 20000;        // 單獨一次連線最多等多久：網路卡住時早點放掉重連，不要把全部時間耗在一條死掉的連線上
 const MEDIA_MS = 150000;         // 一則媒體整個處理（含辨識）最多多久，免得卡住後面的訊息
 const MAX_TRIES = 8;             // LINE 回 202（還在準備）時最多試幾次
 const NET_TRIES = 4;             // 網路一時斷掉（連不上、DNS 查不到）最多試幾次
@@ -248,26 +249,31 @@ export class Line extends EventEmitter {
       for (let i = 0; i < MAX_TRIES; i++) {
         if (i) await this.sleep(Math.min(4000, 500 * 2 ** (i - 1)));
         if (signal.aborted) throw new Error('逾時');
-        let r;
+        const once = AbortSignal.any([signal, AbortSignal.timeout(ATTEMPT_MS)]);
+        let r, sent = false;
         try {
-          r = await this.fetch(`${DATA_API}/message/${id}/content`, { headers: { authorization: 'Bearer ' + this.o.channelAccessToken }, signal, redirect: 'error' });
+          r = await this.fetch(`${DATA_API}/message/${id}/content`, { headers: { authorization: 'Bearer ' + this.o.channelAccessToken }, signal: once, redirect: 'error' });
+          sent = true;
+          if (r.status === 202) { await r.body?.cancel(); continue; }
+          if (!r.ok) { await r.body?.cancel(); throw new Error('HTTP ' + r.status); }
+          if (Number(r.headers.get('content-length')) > MAX_BYTES) { await r.body?.cancel(); throw tooBig(); }
+          const parts = [];
+          let size = 0;
+          for await (const d of r.body || []) {
+            size += d.length;
+            if (size > MAX_BYTES) throw tooBig();      // 離開迴圈會順便取消下載
+            parts.push(d);
+          }
+          if (!size) throw new Error('內容是空的');
+          return Buffer.concat(parts);
         } catch (e) {
+          // 連不上、或這一次卡太久（包含下載到一半斷掉）：重連再試。LINE 明確回了錯誤、檔案太大就不用再試。
+          const net = !sent || once.aborted || /terminated|aborted|ECONNRESET|socket/i.test(String(e.cause?.code || e.message));
+          if (e instanceof MediaError || /^HTTP |內容是空的/.test(e.message) || !net) throw e;
           if (signal.aborted || ++netFails >= NET_TRIES) throw e;
-          this.log(`LINE 下載連不上（${e.cause?.code || e.message}），再試一次`);
+          this.log(`LINE 下載${sent ? '到一半斷了' : '連不上'}（${e.cause?.code || e.message}），再試一次`);
           continue;
         }
-        if (r.status === 202) { await r.body?.cancel(); continue; }
-        if (!r.ok) { await r.body?.cancel(); throw new Error('HTTP ' + r.status); }
-        if (Number(r.headers.get('content-length')) > MAX_BYTES) { await r.body?.cancel(); throw tooBig(); }
-        const parts = [];
-        let size = 0;
-        for await (const d of r.body || []) {
-          size += d.length;
-          if (size > MAX_BYTES) throw tooBig();      // 離開迴圈會順便取消下載
-          parts.push(d);
-        }
-        if (!size) throw new Error('內容是空的');
-        return Buffer.concat(parts);
       }
     } catch (e) {
       if (e instanceof MediaError) throw e;

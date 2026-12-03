@@ -301,6 +301,42 @@ export async function bargeTest({ tts, log, probe, work, ask, state, inject, sur
   await waitFor(() => state() === 'idle', 90000);
   }
 
+  if (only === 'dispatch') {
+  // ── 調度模式（BARGE_ONLY=dispatch 才跑）：要動手的事派給背景、自己馬上有空；忙的時候 LINE 來訊息先回應 ─────
+  log('── 調度模式');
+  const lineBusy = [];
+  probe.on('line-busy', (d) => lineBusy.push(d));
+  ask('把工作資料夾裡的六份資料檔一份一份讀過，每份寫一句重點，存成工作資料夾裡的「摘要.txt」。');
+  const t0 = Date.now();
+  const started = await waitFor(() => running() > 0, 90000);
+  const free = await waitFor(() => state() === 'idle', 60000);
+  check('要動手的事 → 派給背景、自己馬上有空', !!started && !!free, `${Math.round((Date.now() - t0) / 1000)} 秒後有空，背景 ${running()} 件`);
+  const made = await waitFor(() => fs.existsSync(path.join(work, '摘要.txt')), 240000);
+  check('背景把事情做完', !!made);
+  await waitFor(() => running() === 0 && state() === 'idle', 120000);
+  await sleep(3000);
+  await waitFor(() => state() === 'idle', 60000);
+
+  const calls = [];
+  const line = makeLine(async (url, o) => { calls.push({ url, body: JSON.parse(o.body) }); return { ok: true, text: async () => '' }; });
+  const msg = (userId, text, replyToken) => ({ type: 'message', source: { type: 'user', userId }, replyToken, message: { type: 'text', text } });
+  const texts = (from) => calls.slice(from).filter((c) => /message\/(reply|push)/.test(c.url));
+  ask('用一個 PowerShell 指令 Start-Sleep -Seconds 40，跑完之後只說「好了」。這個你自己跑，不要交給背景。');
+  await waitFor(() => state() === 'thinking', 10000);
+  await sleep(6000);
+  let c = calls.length;
+  line.event(msg('me', '你現在在做什麼？進度到哪了？', 'd1'));
+  const ans = await waitFor(() => texts(c)[0], 25000);
+  check('忙的時候 LINE 問進度 → 馬上回、手上的事不停', !!ans && lineBusy.at(-1)?.action === 'SAY' && state() !== 'idle', ans ? ans.body.messages[0].text.slice(0, 100) : '沒有回' + JSON.stringify(lineBusy.at(-1) || {}));
+  c = calls.length;
+  line.event(msg('me', '另外幫我在工作資料夾建一個叫「待辦」的資料夾。', 'd2'));
+  const ack = await waitFor(() => texts(c)[0], 25000);
+  check('忙的時候 LINE 交代另一件事 → 先回收到、不打斷', !!ack && /收到/.test(ack.body.messages[0].text) && lineBusy.at(-1)?.action === 'LATER' && state() !== 'idle', ack ? ack.body.messages[0].text.slice(0, 100) : '沒有回' + JSON.stringify(lineBusy.at(-1) || {}));
+  const folder = await waitFor(() => fs.existsSync(path.join(work, '待辦')), 240000);
+  check('忙完之後那件事有做', !!folder, `之後又傳了 ${texts(c).length - 1} 則 LINE`);
+  await waitFor(() => running() === 0 && state() === 'idle', 120000);
+  }
+
   if (!only || only === 'hud') {
   // ── 七、畫面狀態：講完一句又去用工具時，畫面要回到處理中，不能一直停在 SPEAKING ─────
   log('── 畫面狀態');
