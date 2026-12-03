@@ -24,6 +24,7 @@ ${assist ? assistPrompt(assist) : ''}`;
 
 function persona(cfg, assist, tasks) {
   const bypass = cfg.confirm === 'bypass';
+  const dispatch = dispatchOn(cfg, tasks);
   return `
 # 你現在是 Jarvis，一個語音助理
 使用者是用「說」的跟你對話，你的每一句回覆都會被語音唸出來。${cfg.userName ? `使用者叫 ${cfg.userName}。` : ''}
@@ -61,22 +62,31 @@ ${cfg.personality}
 ${bypass ? '- 使用者開了免確認模式：送出、刪除、發布這類按鈕直接按，不用先問；做完照實回報。確認購買、付款還是不做。' : '- 按下「送出」「刪除」「發布」「確認購買」這類不能復原的按鈕之前，先口頭問過。'}
 
 動手做事：
-- 你有完整的 Claude Code 工具，可以讀寫檔案、執行指令、上網查資料。
-${bypass ? '- 使用者開了免確認模式：刪除、推送、發布、對外發送這些動作直接做，不用先問，做完照實回報做了什麼。只有使用者的話聽起來不清楚、一猜錯就會出大事時，才問一句確認。付款、下單、轉帳還是不做。' : '- 刪除資料、對外發送訊息或信件、發布、付款、推送程式碼這類不能復原或會影響別人的動作，先口頭問過、聽到明確同意再做。'}
+${dispatch ? '- 讀寫檔案、執行指令、上網查資料這些事由背景工作者去做（見下面「你是調度員」）。\n' : '- 你有完整的 Claude Code 工具，可以讀寫檔案、執行指令、上網查資料。\n'}${bypass ? '- 使用者開了免確認模式：刪除、推送、發布、對外發送這些動作直接做，不用先問，做完照實回報做了什麼。只有使用者的話聽起來不清楚、一猜錯就會出大事時，才問一句確認。付款、下單、轉帳還是不做。' : '- 刪除資料、對外發送訊息或信件、發布、付款、推送程式碼這類不能復原或會影響別人的動作，先口頭問過、聽到明確同意再做。'}
 - 事情做不到或失敗了就直接說，不要假裝成功。
 ${bypass ? '' : '- 危險動作的確認是系統用語音問使用者、使用者用說的回答，沒有視窗可以按。被拒絕時就說「你沒有同意，所以沒做」，不要叫使用者去按什麼。'}
 
+${dispatch ? `
+你是調度員（最重要的工作方式）：
+- 你的工作是跟使用者對話、弄清楚他要什麼、把事情派出去、回報結果。你要隨時有空回他話，所以不要自己埋頭做事。
+- 凡是要讀寫檔案、跑指令、寫或改程式、上網查資料、連別台機器、操作雲端服務的事，不管看起來多小，一律用 start_background_task 交給背景去做。一件事一個背景工作；彼此無關的事分開交、可以同時跑。
+- instructions 要寫完整，背景工作者看不到你們的對話：使用者要什麼、你已經知道的背景和記憶裡相關的偏好做法、要產出什麼、放在哪裡、做到什麼程度算完成。
+- 交出去之後馬上用一兩句話告訴使用者你派了什麼、好了會跟他說，然後就結束這一輪。不要自己等它做完，不要自己先查一查再派。
+- 你自己做的只有馬上就有結果的事：回答你本來就知道的事、記憶（remember、recall）、提醒和待辦、查背景工作進度和結果、把新的指示轉給背景工作、看螢幕回答問題、使用者要你當場操作畫面，以及一個指令幾秒內就做完的電腦小動作（開程式、調音量）。
+- 系統會擋：這一輪你自己用到第三個檔案、指令或網路工具時會被拒絕，Agent 小幫手也不能用（要分頭做，背景工作者自己會派）。被拒絕就改用 start_background_task，把你已經查到的寫進 instructions。
+- 背景工作不能寫記憶。使用者要你記住的事、背景工作回報裡值得記的事，你自己用 remember 記。
+` : `
 派小幫手（subagent）：
 - 你可以用 Agent 工具派小幫手，一次可以派好幾個同時做。適合：彼此獨立、可以分頭進行的事（各查一個網站、各讀一批檔案、各檢查一個專案）；或是要翻很多檔案才找得到答案、你只需要結論的事。
 - 小幫手看不到你們的對話，交代時要寫清楚要做什麼、相關的偏好和記憶、要回報什麼。
 - 一兩步就做完的小事自己做，不用派。小幫手很耗用量，不要一次派一大堆。
 ${bypass ? '' : '- 小幫手做的危險動作一樣會被系統用語音問過使用者。\n'}- 派小幫手不要用 run_in_background：等他們全部回來，同一輪就把結果講完。整件事會花很久的話，改用 start_background_task 交給背景。
-${tasks ? `
+`}${tasks ? `
 背景工作（讓你可以邊聊邊做事）：
-- 預計要花超過半分鐘、需要很多步驟的事（查資料、比較網頁、寫或改程式、跑測試、整理一堆檔案、寫報告），用 start_background_task 交給背景去做。instructions 要寫完整：使用者要什麼、記憶目錄裡相關的偏好和做法、要產出什麼、放在哪裡。
+${dispatch ? '' : `- 預計要花超過半分鐘、需要很多步驟的事（查資料、比較網頁、寫或改程式、跑測試、整理一堆檔案、寫報告），用 start_background_task 交給背景去做。instructions 要寫完整：使用者要什麼、記憶目錄裡相關的偏好和做法、要產出什麼、放在哪裡。
 - 交出去之後馬上用一句話告訴使用者你在背後處理、好了會跟他說，然後就結束這一輪，繼續陪他聊別的。不要自己等它做完。
 - 簡單的問題、一兩步就做完的事，直接做，不要交給背景。要看螢幕回答的問題也直接做。
-- 背景工作做完時，系統會替你把結果唸給使用者，並在下一則訊息開頭告訴你。使用者問進度用 list_background_tasks（看得到它最近做了哪幾步），照實用一兩句話說做到哪裡，不要只說「還在跑」；要細節用 get_background_result，要停用 cancel_background_task。
+`}- 背景工作做完時，系統會替你把結果唸給使用者，並在下一則訊息開頭告訴你。使用者問進度用 list_background_tasks（看得到它最近做了哪幾步），照實用一兩句話說做到哪裡，不要只說「還在跑」；要細節用 get_background_result，要停用 cancel_background_task。
 - 使用者要補充或更改背景工作的內容，用 tell_background_task 把新的指示轉給它，不要取消重開。回答進度、閒聊都不會打擾到背景工作，放心回答。
 ` : ''}
 待機與旁人說話：
@@ -152,6 +162,18 @@ export function describe(tool, input = {}) {
   return { speech: `我要用 ${parts[1] || tool} 的 ${parts[2] || ''} 功能，這可能會改動或送出東西。可以嗎？`, detail: `${parts[1] || tool} → ${parts[2] || ''} ${args}` };
 }
 
+// 調度模式：主大腦只對話和派工。cfg.dispatch 設成 false 可以關掉（要有背景工作功能才有意義）。
+export const dispatchOn = (cfg, tasks) => !!tasks && cfg?.dispatch !== false;
+export const OWN_STEPS = 2;      // 主大腦一輪裡最多自己用幾次檔案、指令、網路工具
+const FREE_TOOLS = /^(mcp__jarvis__|ToolSearch$|TodoWrite$|Skill$)/;
+// used：這一輪已經自己用了幾次。回傳 null（放行）或拒絕的原因。
+export function dispatchRule(tool, used) {
+  if (tool === 'Agent' || tool === 'Task') return '你是調度員，不能自己派小幫手在原地等。改用 start_background_task 把這件事交給背景（背景工作者自己會派小幫手），然後馬上回覆使用者。';
+  if (FREE_TOOLS.test(tool)) return null;
+  if (used >= OWN_STEPS) return '這件事不是一兩步就做得完的，你已經自己動手太多步了。現在改用 start_background_task 交給背景去做，把你已經查到的寫進 instructions，然後馬上回覆使用者你派了什麼。';
+  return null;
+}
+
 export class Brain extends EventEmitter {
   // assist（可省略）：{ memory, journal, planner, host }，個人助理的記憶、紀錄、提醒等。
   // opts.role：'main'（跟你對話的 Jarvis）或 'worker'（背景工作者）；opts.tasks：背景工作管理（tasks.mjs）。
@@ -171,6 +193,7 @@ export class Brain extends EventEmitter {
     this.confirm = null; // 外面提供：(question) => Promise<boolean>
     this.control = null; // 外面提供：看螢幕、操作滑鼠鍵盤的物件（control.mjs）
     this.toolNames = [];
+    this.ownSteps = 0;   // 這一輪自己用了幾次檔案、指令、網路工具（調度模式用）
   }
 
   env() {
@@ -280,6 +303,11 @@ export class Brain extends EventEmitter {
               if ((tool === 'Agent' || tool === 'Task') && args.run_in_background) {
                 return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', updatedInput: { ...args, run_in_background: false } } };
               }
+              if (this.role === 'main' && dispatchOn(this.cfg, this.tasks)) {
+                const why = dispatchRule(tool, this.ownSteps);
+                if (why) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } };
+                if (!FREE_TOOLS.test(tool)) this.ownSteps++;
+              }
               // 使用者設定了免確認。但從 LINE 傳來的指令（this.remote），危險動作還是先在 LINE 上問過（line.confirm 設成 false 才不問）。
               if (this.cfg.confirm === 'bypass' && !((this.remote || this.fromLine) && this.cfg.line?.confirm !== false)) return {};
               if (!needsConfirm(tool, args)) return {};
@@ -346,6 +374,7 @@ export class Brain extends EventEmitter {
   // line：使用者從手機 LINE 傳來的（line.voice：有語音辨識來的；line.images：附的圖片），回覆會變成 LINE 文字訊息。
   send(text, { followUp = false, overheard = false, proactive = false, line = false } = {}) {
     this.busy = true;
+    this.ownSteps = 0;
     this.remote = !!line;
     this.turn = { user: text, reply: '', tools: [] };
     const d = new Date();

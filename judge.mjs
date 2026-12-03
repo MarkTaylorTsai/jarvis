@@ -119,7 +119,7 @@ export class Judge {
     return job;
   }
 
-  ask({ doing = '', saying = '', lastUser = '', heard = '', earlier = [], status = '', mine = false }) {
+  ask({ doing = '', saying = '', lastUser = '', heard = '', earlier = [], status = '', mine = false, viaLine = false }) {
     // 工作階段的內容會越積越多，問了一陣子就換一個新的，保持快。
     if (!this.s || this.used >= 30) { this.stop(); this.start(); }
     this.used++;
@@ -127,7 +127,7 @@ export class Judge {
 使用者上一句交代 Jarvis 的話：${lastUser || '（沒有）'}
 Jarvis 最近說出口的話：${saying || '（還沒開口）'}
 ${earlier.length ? '在這之前聽到、還沒處理的話：' + earlier.map((h) => '「' + h.text + '」').join('') + '\n' : ''}剛才聽到的話：「${heard}」
-${status ? '目前的狀態：\n' + status + '\n' : ''}${mine ? '聲紋確認是使用者本人說的。\n' : ''}回覆 STOP、CUT_IN、LATER${status ? '、IGNORE，或「SAY：」加上回答' : ' 或 IGNORE'}。`;
+${status ? '目前的狀態：\n' + status + '\n' : ''}${mine ? '聲紋確認是使用者本人說的。\n' : ''}${viaLine ? '這句話不是麥克風聽到的，是使用者本人用手機 LINE 傳給 Jarvis 的訊息，一定是對 Jarvis 說的，不要選 IGNORE。新的要求或另一件事選 LATER；只有要 Jarvis 停下或更改「他自己手上這件事」才選 STOP 或 CUT_IN，要更改背景工作的內容選 LATER。SAY 的回答會變成 LINE 文字訊息。\n' : ''}回覆 STOP、CUT_IN、LATER${status ? '、IGNORE，或「SAY：」加上回答' : ' 或 IGNORE'}。`;
     return new Promise((resolve) => {
       const timer = setTimeout(() => { if (this.pending?.resolve === resolve) { this.pending = null; this.log('插話判斷逾時，當作略過'); resolve({ action: 'IGNORE', say: '' }); this.stop(); } }, 15000);
       this.pending = { resolve, timer };

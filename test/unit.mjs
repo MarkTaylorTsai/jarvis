@@ -7,7 +7,7 @@ import path from 'node:path';
 import { Memory } from '../memory.mjs';
 import { Journal } from '../journal.mjs';
 import { Planner, parseWhen } from '../planner.mjs';
-import { needsConfirm, describe } from '../brain.mjs';
+import { needsConfirm, describe, dispatchRule, dispatchOn, OWN_STEPS } from '../brain.mjs';
 import { readAnswer, isStandby } from '../answer.mjs';
 import { Tasks, describeTask } from '../tasks.mjs';
 import { isEcho, parseAction, parseReply, checkStop } from '../judge.mjs';
@@ -571,6 +571,23 @@ t('LINE 媒體：同意判斷、合成一輪、等圖片到齊', () => {
   assert.equal(waitingForSet([set(1), set(2)], 2000), false);
   assert.equal(waitingForSet([set(1)], 6000), false);
   assert.equal(waitingForSet([{ text: 'x' }], 1), false);
+});
+
+t('調度模式：主大腦自己最多動手兩步，小幫手一律改派背景', () => {
+  assert.equal(dispatchOn({}, {}), true);
+  assert.equal(dispatchOn({ dispatch: false }, {}), false);
+  assert.equal(dispatchOn({}, null), false);                  // 沒有背景工作功能就沒得派
+  assert.match(dispatchRule('Agent', 0), /start_background_task/);
+  assert.match(dispatchRule('Task', 0), /start_background_task/);
+  for (const free of ['mcp__jarvis__remember', 'mcp__jarvis__start_background_task', 'mcp__jarvis__look_at_screen', 'ToolSearch']) assert.equal(dispatchRule(free, 99), null);
+  for (const own of ['Bash', 'PowerShell', 'Read', 'WebFetch', 'mcp__gmail__search_threads']) {
+    assert.equal(dispatchRule(own, 0), null);
+    assert.equal(dispatchRule(own, OWN_STEPS - 1), null);
+    assert.match(dispatchRule(own, OWN_STEPS), /start_background_task/);
+  }
+  const b = new Brain({}, null, { tasks: {} });
+  b.ownSteps = 5; b.send('嗨');
+  assert.equal(b.ownSteps, 0);                                 // 每一輪重新算
 });
 
 t('LINE 媒體：圖片用內容區塊交給大腦，語音註明可能有錯字', () => {

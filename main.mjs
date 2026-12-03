@@ -216,11 +216,11 @@ function runLater() {
 }
 
 // 停下正在說的話和正在做的事。等大腦真的停好（收到這一輪的結束），下一輪才不會跟殘留的結果混在一起。
-async function cutOff() {
+async function cutOff(byLine = false) {
   softHold = null;
   accepting = false;
   holding = null;
-  if (lineTurn) { const t = lineTurn; lineTurn = null; clearInterval(t.typing); lineSend(t, '電腦前有人把我打斷了，剛才那件事沒有做完。'); }
+  if (lineTurn) { const t = lineTurn; lineTurn = null; clearInterval(t.typing); if (!byLine) lineSend(t, '電腦前有人把我打斷了，剛才那件事沒有做完。'); }
   send('stop-listening');
   hush();
   settleConfirm(false);
@@ -896,6 +896,7 @@ app.whenReady().then(async () => {
   if (BARGE_TEST) {
     cfg.followUpSeconds = 0;               // 說完不開麥克風
     cfg.wakeWord = false;
+    cfg.dispatch = process.env.BARGE_ONLY === 'dispatch';   // 其他段落要他自己動手才測得到插話，只有 dispatch 那段開調度模式
     win.webContents.setAudioMuted(true);   // 照樣播放（流程才會走），但不出聲
   } else {
   // 設定的快捷鍵被別的程式佔用時，依序試備用的，實際用到哪一個會顯示在視窗和系統匣。
@@ -1149,11 +1150,41 @@ function startLine(made) {
       a.resolve(answer === 'yes');
       return;
     }
+    if (lineBusy() && judge && cfg.sideChat !== false && !m.images && !login?.lost) { lineWhileBusy(m); return; }
     lineQueue.push(m);
     line.loading(m.userId);
     pumpLine();
   });
   if (!made) line.start();
+}
+
+// 他正在忙（這一輪還沒結束）的時候 LINE 來了訊息：不用等他忙完，先讓判斷員看一眼。
+// 問進度 → 直接回你，手上的事不停；另一件事 → 先回「收到」，排著等這一輪結束；要他停或改手上的事 → 才打斷他。
+const lineBusy = () => !turnDone || state === 'thinking' || state === 'speaking';
+async function lineWhileBusy(m) {
+  line.loading(m.userId);
+  let r = { action: 'LATER', say: '' };
+  try { r = await judge.decideFull({ doing, saying: '', lastUser, heard: m.text.slice(0, 600), status: statusText(), mine: true, viaLine: true }); } catch (e) { log('LINE 插話判斷失敗：' + e.message); }
+  log(`LINE 忙碌中收到「${m.text.slice(0, 40)}」→ ${r.action}${r.say ? '：' + r.say : ''}`);
+  probe.emit('line-busy', { text: m.text, action: r.action, say: r.say || '' });
+  if (r.action === 'SAY') {                 // 代答：這則不用再給大腦處理，只讓他知道有這回事
+    lineSend(m, r.say);
+    brain?.note(`你忙的時候使用者在 LINE 問「${m.text.slice(0, 60)}」，系統已經替你回答：${r.say.slice(0, 100)}`);
+    return;
+  }
+  lineQueue.push(m);
+  if ((r.action === 'STOP' || r.action === 'CUT_IN') && lineBusy()) {
+    await cutOff(true);
+    brain?.note('你手上的事被使用者這則 LINE 訊息打斷了，已經停下來');
+    if (state !== 'idle') setState('idle'); else pumpLine();
+    return;
+  }
+  if (lineBusy()) {                         // 還在忙：先回一聲，免得你以為沒收到。回覆權杖用掉了，之後的答案改用推播
+    const n = tasks?.running().length || 0;
+    await lineSend(m, '收到，我手上這一輪結束就處理。' + (n ? `（背景還有 ${n} 件工作在跑，不受影響）` : ''));
+    m.replied = true;
+  }
+  pumpLine();
 }
 
 // Jarvis 有空就處理排著的 LINE 訊息；排了好幾則就合成一輪，回覆用最新那則的回覆權杖。
