@@ -88,6 +88,7 @@ export class Line extends EventEmitter {
     this.now = opts.now || Date.now;
     this.owners = new Set(opts.owners || []);
     this.sleep = opts.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+    this.seen = new Set();   // 最近處理過的事件編號（重送的不重複處理）
     this.jobs = [];          // 照收到的順序處理；前面有媒體還在下載時，後面的文字排在它後面
     this.working = false;
     this.code = '';
@@ -174,6 +175,13 @@ export class Line extends EventEmitter {
 
   event(ev) {
     if (ev.type !== 'message' || ev.source?.type !== 'user') return;
+    // LINE 後台開了「Webhook 重新傳送」時，沒送到的事件會重送，偶爾同一則會來兩次：看過的不再處理。
+    const eid = ev.webhookEventId;
+    if (eid) {
+      if (this.seen.has(eid)) { this.log('LINE：重複送來的事件，略過'); return; }
+      this.seen.add(eid);
+      if (this.seen.size > 500) this.seen.delete(this.seen.values().next().value);
+    }
     const userId = ev.source.userId;
     const text = ev.message?.type === 'text' ? String(ev.message.text || '').trim() : '';
     if (!this.owners.has(userId)) {
