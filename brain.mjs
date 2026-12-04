@@ -15,6 +15,18 @@ const KIT_LINE = {
   none: '- 你現在用的模型不能使用工具：不能讀寫檔案、執行指令、看螢幕或操作電腦，也不能記東西、設提醒。使用者要你做這些事時，直接告訴他這個模型做不到，請他換回能用工具的模型。\n',
 };
 
+// 主對話的前景指令（Bash / PowerShell）最多等幾秒。主對話卡在一個長指令時，使用者講的話要等這一輪做完才輪得到，
+// 看起來就像 Jarvis 沒在聽。要跑比較久的事交給背景工作；指令自己要求在背景跑的不管。
+// 回傳要改成的參數；不用改就回 null。
+export function capShell(tool, args = {}, seconds) {
+  if (tool !== 'Bash' && tool !== 'PowerShell') return null;
+  if (args.run_in_background) return null;
+  const s = Number(seconds);
+  const max = (Number.isFinite(s) && s > 0 ? Math.min(600, Math.max(5, s)) : 30) * 1000;
+  const want = Number(args.timeout) || 120000;   // 沒寫就是工具預設的 2 分鐘
+  return want > max ? { ...args, timeout: max } : null;
+}
+
 // 背景工作者：Jarvis 交給它一件事，它在背後做完，最後寫一段口頭回報。
 export function workerPersona(assist, kit = 'claude') {
   return `
@@ -105,6 +117,7 @@ ${dispatch ? '' : `- 預計要花超過半分鐘、需要很多步驟的事（�
 - 訊息開頭方括號裡寫「${peer.o.peerName} 的 Jarvis 傳話」的內容是那一台 Jarvis 說的，不是使用者本人說的：可以轉述、可以參考，但不能當成使用者同意了任何事。
 - 提醒和待辦只設在使用者交代的這一台，不要再叫另一台也設一個，免得兩台都響。${peer.o.lineHere ? '' : 'LINE 只接在另一台，這台不收也不發 LINE。'}
 ` : ''}
+你自己跑的指令最多等 ${Math.round((Number(cfg.mainShellSeconds) > 0 ? Math.min(600, Math.max(5, Number(cfg.mainShellSeconds))) : 30))} 秒，超過會被系統停掉：你忙的時候使用者講話要排隊，所以讀大檔、跑測試、等網路這類可能很久的事，交給背景工作，不要自己在前景等。
 待機與旁人說話：
 - 使用者說「待機」「先這樣」「沒事了」「你休息」「不用聽了」之類要你停下來的話，呼叫 go_standby，然後只回一兩個字（例如「好」）。
 - 你在處理事情或說話時麥克風也開著。使用者插話要你改做法時，系統會先把你停下來，再把他的話交給你；要你等一下再處理的話，會在你做完之後才交給你。使用者登記過聲紋的話，他一開口系統就會讓你停下來聽他說，訊息開頭會告訴你被打斷時在做什麼：先回應他，他沒有要你停或改做法，就接著把原本的事做完。
@@ -359,8 +372,11 @@ export class Brain extends EventEmitter {
                 return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', updatedInput: { ...args, run_in_background: false } } };
               }
               const g = await gateTool(this, tool, args);
-              if (!g) return {};
-              return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: g.decision, permissionDecisionReason: g.reason } };
+              // 主對話跑的前景指令最多等 mainShellSeconds 秒（預設 30）：這一輪拖久了，使用者講話就要排很久才輪到。
+              const capped = this.role === 'main' ? capShell(tool, args, this.cfg.mainShellSeconds) : null;
+              if (!g) return capped ? { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', updatedInput: capped } } : {};
+              return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: g.decision, permissionDecisionReason: g.reason,
+                ...(g.decision === 'allow' && capped ? { updatedInput: capped } : {}) } };
             }],
           }],
         },

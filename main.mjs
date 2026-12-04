@@ -15,7 +15,7 @@ import { Control } from './control.mjs';
 import { Memory } from './memory.mjs';
 import { Journal } from './journal.mjs';
 import { Planner } from './planner.mjs';
-import { readAnswer, isStandby } from './answer.mjs';
+import { readAnswer, isStandby, callsJarvis } from './answer.mjs';
 import { looksUnfinished, endpointOptions } from './endpoint.mjs';
 import { Tasks, describeTask } from './tasks.mjs';
 import { Peer, loadPeerConfig, peerTaskNote } from './peer.mjs';
@@ -77,7 +77,21 @@ let resetSpeech = () => {};    // 清掉還沒唸的半句話（startBrain 設�
 let brainFails = 0;            // 大腦連續啟動失敗的次數
 
 const probe = new EventEmitter();   // 給測試看流程走到哪裡，平常沒有人聽
-const log = (...a) => console.log(new Date().toLocaleTimeString('zh-TW', { hour12: false }), ...a);
+// 日誌除了印在主控台，也寫進資料夾的 jarvis-run.log（自動開機、捷徑啟動時主控台沒有人接，出事後才查得到）。
+// 超過 5 MB 就換到 jarvis-run.old.log。
+const RUN_LOG = TESTING ? null : path.join(DATA_DIR, 'jarvis-run.log');
+function writeRunLog(line) {
+  if (!RUN_LOG) return;
+  try {
+    if (fs.existsSync(RUN_LOG) && fs.statSync(RUN_LOG).size > 5 * 1024 * 1024) fs.renameSync(RUN_LOG, RUN_LOG.replace(/\.log$/, '.old.log'));
+    fs.appendFileSync(RUN_LOG, line + '\n', 'utf8');
+  } catch {}
+}
+const log = (...a) => {
+  const now = new Date();
+  console.log(now.toLocaleTimeString('zh-TW', { hour12: false }), ...a);
+  writeRunLog(now.toLocaleString('sv-SE') + ' ' + a.map((x) => (typeof x === 'string' ? x : x instanceof Error ? x.message : JSON.stringify(x))).join(' '));
+};
 const send = (channel, ...args) => { if (win && !win.isDestroyed()) win.webContents.send(channel, ...args); };
 
 function trayTip() {
@@ -382,13 +396,56 @@ async function softUtterance(pcm) {
   resumeSoft();
 }
 
+// 忙的時候聽到有人說話，判斷是對他說的：先馬上回一句短的，讓你知道他有聽到（同一輪只回一次，不會一直插嘴）。
+let ackedAt = 0;
+function ackHeard(line = '好，我聽到了，手上這件做完就處理。') {
+  if (Date.now() - ackedAt < 20000) return false;
+  ackedAt = Date.now();
+  log('先回一句：' + line);
+  say(line);
+  return true;
+}
+
+// 聲紋說不是你、或拿不準的那段話：不再整段丟掉，先辨識出文字。
+// 有叫 Jarvis 的名字，或判斷員覺得是對他說的，就回應；旁人聊天、電視才不理（文字照樣寫進日誌，事後查得到）。
+async function unsureUtterance(pcm, v) {
+  const side = sideWanted();
+  if (!side && !bargeWanted()) return;
+  let heard;
+  try { heard = await stt.transcribe(pcm); } catch (e) { log('插話辨識失敗', e.message); return; }
+  const text = (heard.text || '').trim();
+  const who = v ? `聲紋 ${v.score.toFixed(2)} ${{ me: '是你', other: '不是你', unsure: '不確定' }[v.who]}` : '沒有聲紋';
+  if (!text) return;
+  if (isEcho(text, recentSpoken())) { log('插話：是自己的回音，略過「' + text + '」'); probe.emit('echo', text); return; }
+  const named = callsJarvis(text);
+  if (v?.who === 'other' && !named) { log(`插話（${who}）「${text}」→ 不是你的聲音、也沒叫我，不理`); probe.emit('not-me', text); return; }
+  if (side && sideWanted()) {
+    // 背景工作中（WORKING）、他自己有空：叫了名字就直接聽；不然問判斷員是不是對他說的。
+    let r = named ? { action: 'LATER', say: '' } : await judge.decideFull({ doing: '', saying: recentSpoken().slice(-160), lastUser, heard: text, status: statusText() });
+    if (isStandby(text)) r = { action: 'STOP', say: '' };
+    log(`背景工作中聽到（${who}）「${text}」→ ${r.action}${named ? '（有叫我）' : ''}`);
+    probe.emit('decision', { text, action: r.action, say: r.say || '' });
+    if (r.action === 'IGNORE' || !sideWanted()) return;
+    send('caption', 'user', text);
+    if (r.action === 'STOP') { standby(); return; }
+    if (r.action === 'SAY') { say(r.say); return; }
+    brain.note(SIDE_NOTE);
+    ask(text, { followUp: true });
+    return;
+  }
+  return text;   // 他自己在忙：交給下面原本的插話流程（判斷員 → 停下／插進來／等一下／不理）
+}
+
 ipcMain.on('barge-utterance', async (_e, bytes, id) => {
   const pcm = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 1);
   const v = voiceChecks.has(id) ? await voiceChecks.get(id) : null;
-  if (v?.who === 'other') { log('插話不是你的聲音，整段不理'); return; }
   if (id === tookOver) return;            // 已經改成一般聆聽了，會從 utterance 那邊進來
-  if (sideWanted()) {                     // 背景工作中：只有確定是你的聲音才理
-    if (v?.who !== 'me') return;
+  let pre = null;                         // 已經辨識好的文字（聲紋不是你或拿不準時，先辨識過了）
+  if (v?.who !== 'me') {
+    pre = await unsureUtterance(pcm, v);
+    if (!pre) return;
+  }
+  if (sideWanted()) {                     // 背景工作中，聲紋確定是你：直接聽你說
     sideListen(null, v);
     setState('thinking', '辨識中');
     let heard;
@@ -420,12 +477,12 @@ ipcMain.on('barge-utterance', async (_e, bytes, id) => {
     ask(heard.text);
     return;
   }
-  if (!bargeOn) return;
-  let heard;
-  try { heard = await stt.transcribe(pcm); } catch (e) { log('插話辨識失敗', e.message); return; }
+  if (!bargeOn && !pre) return;
+  let heard = pre ? { text: pre, ms: 0 } : null;
+  if (!heard) try { heard = await stt.transcribe(pcm); } catch (e) { log('插話辨識失敗', e.message); return; }
   const text = (heard.text || '').trim();
   if (!text) return;
-  if (isEcho(text, recentSpoken())) { log('插話：是自己的回音，略過「' + text + '」'); probe.emit('echo', text); return; }
+  if (!pre && isEcho(text, recentSpoken())) { log('插話：是自己的回音，略過「' + text + '」'); probe.emit('echo', text); return; }
   if (state === 'idle' || (state === 'listening' && !confirm)) {   // 辨識的這段時間他剛好忙完了：當成一般的話
     send('stop-listening');
     send('caption', 'user', text);
@@ -437,7 +494,8 @@ ipcMain.on('barge-utterance', async (_e, bytes, id) => {
   overheard.push(item);                                              // 先記下來，不管後面判斷成什麼
   if (!bargeWanted()) return;
   const verdict = isStandby(text) ? { action: 'STOP' } : await judge.decideFull({ doing, saying: recentSpoken().slice(-160), lastUser, heard: text, earlier: overheard.slice(0, -1).slice(-3), status: cfg.sideChat !== false ? statusText() : '' });
-  const action = verdict.action;
+  // 有叫 Jarvis 的名字就一定是對他說的：判斷員說不理也改成等一下處理。
+  const action = verdict.action === 'IGNORE' && callsJarvis(text) ? 'LATER' : verdict.action;
   item.verdict = action;
   log(`插話（${heard.ms}ms 辨識）「${text}」→ ${action}`);
   probe.emit('decision', { text, action });
@@ -462,6 +520,7 @@ ipcMain.on('barge-utterance', async (_e, bytes, id) => {
     say(verdict.say);
   } else if (action === 'LATER') {
     send('caption', 'detail', '等一下處理：' + text);
+    ackHeard();                            // 以前這裡不出聲，要等這一輪做完才回，看起來像沒聽到
   }
 });
 
@@ -519,7 +578,14 @@ ipcMain.on('utterance', async (_e, bytes) => {
   if (state !== 'thinking') return;       // 辨識期間被快捷鍵打斷了
   const v = await voiceJob;
   if (v) log(`聲紋 ${v.score.toFixed(2)} → ${{ me: '是你', other: '不是你', unsure: '不確定' }[v.who]}`);
-  if (v?.who === 'other' && heard.text) {   // 旁人或電視說的：不理
+  // 剛喊過 Hey Jarvis（direct）或句子裡有叫他：就算聲紋不像也照樣回應，交給大腦判斷（不是對他說的他會回〔略過〕）。
+  // 以前這裡整段不理、直接回待命，喊了他、講完卻一點反應都沒有。
+  const keepAnyway = v?.who === 'other' && heard.text && !confirm && (listenMode === 'direct' || callsJarvis(heard.text));
+  if (keepAnyway) {
+    log(`聲紋不像你（${v.score.toFixed(2)}），但${listenMode === 'direct' ? '剛喊過我' : '有叫我'}：照樣回應「${heard.text}」`);
+    brain.note('這句話的聲紋不太像使用者本人（可能是聲紋不準，也可能是旁人或電視）。如果明顯不是對你說的，只回〔略過〕；不然就照常回應');
+  }
+  if (v?.who === 'other' && heard.text && !keepAnyway) {   // 旁人或電視說的：不理
     log('不是你的聲音，不理：「' + heard.text + '」');
     probe.emit('not-me', heard.text);
     if (confirm) { listen(15, false); return; }

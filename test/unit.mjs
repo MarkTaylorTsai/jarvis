@@ -8,7 +8,8 @@ import { Memory } from '../memory.mjs';
 import { Journal } from '../journal.mjs';
 import { Planner, parseWhen } from '../planner.mjs';
 import { needsConfirm, describe, dispatchRule, dispatchOn, OWN_STEPS } from '../brain.mjs';
-import { readAnswer, isStandby } from '../answer.mjs';
+import { readAnswer, isStandby, callsJarvis } from '../answer.mjs';
+import { capShell } from '../brain.mjs';
 import { Tasks, describeTask } from '../tasks.mjs';
 import { isEcho, parseAction, parseReply, checkStop } from '../judge.mjs';
 import { Observer, parseLook } from '../observer.mjs';
@@ -25,6 +26,21 @@ import { Voiceprint, calibrate, scoreAgainst } from '../voice.mjs';
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-unit-'));
 let passed = 0;
 const t = (name, fn) => { fn(); passed++; console.log('通過  ' + name); };
+
+t('忙的時候：句子裡有叫 Jarvis（含常見同音字）就算對他說的', () => {
+  for (const s of ['Jarvis，幫我看一下', 'hey jarvis 你在幹嘛', '賈維斯你做到哪了', '加 維 斯，等一下', '佳維斯幫我查']) assert.equal(callsJarvis(s), true, s);
+  for (const s of ['欸你晚餐要吃什麼', '明天會下大雨', '', null]) assert.equal(callsJarvis(s), false, String(s));
+});
+
+t('主對話的前景指令最多等 30 秒；背景、別的工具、本來就短的不改', () => {
+  assert.deepEqual(capShell('Bash', { command: 'x' }), { command: 'x', timeout: 30000 });
+  assert.deepEqual(capShell('PowerShell', { command: 'x', timeout: 120000 }), { command: 'x', timeout: 30000 });
+  assert.equal(capShell('Bash', { command: 'x', timeout: 10000 }), null);
+  assert.equal(capShell('Bash', { command: 'x', run_in_background: true }), null);
+  assert.equal(capShell('Read', { file_path: 'x' }), null);
+  assert.deepEqual(capShell('Bash', { command: 'x' }, 60), { command: 'x', timeout: 60000 });
+  assert.deepEqual(capShell('Bash', { command: 'x' }, 1), { command: 'x', timeout: 5000 });   // 設太小也至少 5 秒
+});
 
 t('記憶：存、讀、更新、搜尋、刪除', () => {
   const m = new Memory(path.join(dir, 'memory'));
