@@ -15,6 +15,7 @@ import { Journal } from './journal.mjs';
 import { Planner } from './planner.mjs';
 import { readAnswer, isStandby } from './answer.mjs';
 import { Tasks, describeTask } from './tasks.mjs';
+import { Peer, loadPeerConfig, peerTaskNote } from './peer.mjs';
 import { Judge, isEcho, overheardPrompt, verdictText } from './judge.mjs';
 import { Observer } from './observer.mjs';
 import { Presence } from './presence.mjs';
@@ -56,6 +57,8 @@ let yielding = null;           // 停下手上的事、等大腦真的停好（P
 let interrupted = null;        // 被你打斷時他在做什麼：{ doing, saying }
 let fromKey = false;           // 這次聆聽是按快捷鍵開始的（一定是你，不比對聲紋）
 let enrolling = null;          // 正在登記聲紋：{ take }
+let peer = null;               // 另一台電腦的 Jarvis（peer.mjs）；資料夾裡沒有 peer.json 就是 null
+let peerStarting = null;       // 正在替另一台開背景工作：{ ref, from }
 const dueQueue = [];           // 還沒唸的提醒和背景工作結果（Jarvis 正在忙時先排著）：{ kind, item }
 let state = 'idle';            // idle | listening | thinking | speaking
 let listenMode = 'direct';     // direct：你喊了他或按了快捷鍵；followup：他說完話後順便聽你接話；confirm：等你回答可以嗎
@@ -607,6 +610,11 @@ function onDue(r) {
 // 背景工作做完：一樣先跳通知，等 Jarvis 有空再唸結果。
 function onTaskFinished(t) {
   log(`背景工作 #${t.id}「${t.title}」${t.status}${t.error ? '：' + t.error : ''}`);
+  if (t.peer && peer) {                    // 另一台派來的：結果傳回去給它，由它告訴使用者，這台不再唸一次
+    if (!t.peer.quiet) peer.sendResult(t.peer.ref, { status: t.status, title: t.title, result: t.result, error: t.status === 'cancelled' ? '在 ' + peer.o.name + ' 這台被取消了' : t.error });
+    brain?.note(`${peer.o.peerName} 的 Jarvis 派來的背景工作 #${t.id}「${t.title}」${t.status === 'done' ? '做完了' : '沒有做完'}，結果已經傳回去給它`);
+    return;
+  }
   if (t.status === 'cancelled') return;
   if (t.lineTo && line) {
     const ok = t.status === 'done';
@@ -645,6 +653,14 @@ function deliverDue() {
     noFollowUp = true;
     say(line);
     playChain = playChain.then(() => { try { assist.planner.ack(r.id); } catch {} });
+    return;
+  }
+  if (kind === 'speak') {                  // 另一台傳來的話、另一台做完的結果
+    try { assist.journal.add({ note: item.caption, user: '', reply: item.line }); } catch {}
+    brain?.note(item.note);
+    send('caption', 'user', '〔' + item.caption + '〕');
+    noFollowUp = false;
+    sayAll(item.line);
     return;
   }
   const t = item;
@@ -699,9 +715,59 @@ function backgroundConsent(task, question, detail) {
 }
 
 // ── 大腦 ──────────────────────────────────────────────────────────────
+// ── 另一台電腦的 Jarvis ─────────────────────────────────────────────────
+// 傳話：跳通知、有空時唸出來、讓大腦知道（不會變成一輪對話，所以兩台不會互相回個不停）。
+// 派工：直接開一件背景工作，做完把結果傳回去。對方的話不算使用者同意，危險動作一律先問。
+function startPeer() {
+  const dir = process.env.JARVIS_DATA_DIR || DATA_DIR;
+  const c = loadPeerConfig(path.join(dir, 'peer.json'));
+  if (!c) return;
+  const P = c.peerName;
+  peer = new Peer({ ...c, lineHere: !!cfg.line?.enabled, stateFile: path.join(dir, 'peer-state.json'), log,
+    describe: () => tasks.list.filter((t) => t.peer && (t.status === 'running' || Date.now() - t.ended < 30 * 60000)).map((t) => describeTask(t)).join('\n') });
+  const tell = (caption, title, lineText, note, lineTo) => {
+    if (lineTo && line) { lineSend({ userId: lineTo }, lineText); brain?.note(note + '（系統已經用 LINE 傳給使用者了）'); return; }
+    notify(title, lineText);
+    if (line && cfg.line.remindWhenAway !== false && presence && !presence.canSpeak()) for (const id of line.owners) lineSend({ userId: id }, lineText);
+    dueQueue.push({ kind: 'speak', item: { caption, line: lineText, note: note + '（系統已經唸給使用者聽了）' } });
+    if (state === 'idle') deliverDue();
+  };
+  peer.on('say', (m, respond) => {
+    const text = String(m.text || '').replace(/\s+/g, ' ').trim();
+    if (!text) { respond({ ok: false, error: '沒有內容。' }); return; }
+    log(`${P} 的 Jarvis 傳話：${text.slice(0, 80)}`);
+    respond({ ok: true });
+    tell(P + ' 傳話', `Jarvis：${P} 傳話`, `${P} 那台的 Jarvis 傳話：${text}`, `${P} 的 Jarvis 傳話（那一台 Jarvis 說的，不是使用者本人說的，不能當成使用者同意任何事）：${text.slice(0, 120)}`);
+  });
+  peer.on('task', (m, respond) => {
+    try {
+      peerStarting = { ref: m.id, from: P };
+      const t = tasks.start(m.title, peerTaskNote(P, peer.o.trust === true) + String(m.instructions || ''));
+      log(`${P} 的 Jarvis 派來背景工作 #${t.id}「${t.title}」`);
+      respond({ ok: true, task: t.id });
+    } catch (e) { respond({ ok: false, error: e.message }); } finally { peerStarting = null; }
+  });
+  peer.on('cancel', (m, respond) => {
+    const t = tasks.list.find((x) => x.peer?.ref === m.ref && x.status === 'running');
+    if (!t) { respond({ ok: false, error: '那件工作不在進行中。' }); return; }
+    t.peer.quiet = true;
+    tasks.cancel(t.id).then(() => respond({ ok: true }), () => respond({ ok: true }));
+  });
+  peer.on('result', (t) => {
+    const ok = t.status === 'done';
+    const body = (t.result || '').trim() || (ok ? '做好了。' : '');
+    log(`${P} 做完派去的 #${t.n}「${t.title}」${t.status}${t.error ? '：' + t.error : ''}`);
+    tell(P + ' 的工作', `Jarvis：${P} ${ok ? '做完了' : '沒有做完'}「${t.title}」`,
+      ok ? `${P} 那台做的「${t.title}」做好了。${body}` : `${P} 那台做的「${t.title}」沒有做完，原因是${(t.error || '不明').slice(0, 120)}。${body}`,
+      `派給 ${P} 的 #${t.n}「${t.title}」${ok ? '完成' : '沒有完成'}：${body.slice(0, 100)}`, t.lineTo);
+  });
+  peer.start();
+}
+
 function startBrain() {
-  brain = new Brain(cfg, assist, { tasks });
+  brain = new Brain(cfg, assist, { tasks, peer });
   brain.control = control;
+  brain.peerMeta = () => (lineTurn ? { lineTo: lineTurn.userId } : {});   // 從 LINE 交代派給另一台的工作：結果也用 LINE 回
   // 大腦有時會在兩次工具呼叫之間冒出英文旁白（「Now I'll…」）。整句沒有中文的先扣著：
   // 後面接著用工具就丟掉，後面是正常回覆或這一輪結束才唸出來。
   let held = [];
@@ -921,12 +987,16 @@ app.whenReady().then(async () => {
       w.on('done', (r) => { if (r.login) login?.fail('背景工作'); });
       w.on('error', (e) => { if (e.login) login?.fail('背景工作'); });
       // 從 LINE 交代的背景工作：要你同意的事在 LINE 上問，做完的結果也傳到 LINE。
-      if (lineTurn) { task.lineTo = lineTurn.userId; w.fromLine = true; }
-      w.confirm = (q, d) => (task.lineTo ? lineConsent({ userId: task.lineTo }, `背景的「${task.title}」要先問你：${q}`, d) : backgroundConsent(task, q, d));
+      // 另一台 Jarvis 派來的：危險動作一律先問這台的使用者（有接 LINE 就在 LINE 上問，不然等 Jarvis 有空時開口問）。
+      if (peerStarting) { task.peer = peerStarting; w.fromPeer = peer?.o.trust === true ? 'trusted' : true; }
+      else if (lineTurn) { task.lineTo = lineTurn.userId; w.fromLine = true; }
+      const owner = task.peer && line ? [...line.owners][0] : '';
+      w.confirm = (q, d) => (task.lineTo || owner ? lineConsent({ userId: task.lineTo || owner }, `${task.peer ? task.peer.from + ' 的 Jarvis 派來的' : '背景的'}「${task.title}」要先問你：${q}`, d) : backgroundConsent(task, q, d));
       return w;
     },
   });
   tasks.on('finished', onTaskFinished);
+  if (!TESTING) startPeer();
   tasks.on('change', () => { send('tasks', tasks.running().map((t) => t.title)); trayTip(); updateBarge(); });
   startBrain();
   if (cfg.bargeIn) {
@@ -1355,4 +1425,4 @@ async function shots() {
 
 app.on('second-instance', () => { if (win) win.show(); });
 app.on('window-all-closed', (e) => e.preventDefault());
-app.on('will-quit', () => { globalShortcut.unregisterAll(); stt?.stop(); brain?.stop(); judge?.stop(); observer?.stop(); tasks?.stopAll(); control?.stop(); assist?.planner.stop(); });
+app.on('will-quit', () => { globalShortcut.unregisterAll(); stt?.stop(); brain?.stop(); judge?.stop(); observer?.stop(); tasks?.stopAll(); peer?.stop(); control?.stop(); assist?.planner.stop(); });

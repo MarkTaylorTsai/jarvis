@@ -33,7 +33,7 @@ export const DEFAULTS = {
   observeMinutes: 20,                 // 多久看一次
   observeModel: 'claude-haiku-5-5',   // 看螢幕、寫觀察用的模型
   surpriseMinutes: 120,               // 主動開口給驚喜，至少間隔幾分鐘
-  taskMinutes: 120,                   // 一件背景工作最多做幾分鐘（5 到 720），超過就先停下來
+  taskMinutes: 300,                   // 一件背景工作最多做幾分鐘（5 到 720），超過就先停下來
   dispatch: true,                     // 調度模式：Jarvis 只對話和派工，要動手的事一律交給背景工作，他才能隨時回你話。false = 小事他自己做
   sideChat: true,                     // 背景有工作在跑時，不用喊 Hey Jarvis 也聽你說（要先登記聲紋，只聽你的聲音）；問進度不會打斷背景工作
   bargeIn: true,                      // 他在處理或說話時也繼續聽，由另一個小模型判斷要不要讓你插話
