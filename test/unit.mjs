@@ -18,6 +18,7 @@ import { Line, chunks, isYes, signature as lineSignature, verify as verifyLine }
 import { consentOf, takeTurn, waitingForSet } from '../line.mjs';
 import { hearVoice, prepareImage, sniffAudio, sniffImage, imageSize, splitPcm, ffmpegPcm, MediaError } from '../media.mjs';
 import { Stt, joinText } from '../stt.mjs';
+import { Peer, PeerOffline, pipeFetch, authHeader, checkAuth, loadPeerConfig, peerTaskNote, MAX_PER_HOUR } from '../peer.mjs';
 import { Brain } from '../brain.mjs';
 import { Voiceprint, calibrate, scoreAgainst } from '../voice.mjs';
 
@@ -643,6 +644,102 @@ await (async () => {
   await assert.rejects(ffmpegPcm(m4a, 'mov', '沒有這個執行檔'));
   assert.equal(temps(), had);                              // 失敗也會刪暫存檔
   passed++; console.log('通過  媒體：檔頭、大小、切段、解碼備援、沒聲音不辨識、暫存檔刪掉');
+})();
+
+// 兩台互通：簽章、雙向傳話、派工拿回結果、重送不重做、離線、次數上限
+await (async () => {
+  const secret = 'k'.repeat(40);
+  // 簽章：對的過、別台的名字不過、改過內容不過、過期不過、同一個請求不能重放
+  const h = authHeader(secret, 'Windows', '{"a":1}', 5000, 'n1');
+  const nonces = new Map();
+  assert.equal(checkAuth(secret, h, '{"a":1}', 'Windows', 6000, nonces).ok, true);
+  assert.equal(checkAuth(secret, h, '{"a":1}', 'Windows', 6000, nonces).why, '重複的請求');
+  assert.equal(checkAuth(secret, h, '{"a":2}', 'Windows', 6000).ok, false);
+  assert.equal(checkAuth(secret, h, '{"a":1}', 'Mac', 6000).ok, false);
+  assert.equal(checkAuth('x'.repeat(40), h, '{"a":1}', 'Windows', 6000).ok, false);
+  assert.equal(checkAuth(secret, h, '{"a":1}', 'Windows', 5000 + 10 * 60000).ok, false);
+  assert.equal(checkAuth(secret, '', '{}', 'Windows').ok, false);
+
+  const logs = [];
+  const mac = new Peer({ name: 'Mac', peerName: 'Windows', mode: 'listen', port: 0, secret, deliverMs: 1500, stateFile: path.join(dir, 'peer-mac.json'), log: (s) => logs.push(s), describe: () => '#1「測試」進行中' });
+  await mac.start();
+  const url = 'http://127.0.0.1:' + mac.server.address().port;
+  const win = new Peer({ name: 'Windows', peerName: 'Mac', mode: 'connect', url, secret, deliverMs: 1500, stateFile: path.join(dir, 'peer-win.json'), log: (s) => logs.push(s) });
+  const got = { mac: [], win: [], tasks: [], results: [] };
+  mac.on('say', (m, respond) => { got.mac.push(m.text); respond({ ok: true }); });
+  win.on('say', (m, respond) => { got.win.push(m.text); respond({ ok: true }); });
+  mac.on('task', (m, respond) => { got.tasks.push(m); respond({ ok: true, task: got.tasks.length }); });
+  win.on('result', (t) => got.results.push(t));
+  await win.start();
+  await win.say('Windows 說你好');
+  await mac.say('Mac 說你好');
+  assert.deepEqual(got, { mac: ['Windows 說你好'], win: ['Mac 說你好'], tasks: [], results: [] });
+  assert.equal(win.online(), true); assert.equal(mac.online(), true);
+
+  // 派工 → 對方開工 → 做完結果傳回來
+  const t = await win.startTask('數檔案', '數一數桌面有幾個檔案', { lineTo: 'me' });
+  assert.equal(t.n, 1); assert.equal(got.tasks[0].title, '數檔案'); assert.equal(got.tasks[0].id, t.id);
+  assert.match((await win.status()).text, /測試/);
+  mac.sendResult(t.id, { status: 'done', title: '數檔案', result: '有 3 個' });
+  for (let i = 0; i < 100 && !got.results.length; i++) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(got.results[0].result, '有 3 個'); assert.equal(got.results[0].lineTo, 'me'); assert.equal(win.sentTask(1).status, 'done');
+  for (let i = 0; i < 100 && mac.state.results.length; i++) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(mac.state.results.length, 0);                 // 對方確認收到之後才從待送清單拿掉
+
+  // 同一則送來兩次：只做一次
+  const env = { id: 'dup-1', from: 'Windows', kind: 'task', at: Date.now(), body: { title: '重複', instructions: 'x' } };
+  mac.receive(env); mac.receive({ ...env });
+  assert.equal(got.tasks.filter((m) => m.title === '重複').length, 1);
+  assert.ok(logs.some((s) => /重送/.test(s)));
+  // 重開之後也記得處理過（狀態存在檔案裡）
+  const again = new Peer({ name: 'Mac', peerName: 'Windows', mode: 'listen', port: 0, secret, stateFile: path.join(dir, 'peer-mac.json') });
+  let redo = 0; again.on('task', () => redo++); again.receive({ ...env });
+  assert.equal(redo, 0);
+  // 不是約定的那一台、太舊的、沒人接的種類
+  mac.receive({ ...env, id: 'x1', from: '別台' });
+  assert.equal(got.tasks.length, 2);
+  let old; mac.reply = (e, resp) => { old = resp; };
+  mac.receive({ ...env, id: 'x2', at: Date.now() - 20 * 60000 });
+  assert.equal(old.ok, false); assert.equal(got.tasks.length, 2);
+  mac.receive({ ...env, id: 'x3', kind: 'cancel' });
+  assert.equal(old.ok, false);
+  delete mac.reply;
+
+  // 用指令當管道（金鑰不准轉送連接埠時的接法）：這裡用 node 自己接到伺服器，代替 ssh … nc
+  { const port = mac.server.address().port;
+    const pipe = [process.execPath, '-e', "const s=require('net').connect(" + port + ",'127.0.0.1');process.stdin.pipe(s);s.pipe(process.stdout);s.on('close',()=>process.exit(0))"];
+    const viaPipe = new Peer({ name: 'Windows', peerName: 'Mac', mode: 'connect', pipe, secret, deliverMs: 5000 });
+    const n = got.mac.length; await viaPipe.say('走管道來的'); assert.equal(got.mac[n], '走管道來的'); viaPipe.stop();
+    await assert.rejects(pipeFetch([process.execPath, '-e', 'process.exit(3)'], { body: '{}' }), /連不上/); }
+  // 密鑰不對的連不進來
+  const bad = new Peer({ name: 'Windows', peerName: 'Mac', mode: 'connect', url, secret: 'z'.repeat(40), deliverMs: 600 });
+  await assert.rejects(bad.say('我是假的'), PeerOffline);
+  assert.ok(!got.mac.includes('我是假的'));
+  assert.ok(logs.some((s) => /拒絕一個請求/.test(s)));
+
+  // 次數上限
+  win.state.outAt = Array(MAX_PER_HOUR).fill(Date.now());
+  await assert.rejects(win.say('太多了'), /上限/);
+  win.state.outAt = [];
+  mac.state.inAt = Array(MAX_PER_HOUR).fill(Date.now());
+  await assert.rejects(win.say('對方收太多了'), /上限/);
+  mac.state.inAt = [];
+
+  // 對方離線：清楚地失敗，不會假裝送到
+  mac.stop();
+  await assert.rejects(win.say('有人嗎'), (e) => e instanceof PeerOffline && /連不上/.test(e.message));
+  win.stop(); bad.stop(); again.stop();
+  assert.ok(!logs.join('\n').includes(secret));              // 密鑰不進紀錄
+
+  fs.writeFileSync(path.join(dir, 'peer.json'), JSON.stringify({ name: 'A', peerName: 'B', mode: 'connect', url, secret }));
+  assert.equal(loadPeerConfig(path.join(dir, 'peer.json')).name, 'A');
+  fs.writeFileSync(path.join(dir, 'peer.json'), JSON.stringify({ name: 'A', peerName: 'B', mode: 'connect', url, secret: '太短' }));
+  assert.equal(loadPeerConfig(path.join(dir, 'peer.json')), null);
+  assert.equal(loadPeerConfig(path.join(dir, '沒有這個檔.json')), null);
+  assert.match(peerTaskNote('Mac'), /不是使用者本人/);
+  assert.match(peerTaskNote('Mac'), /先問過這台電腦前的使用者/);
+  assert.match(peerTaskNote('Mac', true), /不用先問/); assert.match(peerTaskNote('Mac', true), /付款、下單、轉帳一律不做/);
+  passed++; console.log('通過  兩台互通：簽章、雙向傳話、派工和結果、重送不重做、離線和上限');
 })();
 
 // 長錄音：一次說三分鐘也聽得完

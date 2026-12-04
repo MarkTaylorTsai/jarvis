@@ -20,6 +20,7 @@ export const AGENT_LABEL = 'com.jarvis.assistant';
 const xml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 // log：他的紀錄寫到哪個檔案（由系統啟動時沒有終端機可以看）
+// KeepAlive：當掉（不是正常結束）就由系統重新開起來，最快 30 秒一次；你自己按結束不會被叫回來。
 export function agentPlist(exe, dir, log) {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -32,6 +33,8 @@ export function agentPlist(exe, dir, log) {
     <string>${xml(dir)}</string>
   </array>
   <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>30</integer>
   <key>ProcessType</key><string>Interactive</string>
   <key>LimitLoadToSessionType</key><string>Aqua</string>
   <key>StandardOutPath</key><string>${xml(log)}</string>
