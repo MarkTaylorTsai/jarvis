@@ -17,7 +17,7 @@ import { speakable, SentenceSplitter, Tts } from '../tts.mjs';
 import { Line, chunks, isYes, signature as lineSignature, verify as verifyLine } from '../line.mjs';
 import { consentOf, takeTurn, waitingForSet } from '../line.mjs';
 import { hearVoice, prepareImage, sniffAudio, sniffImage, imageSize, splitPcm, ffmpegPcm, MediaError } from '../media.mjs';
-import { Stt, joinText } from '../stt.mjs';
+import { Stt, joinText, remoteTimeout, pieces } from '../stt.mjs';
 import { Peer, PeerOffline, pipeFetch, authHeader, checkAuth, loadPeerConfig, peerTaskNote, MAX_PER_HOUR } from '../peer.mjs';
 import { Brain } from '../brain.mjs';
 import { Voiceprint, calibrate, scoreAgainst } from '../voice.mjs';
@@ -750,12 +750,50 @@ await (async () => {
   stt.viaLocal = async (p) => { seen.push(p.length); return '第' + seen.length + '段'; };
   const short = await stt.transcribe(new Int16Array(28 * 16000));
   assert.deepEqual(seen, [28 * 16000]);                    // 一般長度：跟以前一樣整段送
+  {
+    const v = new Int16Array(26 * 16000).fill(2000); v.fill(0, 24.6 * 16000, 24.9 * 16000);   // 在快 25 秒的停頓切開，尾巴只剩一秒：併回前一段
+    const ps = pieces(v, 25 * 16000);
+    assert.equal(ps.length, 1); assert.equal(ps[0].length, v.length);
+    const q = new Int16Array(40 * 16000); q.fill(2000, 0, 20 * 16000);   // 後半完全沒聲音：不送去辨識
+    assert.ok(pieces(q, 12 * 16000).every((p) => p.some((x) => x >= 150)));
+    assert.equal(pieces(new Int16Array(40 * 16000), 12 * 16000).length, 1);
+  }
+  // 遠端：切成 12 秒以內、幾段一起送、順序不亂；逾時一段只有那一段改本機，連續三段才停用遠端
+  {
+    const logs = [];
+    const rs = new Stt({ remoteAsr: { enabled: true }, terms: [] }, (s) => logs.push(s));
+    rs.remoteReady = true;
+    const voice = new Int16Array(50 * 16000);
+    for (let i = 0; i < voice.length; i++) voice[i] = (i % 400) * 20;
+    const sent = []; let busy = 0, most = 0, fail = () => false;
+    rs.viaRemote = async (p) => {
+      const n = sent.push(p.length); busy++; most = Math.max(most, busy);
+      await new Promise((r) => setTimeout(r, n === 1 ? 30 : 5)); busy--;
+      if (fail(n)) throw Object.assign(new Error('timeout'), { name: 'TimeoutError' });
+      return '遠' + n;
+    };
+    rs.viaLocal = async () => '本';
+    const a = await rs.transcribe(voice);
+    assert.ok(sent.length >= 4 && sent.every((n) => n <= 14 * 16000)); assert.equal(sent.reduce((x, y) => x + y, 0), voice.length);
+    assert.ok(most > 1 && most <= 3);
+    assert.equal(a.text.replace(/ /g, ''), sent.map((_, i) => '遠' + (i + 1)).join('')); assert.equal(a.engine, 'remote');   // 第一段最慢回來也排在最前面
+    sent.length = 0;
+    assert.equal((await rs.transcribe(new Int16Array(14 * 16000))).text, '遠1');       // 十幾秒整段送
+    sent.length = 0; fail = (n) => n === 2;
+    const b = await rs.transcribe(voice);
+    assert.equal(b.engine, 'local'); assert.equal((b.text.match(/本/g) || []).length, 1); assert.equal(rs.remoteReady, true);
+    assert.ok(logs.some((s) => /這一段改用本機/.test(s)));
+    sent.length = 0; fail = () => true;
+    const c = await rs.transcribe(voice);
+    assert.equal(rs.remoteReady, false); assert.ok(!/遠/.test(c.text)); assert.ok(sent.length <= 5);   // 連續逾時：停用遠端，剩下的不再送
+    assert.ok(remoteTimeout(12 * 16000) >= 20000 && remoteTimeout(2 * 16000) >= 12000);
+  }
   assert.equal(short.text, '第1段'); assert.equal(short.engine, 'local');
   seen.length = 0;
   const long = new Int16Array(180 * 16000);
   for (let i = 0; i < long.length; i++) long[i] = (i % 400) * 20;
   const r = await stt.transcribe(long);
-  assert.ok(seen.length >= 8 && seen.every((n) => n <= 25 * 16000));
+  assert.ok(seen.length >= 7 && seen.every((n) => n <= 27 * 16000));
   assert.equal(seen.reduce((a, b) => a + b, 0), long.length);   // 一個取樣都沒漏
   assert.equal(r.text, seen.map((_, i) => '第' + (i + 1) + '段').join(''));
   // 遠端中途壞掉：剩下的段落改用本機，前面辨識好的不丟
@@ -763,8 +801,9 @@ await (async () => {
   let remote = 0;
   stt.viaRemote = async () => { if (++remote > 2) throw new Error('斷了'); return '遠端'; };
   const mixed = await stt.transcribe(long);
-  assert.equal(remote, 3); assert.equal(seen.length, mixed.text.split('第').length - 1);
-  assert.ok(mixed.text.startsWith('遠端遠端第1段')); assert.equal(mixed.engine, 'local');
+  assert.ok(remote >= 4 && remote <= 8); assert.equal(stt.remoteReady, false);   // 壞掉那段先重送一次，還是不行才停用遠端
+  assert.equal(seen.length, mixed.text.split('第').length - 1); assert.ok(seen.length >= 10);
+  assert.ok(mixed.text.startsWith('遠端遠端第')); assert.equal(mixed.engine, 'local');
   passed++; console.log('通過  長錄音：切段辨識、接回一整句、遠端中途壞掉改本機');
 })();
 

@@ -8,6 +8,25 @@ import { splitPcm } from './media.mjs';
 const toTW = OpenCC.Converter({ from: 'cn', to: 'tw' });
 const SR = 16000;
 const ONCE = 29 * SR;          // 模型一次吃得下的長度（Whisper 一次 30 秒）
+// 遠端伺服器辨識長段又慢又不穩（實測 20 幾秒的一段要 9 到 25 秒以上），所以送遠端的切短一點、幾段一起送。
+const REMOTE_ONCE = 12 * SR;   // 送遠端的每段最長
+const REMOTE_WHOLE = 15 * SR;  // 不超過這麼長就整段送，不切
+const REMOTE_AT_ONCE = 3;      // 同時送幾段
+const SLOW_LIMIT = 3;          // 連續幾段逾時才當作遠端不能用
+export const remoteTimeout = (samples) => Math.round(Math.max(12000, 6000 + (samples / SR) * 1500));   // 錄音越長等越久
+
+// 長錄音切成幾段：最後一段太短（不到兩秒）就併回前一段，沒聲音的段丟掉（Whisper 對空白和很短的尾巴會自己編句子）。
+export function pieces(pcm, max) {
+  const parts = splitPcm(pcm, max);
+  if (parts.length > 1 && parts[parts.length - 1].length < 2 * SR) {
+    const tail = parts.pop(), prev = parts.pop(), both = new Int16Array(prev.length + tail.length);
+    both.set(prev); both.set(tail, prev.length);
+    parts.push(both);
+  }
+  const loud = (p) => { for (let i = 0; i < p.length; i++) if (Math.abs(p[i]) >= 150) return true; return false; };
+  const kept = parts.filter(loud);
+  return kept.length ? kept : parts.slice(0, 1);
+}
 
 // 把幾段辨識結果接起來：中文跟中文之間不加空白，其他情況加一個。
 export function joinText(parts) {
@@ -46,6 +65,8 @@ export class Stt {
     this.tunnel = null;
     this.remoteReady = false;
     this.local = null;
+    this.localQ = Promise.resolve();
+    this.slow = 0;
     this.timer = null;
   }
 
@@ -76,7 +97,11 @@ export class Stt {
           '-L', `127.0.0.1:${Number(d.localPort)}:127.0.0.1:${Number(d.remotePort)}`, '--', d.host], { stdio: 'ignore', windowsHide: true });
         this.tunnel = t;
         t.once('error', () => { if (this.tunnel === t) { this.tunnel = null; this.remoteReady = false; } });
-        t.once('exit', () => { if (this.tunnel === t) { this.tunnel = null; this.remoteReady = false; } });
+        t.once('exit', () => {
+          if (this.tunnel !== t) return;
+          this.tunnel = null;
+          if (this.remoteReady) { this.remoteReady = false; this.log('連到遠端伺服器的 ssh 斷了，改用本機'); this.onEngine?.('local'); }
+        });
       }
       for (let i = 0; i < 10 && !(await portOpen(d.localPort)); i++) await new Promise((r) => setTimeout(r, 300));
       const r = await fetch(`http://127.0.0.1:${d.localPort}/health`, { signal: AbortSignal.timeout(4000) });
@@ -116,7 +141,7 @@ export class Stt {
       ],
     };
     const r = await fetch(`http://127.0.0.1:${d.localPort}/v1/chat/completions`, {
-      method: 'POST', signal: AbortSignal.timeout(Math.round(Math.max(10000, 5000 + (pcm16.length / SR) * 800))),   // 錄音越長等越久
+      method: 'POST', signal: AbortSignal.timeout(remoteTimeout(pcm16.length)),
       headers: { 'Content-Type': 'application/json', ...(this.token ? { Authorization: 'Bearer ' + this.token } : {}) },
       body: JSON.stringify(body),
     });
@@ -144,8 +169,10 @@ export class Stt {
     const asr = await this.loadLocal();
     const f32 = new Float32Array(pcm16.length);
     for (let i = 0; i < pcm16.length; i++) f32[i] = pcm16[i] / 32768;
-    const out = await asr(f32, { language: 'chinese', task: 'transcribe' });
-    return (out.text || '').trim();
+    // 同一個模型一次只跑一段：幾段同時退回本機時排隊。
+    const run = this.localQ.then(() => asr(f32, { language: 'chinese', task: 'transcribe' }));
+    this.localQ = run.catch(() => {});
+    return ((await run).text || '').trim();
   }
 
   // 一段（不超過模型一次吃得下的長度）：遠端優先，失敗改本機。
@@ -153,11 +180,20 @@ export class Stt {
     let text, engine = 'remote';
     if (this.remoteReady) {
       try {
-        text = await this.viaRemote(pcm16);
+        try { text = await this.viaRemote(pcm16); } catch (e) {
+          if (e.name === 'TimeoutError' || !this.remoteReady) throw e;
+          await new Promise((r) => setTimeout(r, 400));          // 連線閃一下（熱點掉封包）：馬上再送一次
+          text = await this.viaRemote(pcm16);
+        }
+        this.slow = 0;
       } catch (e) {
-        this.log('遠端辨識失敗，改用本機：' + e.message);
-        this.remoteReady = false;
-        this.onEngine?.('local');
+        // 只是這一段太久沒回來：這段改用本機，遠端照用；連續好幾段都這樣，或是根本連不上，才整個改用本機（每分鐘再試連一次）。
+        if (e.name === 'TimeoutError' && ++this.slow < SLOW_LIMIT) this.log('遠端這一段太久沒回來，這一段改用本機');
+        else if (this.remoteReady) {
+          this.log('遠端辨識失敗，改用本機：' + e.message);
+          this.remoteReady = false; this.slow = 0;
+          this.onEngine?.('local');
+        }
       }
     }
     if (text === undefined) { engine = 'local'; text = await this.viaLocal(pcm16); }
@@ -168,14 +204,21 @@ export class Stt {
   // 回傳 { text, engine, ms }，text 一律是台灣繁體。
   async transcribe(pcm16) {
     const t0 = Date.now();
-    const parts = pcm16.length > ONCE ? splitPcm(pcm16).filter((p) => p.length >= SR / 5) : [pcm16];
-    const texts = [];
-    let engine = 'remote';
-    for (const p of parts) {
-      const r = await this.one(p);
-      texts.push(r.text);
-      if (r.engine === 'local') engine = 'local';
-    }
+    const remote = this.remoteReady;
+    const parts = remote
+      ? (pcm16.length > REMOTE_WHOLE ? pieces(pcm16, REMOTE_ONCE) : [pcm16])
+      : (pcm16.length > ONCE ? pieces(pcm16, 25 * SR) : [pcm16]);
+    const texts = new Array(parts.length);
+    let engine = 'remote', next = 0;
+    const worker = async () => {
+      while (next < parts.length) {
+        const i = next++;
+        const r = await this.one(parts[i]);
+        texts[i] = r.text;
+        if (r.engine === 'local') engine = 'local';
+      }
+    };
+    await Promise.all(Array.from({ length: remote ? Math.min(REMOTE_AT_ONCE, parts.length) : 1 }, worker));
     return { text: toTW(joinText(texts)), engine, ms: Date.now() - t0 };
   }
 }
