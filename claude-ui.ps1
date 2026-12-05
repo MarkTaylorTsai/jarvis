@@ -1,5 +1,5 @@
 ﻿# 操作 Claude 桌面版：列出左側的對話、切到某個對話送一則訊息，做完把原本的對話和視窗切回來。
-# 用 Windows 的 UI Automation 找按鈕和輸入框，不移動滑鼠；只有打字和按 Enter 會送出鍵盤輸入。
+# 用 Windows 的 UI Automation 找按鈕和輸入框，不移動滑鼠；訊息用剪貼簿貼上（貼完放回原本的剪貼簿），再按 Enter。
 # 用法：claude-ui.ps1 list
 #       claude-ui.ps1 idle
 #       claude-ui.ps1 send <標題 base64(UTF-8)> <訊息 base64(UTF-8)>
@@ -116,14 +116,59 @@ $origFg = [JUi]::GetForegroundWindow()
 $wasMin = [JUi]::IsIconic($hwnd)
 $p0 = New-Object JUi+POINT; [void][JUi]::GetCursorPos([ref]$p0)
 $script:ourInputAt = [JUi]::LastInput()      # 這之後的輸入，不是我們送的就是使用者
+$script:opened = $false                       # 已經切到那個對話了
+$script:typed = $false                        # 輸入框裡已經有我們貼上的字
+$prompt = $null
 $stage = 'start'
 function Touched {
   $p = New-Object JUi+POINT; [void][JUi]::GetCursorPos([ref]$p)
   if ([Math]::Abs($p.X - $p0.X) + [Math]::Abs($p.Y - $p0.Y) -gt 3) { return $true }
-  return ([JUi]::LastInput() - $script:ourInputAt) -gt 250 -and ([JUi]::LastInput() -ne $script:ourInputAt)
+  $li = [JUi]::LastInput()
+  return $li -ne $script:ourInputAt -and ($li - $script:ourInputAt) -gt 250
 }
 function Mark-Ours { $script:ourInputAt = [JUi]::LastInput() }
-function Stop-User { Out-Json @{ ok = $false; user = $true; stage = $stage; error = '使用者自己動了滑鼠或鍵盤，已經停手' } }
+function Press($vk) { [JUi]::Key($vk, 0, 0); [JUi]::Key($vk, 0, 2) }
+function Combo($mod, $vk) { [JUi]::Key($mod, 0, 0); [JUi]::Key($vk, 0, 0); [JUi]::Key($vk, 0, 2); [JUi]::Key($mod, 0, 2) }
+
+# 用剪貼簿貼上（中文輸入法開著時，直接模擬打字會亂序），貼完把使用者原本的剪貼簿放回去。
+Add-Type -AssemblyName System.Windows.Forms
+function Paste-Text($t) {
+  $old = $null; try { $old = [Windows.Forms.Clipboard]::GetDataObject() } catch {}
+  $saved = New-Object Windows.Forms.DataObject; $had = $false
+  if ($old) { foreach ($f in $old.GetFormats($false)) { try { $d = $old.GetData($f); if ($null -ne $d) { $saved.SetData($f, $d); $had = $true } } catch {} } }
+  [Windows.Forms.Clipboard]::SetText($t)
+  Combo 0x11 0x56
+  Mark-Ours
+  Start-Sleep -Milliseconds 500
+  try { if ($had) { [Windows.Forms.Clipboard]::SetDataObject($saved, $true) } else { [Windows.Forms.Clipboard]::Clear() } } catch {}
+}
+
+# 切回原本的對話、原本的模式、原本的視窗。
+function Restore-View {
+  $ok = $true
+  if ($script:opened -and $origTitle -and $origTitle -ne $title) {
+    $o = Match-Link (Get-Links) $origTitle
+    if ($o) { $o.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep -Milliseconds 600 } else { $ok = $false }
+  }
+  if ($switchedMode) {
+    $r = Find-All ([System.Windows.Automation.ControlType]::RadioButton) | Where-Object { $_.Current.Name -eq 'Claude' } | Select-Object -First 1
+    if ($r) { try { $r.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select() } catch { $ok = $false } }
+  }
+  if ($wasMin) { [void][JUi]::ShowWindow($hwnd, 6) }
+  elseif ($origFg -ne $hwnd -and [JUi]::IsWindow($origFg)) { if (-not [JUi]::Front($origFg)) { $ok = $false } }
+  return $ok
+}
+
+# 結束：使用者回來了就什麼都不碰、馬上停；其他情況把我們貼的字清掉（沒送出的話），再切回原狀。
+function Finish($o) {
+  if ($o.user) { $o.ok = $false; $o.stage = $stage; if (-not $o.error) { $o.error = '使用者自己動了滑鼠或鍵盤，已經停手' }; Out-Json $o }
+  if (-not $o.sent -and $script:typed -and $prompt) {
+    try { $prompt.SetFocus(); Start-Sleep -Milliseconds 150; Combo 0x11 0x41; Start-Sleep -Milliseconds 100; Press 0x2E; Mark-Ours; Start-Sleep -Milliseconds 200 } catch {}
+    $o.cleared = -not (Value-Of $prompt).Trim()
+  }
+  $o.restored = Restore-View
+  Out-Json $o
+}
 
 $links = Get-Links
 $origPage = Page-Title
@@ -135,60 +180,44 @@ if (-not $link) {
   $links = Get-Links
   $link = Match-Link $links $title
 }
-if (-not $link) { Out-Json @{ ok = $false; error = '左側清單找不到這個對話'; page = $origPage } }
-if ($link.Current.Name -match ' Running( |$)') { Out-Json @{ ok = $false; running = $true; error = '這個對話正在跑，不送' } }
-if ($link.Current.Name -match 'Remote Control') { Out-Json @{ ok = $false; error = '這是另一台電腦的對話，不送' } }
-if (Touched) { Stop-User }
+if (-not $link) { Finish @{ ok = $false; error = '左側清單找不到這個對話'; page = $origPage } }
+if ($link.Current.Name -match ' Running( |$)') { Finish @{ ok = $false; running = $true; error = '這個對話正在跑，不送' } }
+if ($link.Current.Name -match 'Remote Control') { Finish @{ ok = $false; error = '這是另一台電腦的對話，不送' } }
+if (Touched) { Finish @{ user = $true } }
 
 # ── 切到那個對話 ──
 $stage = 'open'
 $link.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+$script:opened = $true
 $ok = $false
 for ($i = 0; $i -lt 20; $i++) { Start-Sleep -Milliseconds 300; if ((Page-Title).StartsWith($title)) { $ok = $true; break } }
-if (-not $ok) { Out-Json @{ ok = $false; error = '切不到這個對話'; page = (Page-Title) } }
+if (-not $ok) { Finish @{ ok = $false; error = '切不到這個對話'; page = (Page-Title) } }
 Start-Sleep -Milliseconds 500
 $prompt = Get-Prompt
-if (-not $prompt) { Out-Json @{ ok = $false; error = '找不到輸入框' } }
-$draft = Value-Of $prompt
-if ($draft.Trim()) {
-  # 輸入框裡有使用者沒送出的草稿：不動它，切回原本的對話
-  if ($origTitle -and $origTitle -ne $title) { $o = Match-Link (Get-Links) $origTitle; if ($o) { $o.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } }
-  Out-Json @{ ok = $false; draft = $true; error = '輸入框裡有還沒送出的草稿，不送' }
-}
-if (Touched) { Stop-User }
+if (-not $prompt) { Finish @{ ok = $false; error = '找不到輸入框' } }
+if ((Value-Of $prompt).Trim()) { Finish @{ ok = $false; draft = $true; error = '輸入框裡有還沒送出的草稿，不送' } }
+if (Touched) { Finish @{ user = $true } }
 
-# ── 打字、送出（要把視窗叫到前面，鍵盤輸入才會進去）──
+# ── 貼上、送出（要把視窗叫到前面，鍵盤輸入才會進去）──
 $stage = 'type'
-if (-not [JUi]::Front($hwnd)) { Start-Sleep -Milliseconds 300; if (-not [JUi]::Front($hwnd)) { Out-Json @{ ok = $false; error = '沒辦法把 Claude 視窗叫到前面' } } }
+if (-not [JUi]::Front($hwnd)) { Start-Sleep -Milliseconds 300; if (-not [JUi]::Front($hwnd)) { Finish @{ ok = $false; error = '沒辦法把 Claude 視窗叫到前面' } } }
 Mark-Ours
 $prompt.SetFocus()
 Start-Sleep -Milliseconds 300
-if (Touched) { Stop-User }
-[JUi]::TypeText($text)
-Mark-Ours
-Start-Sleep -Milliseconds 400
-$typed = Value-Of $prompt
-$probe = $text.Substring(0, [Math]::Min(12, $text.Length))
-if (-not $typed.Contains($probe)) { Out-Json @{ ok = $false; error = '打進去的字不對，沒有送出'; typed = $typed.Substring(0, [Math]::Min(80, $typed.Length)) } }
-if (Touched) { Stop-User }
+if (Touched) { Finish @{ user = $true } }
+$script:typed = $true
+Paste-Text $text
+$typed = (Value-Of $prompt).Trim()
+if ($typed -ne $text.Trim()) { Finish @{ ok = $false; error = '貼進去的字跟要送的不一樣，沒有送出'; typed = $typed.Substring(0, [Math]::Min(80, $typed.Length)) } }
+if (Touched) { Finish @{ user = $true } }
 $stage = 'send'
-[JUi]::Key(0x0D, 0, 0); [JUi]::Key(0x0D, 0, 2)
+Press 0x0D
 Mark-Ours
-Start-Sleep -Milliseconds 1500
-$sent = -not (Value-Of $prompt).Contains($probe)
+$sent = $false
+for ($i = 0; $i -lt 10 -and -not $sent; $i++) { Start-Sleep -Milliseconds 300; $sent = -not (Value-Of $prompt).Trim() }
+$script:typed = -not $sent
 
-# ── 還原：切回原本的對話、原本的視窗 ──
+# ── 還原 ──
 $stage = 'restore'
 if (Touched) { Out-Json @{ ok = $sent; sent = $sent; user = $true; restored = $false } }
-$restored = $true
-if ($origTitle -and $origTitle -ne $title) {
-  $o = Match-Link (Get-Links) $origTitle
-  if ($o) { $o.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep -Milliseconds 600 } else { $restored = $false }
-}
-if ($switchedMode) {
-  $r = Find-All ([System.Windows.Automation.ControlType]::RadioButton) | Where-Object { $_.Current.Name -eq 'Claude' } | Select-Object -First 1
-  if ($r) { try { $r.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select() } catch { $restored = $false } }
-}
-if ($wasMin) { [void][JUi]::ShowWindow($hwnd, 6) }
-elseif ($origFg -ne $hwnd -and [JUi]::IsWindow($origFg)) { if (-not [JUi]::Front($origFg)) { $restored = $false } }
-Out-Json @{ ok = $sent; sent = $sent; restored = $restored; error = $(if ($sent) { '' } else { '按了 Enter 但訊息好像沒送出去' }) }
+Finish @{ ok = $sent; sent = $sent; error = $(if ($sent) { '' } else { '按了 Enter 但訊息好像沒送出去' }) }

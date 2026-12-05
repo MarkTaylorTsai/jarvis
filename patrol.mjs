@@ -369,7 +369,7 @@ export class Patrol extends EventEmitter {
       if (Math.abs(now.mtimeMs - p.mtimeMs) > 1000) return { ok: false, skip: true, error: '判斷之後對話又有新動靜，這次不送' };
     } catch {}
     const r = await this.ui(['send', b64(p.s.title), b64(p.v.message)]);
-    if (r.user) return { ok: false, user: true, error: r.error || '使用者回來了' };
+    if (r.user && !r.sent) return { ok: false, user: true, error: r.error || '使用者回來了' };
     if (r.running) return { ok: false, skip: true, error: '它又開始跑了，不送' };
     if (r.draft) return { ok: false, skip: true, error: '輸入框裡有使用者還沒送出的草稿，不送' };
     if (!r.ok) return { ok: false, error: r.error || '送不出去' };
