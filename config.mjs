@@ -17,7 +17,18 @@ export const DEFAULTS = {
     '- 幽默不能犧牲正確：結果、數字、失敗和風險照實講，不要為了好笑而誇大或亂編。',
   ].join('\n'),
   hotkey: 'Control+Alt+J',           // 按一下開始聽；Jarvis 說話或做事時按一下會打斷他
-  model: 'claude-opus-5-5',           // 大腦用的模型（走 Claude 訂閱用量）
+  model: 'claude-opus-5-5',           // 大腦用的 Claude 模型（走 Claude 訂閱用量）
+  // 大腦用哪一家（說明見 docs/模型供應商.md）：'claude' = 上面的 Claude 訂閱（預設）；
+  // 也可以是 'gemini'、'openai'、'deepseek'、'qwen'、'kimi'、'glm'、'openrouter'、'ollama' …（完整清單在 providers.mjs）。
+  // 金鑰不要寫在這裡，填在同一個資料夾的 keys.json（系統匣 → 大腦模型 → 填 API 金鑰）。
+  provider: 'claude',
+  providerModel: '',                  // 那一家用哪個模型，留空 = 那一家的預設模型
+  // 備援：主要的模型這一句還沒開口就失敗（斷線、額度用完、登入過期）時，依序改用這些，例如
+  // [{ "provider": "gemini", "model": "gemini-3.8-flash" }, { "provider": "claude" }]
+  fallbacks: [],
+  // 各家的額外設定，例如 { "custom": { "baseURL": "https://…/v1", "model": "…", "vision": true }, "ollama": { "model": "qwen3-vl:8b" } }
+  providers: {},
+  historyMessages: 80,                // 其他家模型：對話紀錄最多留幾則（Claude 自己管）
   autoStart: false,                   // 設成 true：登入 Windows 後自動啟動
   hudScale: 1,                        // 視窗連內容一起縮放，0.25 到 2（0.5 = 一半大小）
   hudMode: 'full',                    // 'full'：完整面板；'orb'：只顯示圓圈
@@ -84,5 +95,6 @@ export function loadConfig(userDataDir) {
   } catch (e) {
     if (e.code !== 'ENOENT') console.error('config.json 讀不懂，改用預設值：', e.message);
   }
-  return { ...DEFAULTS, ...user, remoteAsr: { ...DEFAULTS.remoteAsr, ...(user.remoteAsr || {}) }, line: { ...DEFAULTS.line, ...(user.line || {}) }, file };
+  return { ...DEFAULTS, ...user, remoteAsr: { ...DEFAULTS.remoteAsr, ...(user.remoteAsr || {}) }, line: { ...DEFAULTS.line, ...(user.line || {}) },
+    providers: user.providers && typeof user.providers === 'object' ? user.providers : {}, fallbacks: Array.isArray(user.fallbacks) ? user.fallbacks : [], file };
 }
