@@ -2,7 +2,7 @@
 // 有設備援模型時用 FallbackBrain 包起來：主要的這一輪什麼都還沒說就失敗（斷線、額度用完、金鑰失效、登入過期），自動換下一個重做同一句。
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
-import { Brain, claudeEnv } from './brain.mjs';
+import { Brain, claudeEnv, addNote } from './brain.mjs';
 import { ApiBrain } from './api-brain.mjs';
 import { brainChain, loadKeys } from './providers.mjs';
 
@@ -75,7 +75,7 @@ export class FallbackBrain extends EventEmitter {
 
   start() { this.member(0); }
 
-  note(text) { this.notes.push(text); }
+  note(text, tag) { addNote(this.notes, text, tag); }
 
   send(text, opts = {}) {
     this.queue.push({ text, opts, notes: this.notes.splice(0) });
@@ -94,7 +94,7 @@ export class FallbackBrain extends EventEmitter {
     let m;
     try { m = this.member(idx); }
     catch (e) { this.finished(idx, { ok: false, error: e.message, crashed: true }); return; }
-    for (const n of item.notes) m.note(n);
+    for (const n of item.notes) m.note(n?.text ?? n, n?.tag);
     if (why) m.note(why);
     m.send(item.text, item.opts);
   }

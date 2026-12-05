@@ -1611,7 +1611,10 @@ function startPatrol() {
   patrol.on('report', (r) => {
     const sent = r.sends.filter((s) => s.ok).length;
     log(`專案巡檢：看了 ${r.rows.length} 個對話，送了 ${sent} 則，${r.asks.length} 件要使用者決定${r.errors.length ? '，問題：' + r.errors.join('；') : ''}`);
-    if (sent || r.asks.length) brain?.note(`你剛才在背景（沒有出聲）做了一次專案巡檢：替使用者催了 ${sent} 個 Claude 對話繼續做${r.asks.length ? '，有 ' + r.asks.length + ' 件要他決定（' + r.asks.map((a) => a.title).join('、') + '），已經用 LINE 通知他' : ''}。紀錄在 ${patrol.logDir}`);
+    // 只有這次真的有新東西（催了對話、或新通知了要他決定的事）才告訴大腦；
+    // 同一則提示用同一個標籤，還沒被讀到之前新的會蓋掉舊的，不會一次塞一堆一樣的。
+    const fresh = r.notified || [];
+    if (sent || fresh.length) brain?.note(`你剛才在背景（沒有出聲）做了一次專案巡檢：${sent ? `替使用者催了 ${sent} 個 Claude 對話繼續做` : ''}${sent && fresh.length ? '；' : ''}${fresh.length ? '有 ' + fresh.length + ' 件新的要他決定（' + fresh.map((a) => a.title).join('、') + '），已經通知他' : ''}。紀錄在 ${patrol.logDir}`, 'patrol');
   });
   patrol.start();
   const c = patrolConfig(cfg);

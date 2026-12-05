@@ -4,7 +4,7 @@
 import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import { z } from 'zod';
-import { Brain, persona, workerPersona, gateTool, claudeEnv, turnStamp } from './brain.mjs';
+import { Brain, persona, workerPersona, gateTool, claudeEnv, turnStamp, addNote } from './brain.mjs';
 import { builtinTools } from './builtin.mjs';
 import { chatCompletion, toJsonSchema, parseArgs, ApiError } from './llm.mjs';
 
@@ -63,7 +63,7 @@ export class ApiBrain extends EventEmitter {
     return where + '\n' + p;
   }
 
-  note(text) { this.notes.push(String(text).replace(/[\[\]\r\n]/g, ' ').slice(0, 200)); }
+  note(text, tag) { addNote(this.notes, String(text).replace(/[\[\]\r\n]/g, ' ').slice(0, 200), tag); }
 
   send(text, opts = {}) {
     this.busy = true;
