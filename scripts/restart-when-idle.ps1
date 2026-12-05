@@ -47,7 +47,7 @@ function Test-Ready {
 }
 
 if ($Check) {
-  $m = Get-JarvisMain; $w = Get-Workers $m
+  $m = @(Get-JarvisMain); $w = @(Get-Workers $m)
   "Jarvis 程序：$(@($m | ForEach-Object { $_.ProcessId }) -join ', ')；進行中的背景工作：$($w.Count) 件（$(@($w | ForEach-Object { $_.ProcessId }) -join ', ')）"
   exit 0
 }
@@ -57,8 +57,8 @@ $idleSince = $null
 $lastCount = -1
 while ($true) {
   if ((Get-Date) -gt $deadline) { Write-Step "等了 $MaxHours 小時還有背景工作在跑，這次不重開。"; Remove-Self; exit 0 }
-  $mains = Get-JarvisMain
-  $workers = Get-Workers $mains
+  $mains = @(Get-JarvisMain)
+  $workers = @(Get-Workers $mains)
   if ($workers.Count -ne $lastCount) { Write-Step "Jarvis 程序 $($mains.Count) 個，進行中的背景工作 $($workers.Count) 件"; $lastCount = $workers.Count }
   if ($workers.Count -gt 0) { $idleSince = $null; Start-Sleep 60; continue }
   if (-not $idleSince) { $idleSince = Get-Date }
@@ -66,7 +66,7 @@ while ($true) {
   if (Test-Path $liveLog) { $quiet = ((Get-Date) - (Get-Item $liveLog).LastWriteTime).TotalSeconds -ge $QuietSeconds }
   if (((Get-Date) - $idleSince).TotalSeconds -lt $IdleSeconds -or -not $quiet) { Start-Sleep 60; continue }
   Start-Sleep 5
-  if ((Get-Workers (Get-JarvisMain)).Count) { Write-Step '最後一刻又有背景工作開始了，繼續等'; $idleSince = $null; continue }
+  if (@(Get-Workers @(Get-JarvisMain)).Count) { Write-Step '最後一刻又有背景工作開始了，繼續等'; $idleSince = $null; continue }
   break
 }
 
@@ -75,7 +75,7 @@ $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 if (Test-Path $liveLog) {
   try { $fs = [IO.File]::Open($liveLog, 'Open', 'Read', 'ReadWrite'); $out = [IO.File]::Create((Join-Path $logDir "jarvis-before-restart-$stamp.log")); $fs.CopyTo($out); $out.Close(); $fs.Close() } catch { Write-Step "備份舊紀錄失敗：$($_.Exception.Message)" }
 }
-$mains = Get-JarvisMain
+$mains = @(Get-JarvisMain)
 foreach ($p in $mains) {
   $kids = @(Get-CimInstance Win32_Process | Where-Object { $_.ParentProcessId -eq $p.ProcessId -and ($_.Name -eq 'cloudflared.exe' -or $_.Name -eq 'claude.exe') })
   Write-Step "關閉 Jarvis $($p.ProcessId)（連同底下 $($kids.Count) 個 cloudflared/claude）"
@@ -85,9 +85,9 @@ foreach ($p in $mains) {
 Start-Sleep 5
 $ok = $false
 for ($i = 1; $i -le 2 -and -not $ok; $i++) {
-  Start-Jarvis
-  for ($w = 0; $w -lt 18 -and -not $ok; $w++) { Start-Sleep 5; $ok = (Get-JarvisMain).Count -gt 0 -and (Test-Ready) }
-  Write-Step "第 $i 次啟動：程序 $((Get-JarvisMain).Count) 個，就緒 $ok"
+  if (-not @(Get-JarvisMain).Count) { Start-Jarvis }   # 第一次起來了只是還沒就緒，就不再開第二個
+  for ($w = 0; $w -lt 18 -and -not $ok; $w++) { Start-Sleep 5; $ok = @(Get-JarvisMain).Count -gt 0 -and (Test-Ready) }
+  Write-Step "第 $i 次啟動：程序 $(@(Get-JarvisMain).Count) 個，就緒 $ok"
 }
 Start-Sleep 10
 $line = [bool](Get-NetTCPConnection -LocalPort 28790 -State Listen -ErrorAction SilentlyContinue)
