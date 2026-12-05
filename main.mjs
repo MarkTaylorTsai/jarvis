@@ -14,6 +14,7 @@ import { Memory } from './memory.mjs';
 import { Journal } from './journal.mjs';
 import { Planner } from './planner.mjs';
 import { readAnswer, isStandby } from './answer.mjs';
+import { looksUnfinished, endpointOptions } from './endpoint.mjs';
 import { Tasks, describeTask } from './tasks.mjs';
 import { Peer, loadPeerConfig, peerTaskNote } from './peer.mjs';
 import { Judge, isEcho, overheardPrompt, verdictText } from './judge.mjs';
@@ -181,14 +182,36 @@ function hush() {
 }
 
 // ── 聽 ────────────────────────────────────────────────────────────────
-// 一次最多聽幾秒（10 到 300）。中間停頓不到一秒都算同一段話。
+// 一次最多聽幾秒（10 到 300）。安靜滿 endSilenceSeconds（預設 2 秒）才算講完，像沒講完會再多等（endpoint.mjs、web/vad.js）。
 const listenMax = () => Math.min(300, Math.max(10, Number(cfg?.listenMaxSeconds) || 180));
 // skipStart：開頭先略過約四分之一秒（剛響過提示音、或 Jarvis 自己的話尾還在）。
 function listen(waitSeconds = 12, skipStart = false, mode = 'direct') {
   listenMode = confirm ? 'confirm' : mode;
   fromKey = false;
   setState('listening');
-  send('listen', waitSeconds, skipStart, listenMax());
+  endCache = null;
+  send('listen', waitSeconds, skipStart, listenMax(), endpointOptions(cfg));
+}
+
+// 安靜 2 秒後畫面端先送來目前錄到的：辨識一次，聽起來沒講完（語助詞、「然後」「因為」結尾）就叫畫面端再等一下。
+// 辨識好的文字留著，等一下整段送來時長度一樣就直接用，不用再辨識一次。
+let endCache = null;           // { samples, heard, at }
+ipcMain.on('end-check', async (_e, id, bytes) => {
+  if (state !== 'listening') return;
+  const pcm = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 1);
+  let heard;
+  try { heard = await stt.transcribe(pcm); } catch (e) { log('辨識失敗（檢查講完沒）', e.message); send('end-verdict', id, false); return; }
+  endCache = { samples: pcm.length, heard, at: Date.now() };
+  const more = looksUnfinished(heard.text);
+  if (more) log(`聽起來還沒講完（「${String(heard.text).slice(-12)}」）：再等一下`);
+  probe.emit('end-check', { text: heard.text, more });
+  send('end-verdict', id, more);
+});
+function transcribeHeard(pcm) {
+  const c = endCache;
+  endCache = null;
+  if (c && c.samples === pcm.length && Date.now() - c.at < 60000) return Promise.resolve(c.heard);
+  return stt.transcribe(pcm);
 }
 
 // 待命時畫面端會一直送聲音過來，在這裡判斷有沒有人喊「Hey Jarvis」。
@@ -247,8 +270,18 @@ ipcMain.on('barge-voice', async (_e, id, bytes) => {
   if (!v) return;
   log(`插話聲紋 ${v.score.toFixed(2)}（${v.ms}ms）→ ${{ me: '是你', other: '不是你', unsure: '不確定' }[v.who]}`);
   probe.emit('voice', { id, ...v });
+  if (id === tookOver && softHold && v.who === 'me') { softMine = true; return; }   // 已經先閉嘴在聽了：聲紋確認是你
   if (v.who === 'me' && bargeWanted()) (canSoft() ? softYield : yieldToUser)(id, v);
   else if (v.who === 'me' && sideWanted()) sideListen(id, v);
+});
+
+// 他正在說話（播放中）時有人連續講了約 0.4 秒、而且比他自己漏回麥克風的聲音大：不等聲紋，先閉嘴聽。
+// 手上的事不停；聽完由判斷員決定（回音 → 接著講；要改做法 → CUT_IN 真的停下來；不相干 → 接著講）。
+ipcMain.on('barge-start', (_e, id) => {
+  if (cfg.bargeOnSpeech === false || !bargeOn || state !== 'speaking' || id === tookOver) return;
+  if (!bargeWanted() || !canSoft()) return;
+  probe.emit('barge-start', id);
+  softYield(id, { who: 'speech', score: NaN });
 });
 
 // 你開口了：不管他在說話還是在做事，先全部停下來聽你說，聽完再決定（被打斷的事大腦會接著做）。
@@ -276,8 +309,10 @@ function yieldToUser(id, v) {
 // 你開口了，但先不停下他手上的事：只先閉嘴聽你說，還沒唸的話收著。聽完由判斷員決定：
 // 問進度這類 → 旁邊直接回答，事情照做；另一件事 → 記下來等一下做；要改他正在做的事 → 這時才真的打斷，交給大腦。
 const canSoft = () => cfg.sideChat !== false && !holding && !softHold;
+let softMine = false;          // 這次先閉嘴聽，是聲紋認出是你（true），還是只聽到有人開口（false，交給判斷員看是不是你）
 function softYield(id, v) {
-  log(`聽到你的聲音（聲紋 ${v.score.toFixed(2)}）：先聽你說，手上的事不停`);
+  softMine = v.who === 'me';
+  log(softMine ? `聽到你的聲音（聲紋 ${v.score.toFixed(2)}）：先聽你說，手上的事不停` : '說話中聽到有人開口：先閉嘴聽，手上的事不停');
   softHold = sayQueue.filter((q) => q.seq === speakSeq).map((q) => q.text);
   sayQueue = [];
   speakSeq++;
@@ -312,13 +347,20 @@ async function softUtterance(pcm) {
   const mine = () => !!hold && softHold === hold;     // 中途被快捷鍵之類的打斷了就不再處理
   setState('thinking', '辨識中');
   let heard;
-  try { heard = await stt.transcribe(pcm); } catch (e) { log('辨識失敗', e.message); if (mine()) resumeSoft(); return; }
+  try { heard = await transcribeHeard(pcm); } catch (e) { log('辨識失敗', e.message); if (mine()) resumeSoft(); return; }
   log(`聽到（${heard.engine} ${heard.ms}ms）：${heard.text}`);
   if (!mine()) return;
   const text = (heard.text || '').trim();
   if (!text) { resumeSoft(); return; }
+  if (!softMine && isEcho(text, recentSpoken())) {     // 其實是他自己從喇叭漏回來的聲音：接著講
+    log('插話：是自己的回音，接著講「' + text + '」');
+    probe.emit('echo', text);
+    resumeSoft();
+    return;
+  }
   send('caption', 'user', text);
-  const r = isStandby(text) ? { action: 'STOP' } : await judge.decideFull({ doing, saying: recentSpoken().slice(-160), lastUser, heard: text, status: statusText(), mine: true });
+  const saying = recentSpoken().slice(-160);
+  const r = isStandby(text) ? { action: 'STOP' } : await judge.decideFull({ doing, saying, lastUser, heard: text, status: statusText(), mine: softMine });
   log(`你說「${text}」→ ${r.action}${r.say ? '：' + r.say : ''}`);
   probe.emit('decision', { text, action: r.action, say: r.say || '' });
   if (!mine()) return;
@@ -328,6 +370,13 @@ async function softUtterance(pcm) {
     await cutOff();
     noteOverheard();
     brain.note('使用者剛才打斷了你，你原本在做的事已經停下來了，接著他說了下面這句');
+    ask(text);
+    return;
+  }
+  if (r.action === 'LATER' && turnDone) {   // 他手上沒事、只是在唸回答：不用等唸完，剩下的不唸了，直接處理你這句
+    softHold = null;
+    noteOverheard();
+    brain.note(`使用者剛才在你說話時開口（你正在說「${saying.slice(-80)}」），系統已經讓你停下來，還沒唸的部分不唸了。接著回應他下面這句`);
     ask(text);
     return;
   }
@@ -465,7 +514,7 @@ ipcMain.on('utterance', async (_e, bytes) => {
   setState('thinking', '辨識中');
   let heard;
   try {
-    heard = await stt.transcribe(pcm);
+    heard = await transcribeHeard(pcm);
   } catch (e) {
     log('辨識失敗', e.message);
     if (confirm) { settleConfirm(false); setState('thinking'); } else setState('idle', '語音辨識失敗');
@@ -1018,7 +1067,7 @@ app.whenReady().then(async () => {
     } catch (e) { wake = null; log('喚醒詞模型載入失敗（先執行 npm run setup 下載模型）：' + e.message); }
   }
   const pretty = (k) => k.replace(/Control/, 'Ctrl').toUpperCase();
-  const info = () => send('info', { model: cfg.model.replace(/^claude-/, '').replace('-', ' ').replace(/-/g, '.').toUpperCase(), hotkey: cfg.hotkey ? pretty(cfg.hotkey) : '', wake: !!wake, robot: !!cfg.robotEffect });
+  const info = () => send('info', { model: cfg.model.replace(/^claude-/, '').replace('-', ' ').replace(/-/g, '.').toUpperCase(), hotkey: cfg.hotkey ? pretty(cfg.hotkey) : '', wake: !!wake, robot: !!cfg.robotEffect, endpoint: endpointOptions(cfg) });
   win.webContents.isLoading() ? win.webContents.once('did-finish-load', info) : info();
   const engine = await stt.start();
   send('engine', engine);
@@ -1043,6 +1092,8 @@ app.whenReady().then(async () => {
         injectUtterance: (pcm) => ipcMain.emit('utterance', {}, new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength)),
         makeLine: (fetch) => { const l = new Line({ channelSecret: 's', channelAccessToken: 't', owners: ['me'], fetch, log, ...lineMedia() }); startLine(l); return l; },
         decodeVoice,
+        injectStart: (id) => ipcMain.emit('barge-start', {}, id),
+        injectEndCheck: (id, pcm) => ipcMain.emit('end-check', {}, id, new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength)),
         inject: (pcm) => ipcMain.emit('barge-utterance', {}, new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength)) });
     } catch (e) { log('測試出錯：' + e.stack); }
     try { fs.rmSync(testRoot, { recursive: true, force: true }); } catch {}

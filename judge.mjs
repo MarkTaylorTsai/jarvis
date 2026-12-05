@@ -18,6 +18,7 @@ SAY：<回答>：只有題目附了「目前的狀態」時才能用。使用者
 判斷原則：
 - 使用者有叫「Jarvis」或內容明顯在回應 Jarvis 正在說的話，就是在對他說。對 Jarvis 剛說的內容有反應（評論、驚訝、懷疑、抱怨、罵他笨、反問他）也是在對他說：要他改做法選 CUT_IN，其他選 LATER，不要選 IGNORE。
 - CUT_IN 只用在「跟 Jarvis 正在做的這件事直接相關」的糾正或改變。跟目前工作無關的話，就算句子裡有「你」、是問句，也不是 CUT_IN：有叫 Jarvis 或明顯在交代 Jarvis 做事的選 LATER，其他（例如問「你晚餐要吃什麼」「你明天有空嗎」這種人跟人之間的話）選 IGNORE。
+- Jarvis 正在說話時，使用者要他別講這個、換個講法、講短一點、改講別的（「不用介紹了，講重點就好」）→ CUT_IN，不要自己用 SAY 回答。SAY 只用來回答進度和「還在不在」。
 - 打斷的代價很高（正在做的事會停掉），寧可選 LATER，Jarvis 做完還是會看到這句話。
 - 拿不準是不是對 Jarvis 說的，選 IGNORE。拿不準要不要打斷，選 LATER。
 
@@ -112,7 +113,7 @@ export class Judge {
   decideFull(ctx) {
     const job = this.chain.then(() => this.ask(ctx)).then((r) => {
       const b = checkStop(r.action, ctx.heard);
-      if (b !== r.action) this.log(`插話判斷說要停，但「${ctx.heard}」裡沒有要他停的字，改成等一下再看`);
+      if (b !== r.action) this.log(r.action === 'SAY' ? `插話判斷想直接回答，但「${ctx.heard}」是要他改做法，改成打斷` : `插話判斷說要停，但「${ctx.heard}」裡沒有要他停的字，改成等一下再看`);
       return { ...r, action: b };
     });
     this.chain = job.catch(() => {});
@@ -141,7 +142,9 @@ ${status ? '目前的狀態：\n' + status + '\n' : ''}${mine ? '聲紋確認是
 // 停下來會把正在做的事丟掉，代價最高。小模型偶爾會把旁人的話判成要停，所以句子裡完全沒有
 // 要他停、安靜、算了這類字眼時，改成 LATER：不打斷，做完之後大腦還是會看到這句話。
 const STOP_WORDS = /停|別[說講吵唸念做了]|不[用要必]了?|安靜|閉嘴|算了|夠了|好了|先這樣|取消|暫停|噓|stop|shut|quiet|cancel|enough/i;
+const CHANGE_WORDS = /(不用|不要|別)再?(講|說|介紹|唸|念|解釋)|換個|[講說]短|[講說]重點|改[成講說用]/;
 export function checkStop(action, heard) {
+  if (action === 'SAY' && CHANGE_WORDS.test(String(heard || ''))) return 'CUT_IN';   // 「不用介紹了，改…」：不是問進度，是要他改做法
   return action === 'STOP' && !STOP_WORDS.test(String(heard || '')) ? 'LATER' : action;
 }
 

@@ -25,7 +25,11 @@ export const DEFAULTS = {
   wakeWord: true,                     // 待命時聽「Hey Jarvis」（在這台電腦上判斷，聲音不外送）
   wakeThreshold: 0.5,                 // 0 到 1，越高越不容易誤觸發、也越不容易叫醒
   followUpSeconds: 8,                 // 說完之後繼續聽你接話的秒數，0 = 不接續
-  listenMaxSeconds: 180,              // 一段話最多聽幾秒（10 到 300）。停頓不到一秒不會被切斷
+  endSilenceSeconds: 2,               // 安靜幾秒算你講完了（0.5 到 6）
+  endExtendSeconds: 1.8,              // 聽起來還沒講完（「嗯」「然後」「因為」結尾）就再多等幾秒（0.5 到 5）
+  endMaxExtends: 3,                   // 上面那種延長最多幾次（0 到 6），不會一直聽下去
+  bargeOnSpeech: true,                // 他在說話時你一開口（連續約 0.4 秒、比他自己漏進麥克風的聲音大）就先閉嘴聽你說，不等聲紋
+  listenMaxSeconds: 180,            // 一段話最多聽幾秒（10 到 300），到了就先送出去
   confirm: 'bypass',                  // 'bypass'：一律不問直接做；'ask'：刪除、推送、對外發送等動作先口頭問你
   // 定時觀察：每隔一段時間（你在電腦前、他在待命時）看一眼螢幕，用一句話記下你在做什麼（截圖不留），
   // 慢慢整理出你的工作習慣存進記憶；看到好時機會主動給你一個小驚喜。截圖會送到 Anthropic，所以預設關閉。

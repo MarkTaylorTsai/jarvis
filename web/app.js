@@ -61,23 +61,58 @@ function onAudio(f32) {
     if (chunks.length > 10) chunks.shift();        // 留一點開口前的聲音，字頭才不會被切掉
     if (loud) {
       speechMs += ms;
-      if (speechMs >= 120) { started = true; clearTimeout(waitTimer); }
+      if (speechMs >= 120) { started = true; clearTimeout(waitTimer); newEndpointer(speechMs, 0, chunks.length * ms); }
     } else speechMs = 0;
     return;
   }
   chunks.push(f32);
-  if (loud) { speechMs += ms; silenceMs = 0; } else silenceMs += ms;
-  if (silenceMs >= 900 || chunks.length * ms >= maxMs) finish();
+  const ev = ep.feed(ms, loud);
+  speechMs = ep.speechMs; silenceMs = ep.silenceMs;
+  if (ev === 'check') {                               // 靜音 2 秒：先送去辨識，看文字像不像講完了
+    checkLen = chunks.length;
+    window.jarvis.send('end-check', ++checkId, new Uint8Array(toPcm(chunks).buffer));
+  } else if (ev === 'finish') finish();
+  else if (ev === 'finish-trim') finish(checkLen);
 }
+
+// 講完了沒（web/vad.js）。設定檔 endSilenceSeconds / endExtendSeconds / endMaxExtends 由主程式傳過來。
+let endOpts = {}, ep = null, checkLen = 0, checkId = 0;
+function newEndpointer(speech = 0, silence = 0, total = 0) {
+  ep = new JarvisVad.Endpointer({ ...endOpts, maxMs });
+  ep.start(speech, silence, total);
+  checkLen = 0;
+}
+window.jarvis.on('end-verdict', (id, unfinished) => {
+  if (!listening || !started || !ep || id !== checkId) return;
+  if (ep.verdict(!!unfinished) === 'finish-trim') finish(checkLen);
+});
 
 // 他在處理或說話時也一直聽：門檻比平常高（他自己的聲音會從喇叭漏進來），
 // 聽到一段話就整段送出去，由主程式辨識、認出回音、交給判斷員。
 // 講了大約 1 秒就先送一小段出去比對聲紋（再短就分不太出來）：是使用者本人，主程式會馬上叫他閉嘴、改成聽你說（take-over）。
+// 他在說話（播放中）時另外用 gate 判斷：門檻跟著他自己的播放音量走（加上回音消除，他自己的聲音不會觸發），
+// 你連續講到約 0.4 秒就送 'barge-start'，主程式馬上叫他閉嘴聽你說，不用等聲紋（聲紋常把你認錯成別人）。
 let barge = false, bChunks = [], bSpeech = 0, bSilence = 0, bStarted = false, bId = 0, bSent = false;
-function bargeReset() { bChunks = []; bSpeech = 0; bSilence = 0; bStarted = false; bSent = false; bId++; }
+const gate = new JarvisVad.BargeGate();
+let outHold = 0;
+const outBuf = new Float32Array(128);
+function outRms() {
+  if (!analyser || !current) return 0;
+  analyser.getFloatTimeDomainData(outBuf);
+  let s = 0;
+  for (let i = 0; i < outBuf.length; i++) s += outBuf[i] * outBuf[i];
+  return Math.sqrt(s / outBuf.length);
+}
+function bargeReset() { bChunks = []; bSpeech = 0; bSilence = 0; bStarted = false; bSent = false; bId++; gate.reset(); }
 function bargeVad(f32, rms) {
   const ms = (f32.length / SR) * 1000;
-  const loud = rms > (state === 'speaking' ? Math.max(0.03, floor * 6) : Math.max(0.015, floor * 4));
+  let loud;
+  if (state === 'speaking') {
+    outHold = Math.max(outRms(), outHold * 0.85);   // 喇叭的聲音繞回麥克風會晚一點，保留一下最近的音量
+    const g = gate.feed(ms, rms, outHold, floor);
+    loud = g.loud;
+    if (g.start) window.jarvis.send('barge-start', bId);
+  } else loud = rms > Math.max(0.015, floor * 4);
   if (!loud && state !== 'speaking') floor = floor * 0.97 + rms * 0.03;
   bChunks.push(f32);
   if (!bStarted) {
@@ -98,6 +133,7 @@ function bargeVad(f32, rms) {
 window.jarvis.on('take-over', (id) => {
   if (!barge || id !== bId) return;
   chunks = bChunks; speechMs = bSpeech; silenceMs = bSilence; started = true; skipMs = 0;
+  newEndpointer(bSpeech, bSilence, (bChunks.reduce((a, c) => a + c.length, 0) / SR) * 1000);
   bChunks = [];
   listening = true;
   clearTimeout(waitTimer);
@@ -108,17 +144,20 @@ window.jarvis.on('barge', async (on) => {
   if (barge) { try { await micReady(); if (ctx.state === 'suspended') await ctx.resume(); } catch { barge = false; } }
 });
 
-function finish() {
+// upto：只送到第幾小段（上次送去檢查的那段，後面只是靜音；長度一樣主程式就直接用剛才辨識好的文字）
+function finish(upto) {
   listening = false;
   clearTimeout(waitTimer);
+  checkId++;
   if (speechMs < 250) { window.jarvis.send('silence'); return; }
-  const pcm = toPcm(chunks);
+  const pcm = toPcm(upto > 0 ? chunks.slice(0, upto) : chunks);
   chunks = [];
   window.jarvis.send('utterance', new Uint8Array(pcm.buffer));
 }
 
-window.jarvis.on('listen', async (waitSeconds, afterWake, maxSeconds) => {
+window.jarvis.on('listen', async (waitSeconds, afterWake, maxSeconds, endpoint) => {
   if (maxSeconds > 0) maxMs = maxSeconds * 1000;
+  if (endpoint) endOpts = endpoint;
   try {
     await micReady();
   } catch (e) {
@@ -259,6 +298,7 @@ window.jarvis.on('info', async (info) => {
   $('tag-model').textContent = info.model;
   $('tag-key').textContent = info.hotkey;
   wakeOn = !!info.wake;
+  if (info.endpoint) endOpts = info.endpoint;
   if (info.robot !== undefined) robot = !!info.robot;
   $('tag-wake').className = 'tag ' + (wakeOn ? 'on' : 'off');
   if (wakeOn && info.wake !== 'preview') {
