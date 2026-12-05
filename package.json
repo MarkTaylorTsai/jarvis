@@ -11,7 +11,9 @@
     "assisttest": "electron . --assist-test",
     "unittest": "node test/unit.mjs",
     "bargetest": "electron . --barge-test",
-    "judgetest": "node test/judgetest.mjs"
+    "judgetest": "node test/judgetest.mjs",
+    "providertest": "node test/providers.mjs",
+    "providers": "node scripts/providers.mjs"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.332",

@@ -117,6 +117,13 @@ Jarvis 能做你坐在電腦前能做的事，請在你信任的環境使用。�
 
 ## 設定
 
+### 換別家的模型
+
+大腦預設用 Claude（訂閱）。也可以換成 OpenAI、Google Gemini、xAI Grok、Meta Llama（Groq／Together）、Mistral、DeepSeek、通義千問、Kimi、智譜 GLM、MiniMax、豆包、文心、OpenRouter、本機 Ollama／LM Studio 或任何 OpenAI 相容端點，也可以設備援模型。
+系統匣 → **大腦模型** 選，金鑰填在 `%USERPROFILE%\.jarvis\keys.json`。詳細說明（各家金鑰去哪拿、哪些能用工具和看圖、限制）見 [docs/模型供應商.md](docs/模型供應商.md)。
+
+### 其他設定
+
 預設值在 `config.mjs`。要改的話，在 `%USERPROFILE%\.jarvis\config.json` 寫要覆寫的項目：
 
 ```json

@@ -7,6 +7,8 @@ import { DATA_DIR, migrate, oldRunning } from './datadir.mjs';
 import { Stt } from './stt.mjs';
 import { Tts, SentenceSplitter } from './tts.mjs';
 import { Brain } from './brain.mjs';
+import { createBrain, chainFor } from './brains.mjs';
+import { PROVIDERS, keysTemplate, loadKeys, keyFor, targetLabel } from './providers.mjs';
 import { Wake } from './wake.mjs';
 import { captureScreens } from './screen.mjs';
 import { Control } from './control.mjs';
@@ -767,7 +769,10 @@ function startPeer() {
 }
 
 function startBrain() {
-  brain = new Brain(cfg, assist, { tasks, peer });
+  // 大腦用哪一家模型看設定（provider、providerModel、fallbacks）；預設 Claude，跟原本完全一樣。
+  brain = createBrain(cfg, assist, { tasks, peer, log });
+  brain.on('notice', (s) => log('大腦：' + s));
+  brain.on('degraded', (d) => { if (d.login) login?.fail('大腦'); });   // Claude 登入過期，這一句由備援模型回答了
   brain.control = control;
   brain.peerMeta = () => (lineTurn ? { lineTo: lineTurn.userId } : {});   // 從 LINE 交代派給另一台的工作：結果也用 LINE 回
   // 大腦有時會在兩次工具呼叫之間冒出英文旁白（「Now I'll…」）。整句沒有中文的先扣著：
@@ -803,7 +808,7 @@ function startBrain() {
     brainFails = 0;
     turnDone = true;
     if (r.login) { if (!lastOverheardTurn && !holding) unanswered = lastUser; login?.fail('大腦'); }
-    else if (r.ok) login?.ok();
+    else if (r.ok && (!r.via || r.via === 'claude')) login?.ok();   // 別家模型答成功不代表 Claude 登入恢復
     if (!accepting) return;                // 這一輪是被打斷的：殘留的話不唸，狀態交給快捷鍵那邊
     splitter.flush();
     release();
@@ -899,10 +904,63 @@ function saveSetting(key, value) {
   } catch (e) { log('設定檔寫不進去：' + e.message); }
 }
 
+// ── 大腦用哪一家模型 ──────────────────────────────────────────────────
+let sendInfo = () => {};
+function brainLabel() {
+  const t = chainFor(cfg).chain[0];
+  return (t.kind === 'claude-sdk' ? '' : t.provider.toUpperCase() + ' ') + targetLabel(t);
+}
+
+// 系統匣的「大腦模型」選單：Claude 一定有；其他家有金鑰（或是本機伺服器）才列出來，每家底下列常用模型。
+function modelMenu() {
+  const dir = path.dirname(cfg.file);
+  const keys = loadKeys(dir);
+  const cur = chainFor(cfg).chain[0];
+  const items = [];
+  for (const [id, p] of Object.entries(PROVIDERS)) {
+    const usable = p.kind === 'claude-sdk' || p.keyless || keyFor(id, { cfg, keys });
+    if (!usable) continue;
+    const models = (cfg.providers?.[id]?.models?.length ? cfg.providers[id].models : p.models);
+    const list = models.length ? models : [cfg.providers?.[id]?.model || ''].filter(Boolean);
+    if (!list.length) continue;
+    items.push({ label: p.name, submenu: list.map((m) => ({ label: m, type: 'radio', checked: cur.provider === id && cur.model === m, click: () => setBrainModel(id, m) })) });
+  }
+  items.push({ type: 'separator' });
+  items.push({ label: '填 API 金鑰（keys.json）', click: () => shell.openPath(keysTemplate(dir)) });
+  items.push({ label: '說明：各家金鑰去哪裡拿', click: () => shell.openPath(path.join(HERE, 'docs', '模型供應商.md')) });
+  return items;
+}
+
+function setBrainModel(provider, model) {
+  if (provider === 'claude') { cfg.provider = 'claude'; cfg.model = model; cfg.providerModel = ''; saveSetting('provider', 'claude'); saveSetting('model', model); saveSetting('providerModel', ''); }
+  else { cfg.provider = provider; cfg.providerModel = model; saveSetting('provider', provider); saveSetting('providerModel', model); }
+  log(`大腦改用 ${provider}/${model}`);
+  switchBrain();
+}
+
+// 換模型：等他有空（沒在說話、沒在做事），換一個新的大腦。背景工作下一件才會用新的模型。
+function switchBrain() {
+  if (!isFree()) { setTimeout(switchBrain, 2000); return; }
+  clearTimeout(brainTimer);
+  brain.stop();
+  brain.removeAllListeners();
+  brain.on('error', () => {});
+  brainFails = 0;
+  startBrain();
+  sendInfo();
+  if (tray) tray.setContextMenu(trayMenu());
+  notify('Jarvis', '大腦換成 ' + brainLabel());
+}
+
 function createTray() {
   const icon = nativeImage.createFromPath(path.join(HERE, 'web', 'icon.png'));
   tray = new Tray(icon.isEmpty() ? nativeImage.createEmpty() : icon.resize({ width: 16, height: 16 }));
-  tray.setContextMenu(Menu.buildFromTemplate([
+  tray.setContextMenu(trayMenu());
+  tray.on('click', onHotkey);
+}
+
+function trayMenu() {
+  return Menu.buildFromTemplate([
     { label: `開始說話（${cfg.hotkey}）`, click: onHotkey },
     { label: '顯示／隱藏視窗', click: () => (win.isVisible() ? win.hide() : win.show()) },
     { label: '定時觀察螢幕', type: 'checkbox', checked: !!cfg.observe, click: (item) => {
@@ -918,11 +976,11 @@ function createTray() {
     ] },
     { label: '記住我的聲音（聲紋）', click: () => enrollVoice() },
     { label: '忘記我的聲音', click: () => { voiceprint?.clear(); log('聲紋：清掉了'); notify('Jarvis', '已經忘記你的聲音了，現在誰說話都會聽。'); } },
+    { label: '大腦模型', submenu: (() => { try { return modelMenu(); } catch (e) { log('模型選單出錯：' + e.message); return [{ label: '（讀不到模型設定）', enabled: false }]; } })() },
     { label: '開啟設定檔', click: () => shell.openPath(cfg.file) },
     { type: 'separator' },
     { label: '結束 Jarvis', click: () => app.quit() },
-  ]));
-  tray.on('click', onHotkey);
+  ]);
 }
 
 app.whenReady().then(async () => {
@@ -984,7 +1042,7 @@ app.whenReady().then(async () => {
     timeoutMinutes: Math.min(720, Math.max(5, Number(cfg.taskMinutes) || 120)),
     makeWorker: (task) => {
       // 背景工作者：自己一個 Claude Code 工作階段；記憶只讀不寫，危險動作等 Jarvis 有空時再問你。
-      const w = new Brain(cfg, { memory: assist.memory, host: assist.host, readOnly: true }, { role: 'worker' });
+      const w = createBrain(cfg, { memory: assist.memory, host: assist.host, readOnly: true }, { role: 'worker' });
       w.control = control;
       w.on('done', (r) => { if (r.login) login?.fail('背景工作'); });
       w.on('error', (e) => { if (e.login) login?.fail('背景工作'); });
@@ -1018,7 +1076,8 @@ app.whenReady().then(async () => {
     } catch (e) { wake = null; log('喚醒詞模型載入失敗（先執行 npm run setup 下載模型）：' + e.message); }
   }
   const pretty = (k) => k.replace(/Control/, 'Ctrl').toUpperCase();
-  const info = () => send('info', { model: cfg.model.replace(/^claude-/, '').replace('-', ' ').replace(/-/g, '.').toUpperCase(), hotkey: cfg.hotkey ? pretty(cfg.hotkey) : '', wake: !!wake, robot: !!cfg.robotEffect });
+  const info = () => send('info', { model: brainLabel(), hotkey: cfg.hotkey ? pretty(cfg.hotkey) : '', wake: !!wake, robot: !!cfg.robotEffect });
+  sendInfo = info;
   win.webContents.isLoading() ? win.webContents.once('did-finish-load', info) : info();
   const engine = await stt.start();
   send('engine', engine);
