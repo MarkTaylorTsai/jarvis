@@ -143,8 +143,13 @@ ${status ? '目前的狀態：\n' + status + '\n' : ''}${mine ? '聲紋確認是
 // 要他停、安靜、算了這類字眼時，改成 LATER：不打斷，做完之後大腦還是會看到這句話。
 const STOP_WORDS = /停|別[說講吵唸念做了]|不[用要必]了?|安靜|閉嘴|算了|夠了|好了|先這樣|取消|暫停|噓|stop|shut|quiet|cancel|enough/i;
 const CHANGE_WORDS = /(不用|不要|別)再?(講|說|介紹|唸|念|解釋)|換個|[講說]短|[講說]重點|改[成講說用]/;
+// SAY 只用來回答進度和「還在不在」。附了目前狀態時，判斷員偶爾會把旁人聊天（「晚餐要吃什麼」）也直接回答，
+// 句子裡沒有問進度／在不在的字眼就不讓它開口：有叫 Jarvis 的等一下再處理，其他不理。
+const PROGRESS_WORDS = /進度|做到|做好|做完|好了[沒嗎嘛]|完成|在做|在幹|在忙|做什麼|弄好|弄完|多久|還要|還在|在嗎|在不在|聽得到|聽到|聽見|狀況|狀態|怎麼樣了|怎樣了|結果|哪裡了|幾件|幾個/;
+const NAMED_WORDS = /jarvis|jervis|賈維斯|佳維斯|加維斯|嘉維斯|家維斯|甲維斯|查維斯|價維斯/i;
 export function checkStop(action, heard) {
   if (action === 'SAY' && CHANGE_WORDS.test(String(heard || ''))) return 'CUT_IN';   // 「不用介紹了，改…」：不是問進度，是要他改做法
+  if (action === 'SAY' && !PROGRESS_WORDS.test(String(heard || ''))) return NAMED_WORDS.test(String(heard || '').replace(/\s+/g, '')) ? 'LATER' : 'IGNORE';
   return action === 'STOP' && !STOP_WORDS.test(String(heard || '')) ? 'LATER' : action;
 }
 

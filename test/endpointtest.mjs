@@ -175,6 +175,9 @@ t('插話要他改講法 → 一定打斷（判斷員想自己回答也改成 CU
   assert.equal(checkStop('SAY', '講重點就好'), 'CUT_IN');
   assert.equal(checkStop('SAY', '做好了沒'), 'SAY');
   assert.equal(checkStop('SAY', '你現在做到哪了'), 'SAY');
+  assert.equal(checkStop('SAY', 'Jarvis 你還在嗎'), 'SAY');
+  assert.equal(checkStop('SAY', '美女晚餐要吃什麼?我想說去吃火鍋'), 'IGNORE');   // 旁人聊天：不能直接開口回答
+  assert.equal(checkStop('SAY', 'Jarvis 晚餐吃什麼好'), 'LATER');
   assert.equal(checkStop('STOP', '欸你晚餐要吃什麼'), 'LATER');
   assert.equal(checkStop('STOP', '好了不用講了'), 'STOP');
 });
