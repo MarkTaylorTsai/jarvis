@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { assistTools, assistPrompt } from './assist.mjs';
 import { taskTools } from './tasks.mjs';
 import { peerTools } from './peer.mjs';
+import { patrolTools } from './patrol.mjs';
 
 // kit：'claude' = Claude Code 的完整工具（預設，跟原本一字不差）；'basic' = 其他家模型，用 Jarvis 自己做的幾個檔案、指令、網頁工具，沒有小幫手；
 // 'none' = 這個模型不能用工具，只能聊天。
@@ -251,6 +252,7 @@ export class Brain extends EventEmitter {
     this.role = opts.role || 'main';
     this.tasks = opts.tasks || null;
     this.peer = opts.peer || null;   // 另一台電腦的 Jarvis（peer.mjs），沒有設定就是 null
+    this.patrol = opts.patrol || null;   // 專案巡檢（patrol.mjs）
     this.turn = null;    // 這一輪：使用者說了什麼、回了什麼、用了哪些工具（寫進對話紀錄用）
     this.notes = [];     // 下一則訊息要順便告訴大腦的事（例如剛才替他唸了哪個提醒）
     this.q = null;
@@ -342,6 +344,7 @@ export class Brain extends EventEmitter {
         '使用者要你停下來待機時呼叫（「待機」「先這樣」「沒事了」「你休息」「不用聽了」）。這一輪說完就不再繼續聽，等使用者喊 Hey Jarvis 或按快捷鍵。',
         {}, async () => { this.emit('standby'); return { content: [{ type: 'text', text: '好，這一輪說完就待機。只回一兩個字，例如「好」。' }] }; }, opts));
       if (this.tasks) list.push(...taskTools({ tool, z, tasks: this.tasks }));
+      if (this.patrol) list.push(...patrolTools({ tool, z, patrol: this.patrol }));
     }
     return list;
   }

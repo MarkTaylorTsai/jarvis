@@ -21,6 +21,8 @@ import { Tasks, describeTask } from './tasks.mjs';
 import { Peer, loadPeerConfig, peerTaskNote } from './peer.mjs';
 import { Judge, isEcho, overheardPrompt, verdictText } from './judge.mjs';
 import { Observer } from './observer.mjs';
+import { Patrol, patrolConfig } from './patrol.mjs';
+import { claudeEnv } from './brain.mjs';
 import { Presence } from './presence.mjs';
 import { LoginWatch, LOGIN_SAY, LOGIN_WHY, claudeExe, readStatus } from './login.mjs';
 import { Line, consentOf, takeTurn, waitingForSet } from './line.mjs';
@@ -44,6 +46,7 @@ const GOT_LOCK = TESTING || (!oldRunning() && app.requestSingleInstanceLock());
 if (!GOT_LOCK) app.quit();
 
 let cfg, win, tray, stt, tts, brain, wake, control, assist, tasks, observer, presence;
+let patrol = null;             // 專案巡檢（patrol.mjs）
 let holding = null;            // 主動開口的這一輪：大腦的話先收著，確定你在電腦前才唸
 let pendingSurprise = null;    // 準備好、但你不在電腦前而還沒說的話：{ lines, at }
 let line = null;               // LINE 官方帳號（line.mjs），沒設定就是 null
@@ -878,7 +881,7 @@ function startPeer() {
 
 function startBrain() {
   // 大腦用哪一家模型看設定（provider、providerModel、fallbacks）；預設 Claude，跟原本完全一樣。
-  brain = createBrain(cfg, assist, { tasks, peer, log });
+  brain = createBrain(cfg, assist, { tasks, peer, log, patrol });
   brain.on('notice', (s) => log('大腦：' + s));
   brain.on('degraded', (d) => { if (d.login) login?.fail('大腦'); });   // Claude 登入過期，這一句由備援模型回答了
   brain.control = control;
@@ -899,7 +902,7 @@ function startBrain() {
   resetSpeech = () => { splitter.reset(); held = []; };
   brain.on('text', (d) => { if (lineTurn) lineTurn.cur += d; if (accepting) splitter.push(d); });
   brain.on('break', () => { if (lineTurn) lineBlock(lineTurn); if (accepting) splitter.flush(); });
-  const TOOL_LABEL = { Agent: '派小幫手', Task: '派小幫手', start_background_task: '交給背景', list_background_tasks: '查背景工作', get_background_result: '讀背景結果', cancel_background_task: '取消背景工作', go_standby: '待機', remember: '寫入記憶', recall: '讀取記憶', forget: '刪除記憶', search_history: '查對話紀錄', set_reminder: '設定提醒', list_reminders: '查提醒', cancel_reminder: '取消提醒', add_todo: '加待辦', list_todos: '查待辦', complete_todo: '完成待辦', read_clipboard: '讀剪貼簿', write_clipboard: '寫剪貼簿', show_notification: '發通知', open_item: '開啟', look_at_screen: '看螢幕', mouse_click: '操作滑鼠', mouse_drag: '操作滑鼠', mouse_scroll: '操作滑鼠', type_text: '輸入文字', press_keys: '按鍵' };
+  const TOOL_LABEL = { Agent: '派小幫手', Task: '派小幫手', start_background_task: '交給背景', list_background_tasks: '查背景工作', get_background_result: '讀背景結果', cancel_background_task: '取消背景工作', go_standby: '待機', patrol_control: '巡檢設定', remember: '寫入記憶', recall: '讀取記憶', forget: '刪除記憶', search_history: '查對話紀錄', set_reminder: '設定提醒', list_reminders: '查提醒', cancel_reminder: '取消提醒', add_todo: '加待辦', list_todos: '查待辦', complete_todo: '完成待辦', read_clipboard: '讀剪貼簿', write_clipboard: '寫剪貼簿', show_notification: '發通知', open_item: '開啟', look_at_screen: '看螢幕', mouse_click: '操作滑鼠', mouse_drag: '操作滑鼠', mouse_scroll: '操作滑鼠', type_text: '輸入文字', press_keys: '按鍵' };
   brain.on('tool', (name) => {
     probe.emit('tool', name);
     if (lineTurn) lineTurn.cur = '';     // 用工具之前的過場話不傳
@@ -1078,6 +1081,11 @@ function trayMenu() {
       else observer?.stop();
       log('定時觀察：' + (item.checked ? '開' : '暫停'));
     } },
+    { label: '專案巡檢', submenu: [
+      { label: '定時巡檢 Claude 專案對話', type: 'checkbox', checked: !!patrol && patrolConfig(cfg).enabled && !patrol.paused(), enabled: !!patrol, click: (item) => { patrol.setEnabled(item.checked); log('專案巡檢：' + (item.checked ? '開' : '關')); } },
+      { label: '現在巡一次', enabled: !!patrol, click: () => { patrol.run({ manual: true }).catch((e) => log('巡檢出錯：' + e.message)); } },
+      { label: '打開巡檢紀錄資料夾', enabled: !!patrol, click: () => { try { fs.mkdirSync(patrol.logDir, { recursive: true }); } catch {} shell.openPath(patrol.logDir); } },
+    ] },
     { label: '外觀', submenu: [
       { label: '完整面板（顯示文字）', type: 'radio', checked: !isOrb(), click: () => setLook('full') },
       { label: '只有核心（圓圈）', type: 'radio', checked: isOrb(), click: () => setLook('orb') },
@@ -1165,6 +1173,7 @@ app.whenReady().then(async () => {
   });
   tasks.on('finished', onTaskFinished);
   if (!TESTING) startPeer();
+  if (!TESTING) startPatrol();
   tasks.on('change', () => { send('tasks', tasks.running().map((t) => t.title)); trayTip(); updateBarge(); });
   startBrain();
   if (cfg.bargeIn) {
@@ -1565,6 +1574,50 @@ function startObserver(dir) {
   log(`定時觀察：每 ${cfg.observeMinutes} 分鐘看一眼螢幕`);
 }
 
+// ── 專案巡檢 ──────────────────────────────────────────────────────────
+// 每隔一段時間看一遍 Claude 桌面版的專案對話（patrol.mjs）。整個過程不出聲；
+// 要送訊息給對話時，等你離開電腦幾分鐘、Jarvis 有空才動手，你一動滑鼠鍵盤就停。
+function startPatrol() {
+  const dir = process.env.JARVIS_DATA_DIR || DATA_DIR;
+  patrol = new Patrol({
+    cfg: () => cfg, dir, here: HERE, env: claudeEnv(), cwd: cfg.cwd, log,
+    host: {
+      canAct: () => {
+        const c = patrolConfig(cfg);
+        if (login?.lost) return 'Claude 登入過期了';
+        if (!isFree() || lineTurn || pendingSurprise || lineQueue.length) return 'Jarvis 正在忙或在跟你說話';
+        if (powerMonitor.getSystemIdleState(60) === 'locked') return '電腦鎖定中，沒辦法操作畫面';
+        const idle = powerMonitor.getSystemIdleTime();
+        if (idle < c.idleMinutes * 60) return `你在用電腦（要閒置 ${c.idleMinutes} 分鐘才動手）`;
+        return '';
+      },
+      notify: (text) => {
+        notify('Jarvis 專案巡檢', text);
+        if (patrolConfig(cfg).line && line) for (const id of line.owners) lineSend({ userId: id }, text);
+      },
+      rules: () => assist.memory.index(),
+      setSetting: (k, v) => {
+        cfg.patrol = { ...cfg.patrol, [k]: v };
+        try {
+          let user = {};
+          try { user = JSON.parse(fs.readFileSync(cfg.file, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+          user.patrol = { ...(user.patrol || {}), [k]: v };
+          fs.writeFileSync(cfg.file, JSON.stringify(user, null, 2));
+        } catch (e) { log('設定檔寫不進去：' + e.message); }
+        if (tray) tray.setContextMenu(trayMenu());
+      },
+    },
+  });
+  patrol.on('report', (r) => {
+    const sent = r.sends.filter((s) => s.ok).length;
+    log(`專案巡檢：看了 ${r.rows.length} 個對話，送了 ${sent} 則，${r.asks.length} 件要使用者決定${r.errors.length ? '，問題：' + r.errors.join('；') : ''}`);
+    if (sent || r.asks.length) brain?.note(`你剛才在背景（沒有出聲）做了一次專案巡檢：替使用者催了 ${sent} 個 Claude 對話繼續做${r.asks.length ? '，有 ' + r.asks.length + ' 件要他決定（' + r.asks.map((a) => a.title).join('、') + '），已經用 LINE 通知他' : ''}。紀錄在 ${patrol.logDir}`);
+  });
+  patrol.start();
+  const c = patrolConfig(cfg);
+  log(c.enabled ? `專案巡檢：每 ${c.minutes} 分鐘一次${patrol.paused() ? '（目前暫停中）' : ''}` : '專案巡檢：關閉（設定 patrol.enabled）');
+}
+
 // 檢查介面用：四種狀態各截一張圖存到 shots/。
 async function shots() {
   const dir = path.join(HERE, 'shots');
@@ -1601,4 +1654,4 @@ async function shots() {
 
 app.on('second-instance', () => { if (win) win.show(); });
 app.on('window-all-closed', (e) => e.preventDefault());
-app.on('will-quit', () => { globalShortcut.unregisterAll(); stt?.stop(); brain?.stop(); judge?.stop(); observer?.stop(); tasks?.stopAll(); peer?.stop(); control?.stop(); assist?.planner.stop(); });
+app.on('will-quit', () => { globalShortcut.unregisterAll(); patrol?.stop(); stt?.stop(); brain?.stop(); judge?.stop(); observer?.stop(); tasks?.stopAll(); peer?.stop(); control?.stop(); assist?.planner.stop(); });

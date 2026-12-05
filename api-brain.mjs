@@ -21,6 +21,7 @@ export class ApiBrain extends EventEmitter {
     this.role = opts.role || 'main';
     this.tasks = opts.tasks || null;
     this.peer = opts.peer || null;
+    this.patrol = opts.patrol || null;
     this.target = opts.target;
     this.fetchImpl = opts.fetch || ((...a) => fetch(...a));
     this.turn = null;
