@@ -94,7 +94,10 @@ export class ApiBrain extends EventEmitter {
     this.abort = ac;
     const start = this.history.length;
     const images = (opts.line?.images || []).map((x) => ({ mime: x.mediaType, data: x.data }));
-    this.history.push(this.userMessage(`${stamp}\n${text}`, images, { _turn: true }));
+    // 其他家模型不一定能直接看 PDF：附上的 PDF 改成請它用工具讀本機檔案。
+    const pdfs = (opts.line?.files || []).filter((f) => f.doc);
+    const pdfNote = pdfs.length ? '\n（這個模型沒辦法直接看附件：' + pdfs.map((f) => `「${f.name}」在 ${f.path}`).join('、') + '，需要內容請用工具讀檔。）' : '';
+    this.history.push(this.userMessage(`${stamp}\n${text}${pdfNote}`, images, { _turn: true }));
     let ok = true, error = null, usage = null, result = '', steps = 0, auth = false;
     const max = this.role === 'worker' ? 150 : 40;
     try {

@@ -11,14 +11,15 @@
     "assisttest": "electron . --assist-test",
     "unittest": "node test/unit.mjs",
     "endpointtest": "node test/endpointtest.mjs",
-    "test": "node test/unit.mjs && node test/endpointtest.mjs && node test/providers.mjs && node test/patroltest.mjs",
+    "test": "node test/unit.mjs && node test/endpointtest.mjs && node test/providers.mjs && node test/patroltest.mjs && node test/filestest.mjs",
     "patroltest": "node test/patroltest.mjs",
     "patrol": "node scripts/patrol.mjs",
     "build": "node scripts/check-syntax.mjs",
     "bargetest": "electron . --barge-test",
     "judgetest": "node test/judgetest.mjs",
     "providertest": "node test/providers.mjs",
-    "providers": "node scripts/providers.mjs"
+    "providers": "node scripts/providers.mjs",
+    "filestest": "node test/filestest.mjs"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.332",

@@ -7,7 +7,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import os from 'node:os';
 import { MediaError, MAX_VOICE_SECONDS } from './media.mjs';
+import { MAX_FILE_BYTES, saveFile, prepareFile, describeFile } from './files.mjs';
 
 const API = 'https://api.line.me/v2/bot';
 const DATA_API = 'https://api-data.line.me/v2/bot';
@@ -18,6 +20,7 @@ const MEDIA_MS = 150000;         // 一則媒體整個處理（含辨識）最�
 const MAX_TRIES = 8;             // LINE 回 202（還在準備）時最多試幾次
 const NET_TRIES = 4;             // 網路一時斷掉（連不上、DNS 查不到）最多試幾次
 const MAX_IMAGES = 8;            // 一輪最多給大腦看幾張圖
+const MAX_FILES = 5;             // 一輪最多給大腦幾個檔案（PDF 直接附在訊息裡，太多會太大）
 const MAX_TEXT = 4900;           // LINE 一則文字最多 5000 字，留一點空間
 const REPLY_FRESH = 50000;       // 回覆權杖只能在收到訊息後短時間內用，超過就改用推播
 
@@ -55,20 +58,32 @@ export function isYes(text) {
 // 正在等「可以嗎」時收到的訊息算什麼：yes、no，或 null（發問之前就傳出來的，只是處理得慢，不是在回答）。圖片一律不算同意。
 export function consentOf(ask, m) {
   if (m.at < ask.at) return null;
-  return m.images?.length ? 'no' : isYes(m.text) ? 'yes' : 'no';
+  return m.images?.length || m.files?.length ? 'no' : isYes(m.text) ? 'yes' : 'no';
 }
 
 // 從排隊的訊息裡拿出這一輪要處理的（圖片太多就留到下一輪），合成交給大腦的內容。
+// 檔案：PDF 小的整份附上（files[].doc），其他的把路徑和抽出的文字寫進訊息。
 export function takeTurn(queue) {
-  let images = 0, n = 0;
-  while (n < queue.length && (n === 0 || images + (queue[n].images?.length || 0) <= MAX_IMAGES)) images += queue[n++].images?.length || 0;
+  let images = 0, files = 0, n = 0;
+  const fits = (m) => images + (m.images?.length || 0) <= MAX_IMAGES && files + (m.files?.length || 0) <= MAX_FILES;
+  while (n < queue.length && (n === 0 || fits(queue[n]))) { images += queue[n].images?.length || 0; files += queue[n].files?.length || 0; n++; }
   const all = queue.splice(0, n);
   const pics = all.flatMap((m) => m.images || []);
+  const docs = all.flatMap((m) => m.files || []);
   const lines = all.filter((m) => m.text).map((m) => (m.voice ? '〔語音〕' : '') + m.text);
   const noText = !lines.length;
   if (pics.length) lines.push(`〔使用者傳了 ${pics.length} 張圖片，附在這則訊息裡〕`);
-  if (pics.length && noText) lines.push('（沒有附文字：請看圖，照剛才的對話處理；看不出要做什麼就說圖的重點）');
-  return { ...all[all.length - 1], text: lines.join('\n'), voice: all.some((m) => m.voice), images: pics, heard: all.filter((m) => m.voice).map((m) => m.text) };
+  if (docs.length) {
+    const inline = docs.filter((f) => f.doc).length;
+    const where = inline === docs.length ? '，附在這則訊息裡' : inline ? '，PDF 附在這則訊息裡，其他的說明如下' : '，說明如下';
+    lines.push(`〔使用者傳了 ${docs.length} 個檔案：${docs.map((f) => f.name).join('、')}${where}〕`);
+    for (const f of docs) lines.push(describeFile(f));
+  }
+  if ((pics.length || docs.length) && noText) {
+    const what = pics.length && docs.length ? '圖和檔案' : pics.length ? '圖' : '檔案';
+    lines.push(`（沒有附文字：請看${what}，照剛才的對話處理；看不出要做什麼就說${pics.length && !docs.length ? '圖' : '內容'}的重點）`);
+  }
+  return { ...all[all.length - 1], text: lines.join('\n'), voice: all.some((m) => m.voice), images: pics, files: docs, heard: all.filter((m) => m.voice).map((m) => m.text) };
 }
 
 // 一次選好幾張傳來的圖片，LINE 會拆成好幾則：還沒到齊就先等一下（最後一張到之後最多等 4 秒）。
@@ -79,10 +94,12 @@ export function waitingForSet(queue, now) {
 
 export class Line extends EventEmitter {
   // opts：{ channelSecret, channelAccessToken, port, path, owners, cloudflaredConfig, dataFile, log, fetch, now,
-  //         hear(buffer) → 文字, see(buffer) → { mediaType, data }, sleep }
+  //         hear(buffer) → 文字, see(buffer) → { mediaType, data }, sleep,
+  //         fileDir：LINE 傳來的檔案存在哪裡（預設 dataFile 旁邊的 line-files） }
   constructor(opts) {
     super();
     this.o = { port: 28790, path: '/line/webhook', ...opts };
+    this.o.fileDir ||= path.join(opts.dataFile ? path.dirname(opts.dataFile) : os.tmpdir(), opts.dataFile ? 'line-files' : 'jarvis-line-files');
     this.log = opts.log || (() => {});
     this.fetch = opts.fetch || globalThis.fetch;
     this.now = opts.now || Date.now;
@@ -192,7 +209,7 @@ export class Line extends EventEmitter {
         this.save();
         this.log('LINE：配對好了');
         this.emit('paired', userId);
-        this.reply(ev.replyToken, '配對好了。之後直接在這裡打字、傳語音或圖片給我就行，我做完會回你。').catch(() => {});
+        this.reply(ev.replyToken, '配對好了。之後直接在這裡打字、傳語音、圖片或檔案（PDF、Word、Excel…）給我就行，我做完會回你。').catch(() => {});
       } else this.log('LINE：不認得的帳號傳來訊息，不理它');
       return;
     }
@@ -201,8 +218,11 @@ export class Line extends EventEmitter {
     if (type === 'audio' || type === 'image') {
       this.loading(userId);
       this.enqueue(() => this.media(msg, ev.message));
+    } else if (type === 'file') {
+      this.loading(userId);
+      this.enqueue(() => this.file(msg, ev.message));
     } else if (text) this.enqueue(() => { this.emit('message', msg); });
-    else this.enqueue(() => { this.tell(msg, '目前看得懂文字、語音和圖片，這種訊息還不行。'); });
+    else this.enqueue(() => { this.tell(msg, '目前看得懂文字、語音、圖片和檔案，這種訊息還不行。'); });
   }
 
   tell(msg, text) { this.answer(msg, text).catch((e) => this.log('LINE 傳送失敗：' + e.message)); }
@@ -247,11 +267,35 @@ export class Line extends EventEmitter {
     this.emit('message', msg);
   }
 
+  // 檔案（PDF、Word、Excel、文字檔…）：下載、存到 fileDir（檔名前面加時間，不會蓋掉舊的），整理成大腦看得懂的樣子。
+  async file(msg, message) {
+    const name = String(message.fileName || 'file');
+    let timer;
+    try {
+      if (Number(message.fileSize) > MAX_FILE_BYTES) throw new MediaError(`這個檔案太大了，我最多收 ${MAX_FILE_BYTES / 1e6} MB。`);
+      const work = (async () => {
+        const buf = await this.download(message.id, MAX_FILE_BYTES);
+        const saved = saveFile(this.o.fileDir, name, buf, new Date(this.now()));
+        this.log(`LINE 檔案存好了：${saved}（${buf.length} bytes）`);
+        return { files: [prepareFile(saved, buf, name)] };
+      })();
+      const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new MediaError('處理太久了，請再傳一次。')), MEDIA_MS); });
+      Object.assign(msg, await Promise.race([work, late]));
+    } catch (e) {
+      this.log(`LINE 檔案處理失敗：${e.message}${e.cause ? '（' + e.cause.message + '）' : ''}`);
+      this.tell(msg, e instanceof MediaError ? e.message : `檔案「${name}」處理失敗了，請再傳一次。`);
+      return;
+    } finally { clearTimeout(timer); }
+    if (this.stopped) return;
+    msg.readyAt = this.now();
+    this.emit('message', msg);
+  }
+
   // 下載使用者傳來的檔案。202 表示 LINE 還在準備、或網路一時連不上，隔一下再試；大小、時間、次數都有上限。
-  async download(id) {
+  async download(id, max = MAX_BYTES) {
     if (!/^\d+$/.test(String(id))) throw new MediaError('這則訊息的內容讀不到，請再傳一次。');
     const signal = AbortSignal.timeout(DOWNLOAD_MS);
-    const tooBig = () => new MediaError(`這個檔案太大了，我最多收 ${MAX_BYTES / 1e6} MB。`);
+    const tooBig = () => new MediaError(`這個檔案太大了，我最多收 ${max / 1e6} MB。`);
     let netFails = 0;
     try {
       for (let i = 0; i < MAX_TRIES; i++) {
@@ -264,12 +308,12 @@ export class Line extends EventEmitter {
           sent = true;
           if (r.status === 202) { await r.body?.cancel(); continue; }
           if (!r.ok) { await r.body?.cancel(); throw new Error('HTTP ' + r.status); }
-          if (Number(r.headers.get('content-length')) > MAX_BYTES) { await r.body?.cancel(); throw tooBig(); }
+          if (Number(r.headers.get('content-length')) > max) { await r.body?.cancel(); throw tooBig(); }
           const parts = [];
           let size = 0;
           for await (const d of r.body || []) {
             size += d.length;
-            if (size > MAX_BYTES) throw tooBig();      // 離開迴圈會順便取消下載
+            if (size > max) throw tooBig();      // 離開迴圈會順便取消下載
             parts.push(d);
           }
           if (!size) throw new Error('內容是空的');

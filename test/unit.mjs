@@ -559,7 +559,7 @@ await (async () => {
   await fails('image', { contentProvider: { type: 'external', originalContentUrl: 'http://x' } }, never, /直接用 LINE/);
   await fails('audio', { duration: 600000 }, never, /五分鐘/);
   await fails('audio', { id: '../1' }, never, /讀不到/);
-  for (const type of ['video', 'file', 'sticker', 'location']) await fails(type, {}, never, /目前看得懂文字、語音和圖片/);
+  for (const type of ['video', 'sticker', 'location']) await fails(type, {}, never, /目前看得懂文字、語音、圖片和檔案/);
   line.o.hear = async () => { throw new MediaError('這段語音我沒聽到內容'); };
   await fails('audio', {}, () => new Response('x'), /沒聽到內容/);
   line.o.hear = async () => { throw new Error('內部細節'); };

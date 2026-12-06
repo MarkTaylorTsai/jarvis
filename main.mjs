@@ -1384,13 +1384,13 @@ function startLine(made) {
   });
   line.on('paired', () => notify('Jarvis LINE', '配對好了，之後可以用 LINE 打字、傳語音或圖片給 Jarvis。'));
   line.on('message', (m) => {
-    log('LINE 收到：' + (m.voice ? '〔語音〕' : '') + (m.images ? '〔圖片〕' : m.text.slice(0, 60)));
+    log('LINE 收到：' + (m.voice ? '〔語音〕' : '') + (m.images ? '〔圖片〕' : m.files ? '〔檔案〕' + m.files.map((x) => x.name).join('、') : m.text.slice(0, 60)));
     const answer = lineAsk && consentOf(lineAsk, m);
     if (answer) {                           // 正在等你回答「可以嗎」
       const a = lineAsk;
       lineAsk = null;
       clearTimeout(a.timer);
-      if (m.images) {                       // 圖片不算同意；圖本身等這一輪做完再看
+      if (m.images || m.files) {            // 圖片、檔案不算同意；內容等這一輪做完再看
         lineQueue.push(m);
         line.loading(m.userId);
         a.resolve(false);
@@ -1405,7 +1405,7 @@ function startLine(made) {
       a.resolve(answer === 'yes');
       return;
     }
-    if (lineBusy() && judge && cfg.sideChat !== false && !m.images && !login?.lost) { lineWhileBusy(m); return; }
+    if (lineBusy() && judge && cfg.sideChat !== false && !m.images && !m.files && !login?.lost) { lineWhileBusy(m); return; }
     lineQueue.push(m);
     line.loading(m.userId);
     pumpLine();
