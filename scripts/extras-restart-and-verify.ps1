@@ -5,7 +5,8 @@
 param(
   [string]$TaskName = '',
   [string]$Report = (Join-Path $env:USERPROFILE 'Source\Repo\jarvis-ios\docs\新功能上線檢查_20261209.txt'),
-  [double]$MaxHours = 12
+  [double]$MaxHours = 12,
+  [switch]$NoRestart            # 已經有別的排程會重開（例如 JarvisRestartPhoneTasks）：只等它重開完再檢查，不自己重開
 )
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -14,11 +15,21 @@ $started = Get-Date
 $lines = New-Object System.Collections.Generic.List[string]
 function Add-Line($m) { $lines.Add("$(Get-Date -Format 'HH:mm:ss') $m") }
 
-Add-Line "開始等待 Jarvis 閒下來重開（最多 $MaxHours 小時）"
-& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'scripts\restart-when-idle.ps1') -MaxHours $MaxHours
 $exe = Join-Path $repo 'node_modules\electron\dist\electron.exe'
-$main = @(Get-CimInstance Win32_Process -Filter "Name='electron.exe'" | Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -notmatch '--type=|--\w+-test|--night-run' })
-$restartedAt = if ($main.Count) { ($main | ForEach-Object { $_.CreationDate } | Sort-Object | Select-Object -First 1) } else { $null }
+function Get-StartedAt {
+  $m = @(Get-CimInstance Win32_Process -Filter "Name='electron.exe'" | Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -notmatch '--type=|--\w+-test|--night-run' })
+  if ($m.Count) { ($m | ForEach-Object { $_.CreationDate } | Sort-Object -Descending | Select-Object -First 1) } else { $null }
+}
+if ($NoRestart) {
+  Add-Line "等別的排程把 Jarvis 重開（最多 $MaxHours 小時），重開後再檢查"
+  $deadline = $started.AddHours($MaxHours)
+  while ((Get-Date) -lt $deadline) { $s = Get-StartedAt; if ($s -and $s -gt $started) { break }; Start-Sleep 60 }
+  Start-Sleep 30
+} else {
+  Add-Line "開始等待 Jarvis 閒下來重開（最多 $MaxHours 小時）"
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'scripts\restart-when-idle.ps1') -MaxHours $MaxHours
+}
+$restartedAt = Get-StartedAt
 if (-not $restartedAt -or $restartedAt -lt $started) {
   Add-Line "Jarvis 沒有重開（可能等太久還有背景工作，或重開失敗），新功能還沒上線。見 $repo\logs\restart-when-idle.log"
 } else {
