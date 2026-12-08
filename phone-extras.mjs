@@ -2,19 +2,22 @@
 //   A. 待你決定收件匣（phone-inbox.mjs）
 //   B. 晨間簡報卡（phone-briefing.mjs）
 //   C. 主機狀態燈（phone-hosts.mjs）
+//   D. 手機遠端看螢幕（phone-remote.mjs）
 // 主程式只要：startExtras(...) 建好，把 extras.routes 接到 Phone 的 routes，再在確認流程裡呼叫 extras.consent(...)。
 // 這個檔不引用 Electron（截圖、滑鼠鍵盤、閒置時間由主程式用函式傳進來），單元測試可以直接跑。
 import path from 'node:path';
 import { Inbox, watchPatrol, textMeaning } from './phone-inbox.mjs';
 import { Briefing } from './phone-briefing.mjs';
 import { HostWatch } from './phone-hosts.mjs';
+import { remoteControl } from './phone-remote.mjs';
 import { alertAll } from './phone-push.mjs';
 
 export { textMeaning };
 
 // o：{ phone, apns（Apns 或回傳它的函式）, dataDir, name, log, now,
 //      tasks, peer() , planner(), nightCfg() → { logDir }, briefing: { at, enabled }（預設值）,
-//      hostsCfg() → 主機狀態的設定（覆蓋 HOST_DEFAULTS）, hostRun（測試用） }
+//      hostsCfg() → 主機狀態的設定（覆蓋 HOST_DEFAULTS）, hostRun（測試用）,
+//      screen: { look, click, type, keys, idle, busy, notify }（沒給就沒有遠端看螢幕） }
 export function startExtras(o) {
   const { phone, apns, dataDir, log = () => {}, now = Date.now } = o;
   const ctx = { phone, apns, log };
@@ -33,10 +36,12 @@ export function startExtras(o) {
     dir: dataDir, now, log, cfg: o.hostsCfg, run: o.hostRun,
     push: (n) => alertAll(ctx, { title: n.title, body: n.body, kind: 'hosts', id: n.id }),
   });
+  const remote = o.screen ? remoteControl({ ...o.screen, log, name: o.name || '', now }) : null;
   const routeList = [inbox.routes(), briefing.routes(), hosts.routes()];
+  if (remote) routeList.push(remote.routes);
   const timers = [briefing, hosts];
   const ex = {
-    inbox, briefing, hosts,
+    inbox, briefing, hosts, remote,
     // 交給 phone.mjs 的 routes：一個一個問，第一個認得這個路徑的回答。
     routes: async (method, p, query, dev, body) => {
       for (const r of routeList) { const out = await r(method, p, query, dev, body); if (out) return out; }

@@ -74,7 +74,19 @@ END=1`, err: '' };
 let hostClock = new Date(2026, 11, 9, 10, 0).getTime();
 const hostRun = { ssh: async () => dgxOut(), http: async (url) => (url.includes('/phone/me') ? { status: 401, ms: 5 } : { status: hostWorld.sites, body: '{"status":"ok","sessions":2}', ms: 5 }) };
 
-extras = startExtras({ phone, apns: () => fakeApns, dataDir: root, name: 'Windows', log: () => {}, hostRun });
+// 假的螢幕和滑鼠鍵盤：記下做了什麼。
+const screenWorld = { idle: 600, own: false, locked: false, busy: '', did: [], notes: [], logs: [] };
+const screen = {
+  look: async (d) => ({ total: 2, shots: d === '9' ? [] : [{ index: Number(d), width: 1920, height: 1080, jpeg: 'AAAA' }] }),
+  click: async (x, y, b, n) => { screenWorld.did.push(['click', x, y, b, n]); },
+  type: async (s) => { screenWorld.did.push(['type', s]); },
+  keys: async (k) => { screenWorld.did.push(['keys', k]); },
+  idle: () => ({ seconds: screenWorld.idle, own: screenWorld.own, locked: screenWorld.locked }),
+  busy: () => screenWorld.busy,
+  notify: (title, body) => screenWorld.notes.push(body),
+};
+const logs = [];
+extras = startExtras({ phone, apns: () => fakeApns, dataDir: root, name: 'Windows', log: (s) => logs.push(s), hostRun, screen: { ...screen, settle: 0 } });
 extras.hosts.now = () => hostClock;
 extras.attachPatrol(patrol);
 
@@ -312,6 +324,68 @@ await t('C 晚上讓給台電法律案：模型服務停著不算異常；白天
   assert.equal(pushes.length, 1, '還是同一台異常，不重推');
   hostWorld.dgx = 'ok';
   hostClock += 5 * 60000; await extras.hosts.check();
+});
+
+// ── D. 手機遠端看螢幕 ────────────────────────────────────────────
+await t('D 看螢幕：要簽章、回傳截圖和電腦前有沒有人', async () => {
+  assert.equal((await call(null, 'GET', '/phone/screen?display=1')).status, 401);
+  const r = await call(dev, 'GET', '/phone/screen?display=2');
+  assert.equal(r.status, 200);
+  assert.deepEqual([r.body.total, r.body.display, r.body.width, r.body.height, r.body.jpeg], [2, 2, 1920, 1080, 'AAAA']);
+  assert.equal(r.body.user.active, false);
+  assert.match(r.body.user.text, /沒人在用（閒置 10 分鐘）/);
+  assert.equal((await call(dev, 'GET', '/phone/screen?display=9')).status, 503);
+  assert.ok(screenWorld.notes.some((n) => /正在看/.test(n)), '電腦上會跳通知');
+});
+
+await t('D 點擊：手機圖上的位置換算到實際截圖、做完回新截圖、電腦上跳通知', async () => {
+  screenWorld.did.length = 0;
+  const r = await call(dev, 'POST', '/phone/screen/click', { display: 1, x: 195, y: 108, shotWidth: 390, shotHeight: 219.4 });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.jpeg, 'AAAA');
+  assert.deepEqual(screenWorld.did[0], ['click', 960, 532, 'left', 1]);
+  assert.ok(screenWorld.notes.some((n) => /點了一下（螢幕 1）/.test(n)));
+  assert.equal((await call(dev, 'POST', '/phone/screen/click', { x: 500, y: 1, shotWidth: 390, shotHeight: 200 })).status, 400, '點在圖外面');
+});
+
+await t('D 電腦前有人在用就先擋、按「還是要送」才做；夜班在操作畫面、鎖定一律擋', async () => {
+  screenWorld.did.length = 0;
+  screenWorld.idle = 5;
+  await sleep(450);
+  const r = await call(dev, 'POST', '/phone/screen/click', { x: 10, y: 10, shotWidth: 390, shotHeight: 219 });
+  assert.equal(r.status, 409);
+  assert.equal(r.body.userActive, true);
+  assert.match(r.body.error, /電腦前有人在用（5 秒前動過滑鼠鍵盤）/);
+  assert.equal(screenWorld.did.length, 0);
+  const f = await call(dev, 'POST', '/phone/screen/click', { x: 10, y: 10, shotWidth: 390, shotHeight: 219, force: true });
+  assert.equal(f.status, 200);
+  assert.equal(screenWorld.did.length, 1);
+  screenWorld.own = true;                     // 是 Jarvis 自己剛動過的，不算有人
+  await sleep(450);
+  assert.equal((await call(dev, 'POST', '/phone/screen/key', { keys: 'enter' })).status, 200);
+  screenWorld.own = false; screenWorld.idle = 600;
+  screenWorld.busy = '夜班正在操作畫面';
+  await sleep(450);
+  const b = await call(dev, 'POST', '/phone/screen/click', { x: 10, y: 10, shotWidth: 390, shotHeight: 219, force: true });
+  assert.equal(b.status, 409);
+  assert.match(b.body.error, /夜班正在操作畫面/);
+  screenWorld.busy = ''; screenWorld.locked = true;
+  assert.equal((await call(dev, 'POST', '/phone/screen/type', { text: 'x', force: true })).status, 409);
+  screenWorld.locked = false;
+});
+
+await t('D 打字：送得出去，內容不進紀錄；不能送的按鍵擋掉', async () => {
+  screenWorld.did.length = 0; logs.length = 0;
+  await sleep(450);
+  const r = await call(dev, 'POST', '/phone/screen/type', { text: '機密密碼123', enter: true });
+  assert.equal(r.status, 200);
+  assert.deepEqual(screenWorld.did, [['type', '機密密碼123'], ['keys', 'enter']]);
+  assert.ok(logs.some((l) => /手機遠端：打字/.test(l)));
+  assert.ok(!logs.some((l) => l.includes('機密密碼123')), '打的字不能出現在紀錄');
+  assert.ok(!screenWorld.notes.some((l) => l.includes('機密密碼123')), '也不出現在通知');
+  await sleep(450);
+  assert.equal((await call(dev, 'POST', '/phone/screen/key', { keys: 'ctrl+alt+delete' })).status, 400);
+  assert.equal((await call(dev, 'POST', '/phone/screen/type', { text: '' })).status, 400);
 });
 
 // ── 結束 ─────────────────────────────────────────────────────────
