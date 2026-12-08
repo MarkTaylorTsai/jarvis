@@ -45,7 +45,8 @@ export class Tasks extends EventEmitter {
     };
     worker.on('text', (d) => { text += d; task.latest = text.slice(-240); });
     // 進度：記下最近做的幾步，使用者問「做到哪了」時答得出來。
-    worker.on('tool', (name, input) => { task.steps.push({ at: Date.now(), label: stepLabel(name, input) }); if (task.steps.length > 8) task.steps.shift(); });
+    // 留最近 60 步：大腦看最後 5 步就夠，手機 App 的工作詳情要看整串。
+    worker.on('tool', (name, input) => { task.steps.push({ at: Date.now(), label: stepLabel(name, input) }); if (task.steps.length > 60) task.steps.shift(); this.emit('step', task); });
     worker.on('done', (r) => {
       if (task.swallow) { task.swallow = false; return; }     // 中途改指示時被打斷的那一輪：不算做完
       finish(r.ok ? 'done' : 'failed', r.result || text, r.ok ? '' : r.error);
@@ -95,6 +96,7 @@ export class Tasks extends EventEmitter {
     if (t.status !== 'running') return false;
     t.changes++;
     t.steps.push({ at: Date.now(), label: '收到新的指示：' + message.replace(/\s+/g, ' ').slice(0, 40) });
+    this.emit('step', t);
     t.arm();
     w.send(`使用者中途有新的指示（你剛才做到一半的步驟已經先停下來了）：\n${message}\n\n前面已經做好的部分保留，照這個新的指示調整之後繼續把工作做完；新的指示跟原本的要求衝突時，以新的為準。`);
     return true;
