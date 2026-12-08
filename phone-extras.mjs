@@ -3,6 +3,7 @@
 //   B. 晨間簡報卡（phone-briefing.mjs）
 //   C. 主機狀態燈（phone-hosts.mjs）
 //   D. 手機遠端看螢幕（phone-remote.mjs）
+//   E. 鎖定畫面小工具的摘要、即時動態（phone-glance.mjs）
 //   F. 一鍵語音捷徑「問 Jarvis」：POST /phone/ask 送出一句話，最多等一下下，把 Jarvis 的回答直接帶回去給 Siri 唸
 // 主程式只要：startExtras(...) 建好，把 extras.routes 接到 Phone 的 routes，再在確認流程裡呼叫 extras.consent(...)。
 // 這個檔不引用 Electron（截圖、滑鼠鍵盤、閒置時間由主程式用函式傳進來），單元測試可以直接跑。
@@ -11,6 +12,7 @@ import { Inbox, watchPatrol, textMeaning } from './phone-inbox.mjs';
 import { Briefing } from './phone-briefing.mjs';
 import { HostWatch } from './phone-hosts.mjs';
 import { remoteControl } from './phone-remote.mjs';
+import { glance } from './phone-glance.mjs';
 import { alertAll } from './phone-push.mjs';
 
 export { textMeaning };
@@ -41,9 +43,12 @@ export function startExtras(o) {
   const routeList = [inbox.routes(), briefing.routes(), hosts.routes()];
   if (remote) routeList.push(remote.routes);
   routeList.push(askRoute({ phone, now }));
+  const glanceOpts = o.glance || {};
+  const look = glance({ phone, apns, tasks: o.tasks, inbox, hosts, log, now, name: o.name || '', ...glanceOpts });
+  routeList.push(look.routes);
   const timers = [briefing, hosts];
   const ex = {
-    inbox, briefing, hosts, remote,
+    inbox, briefing, hosts, remote, glance: look,
     // 交給 phone.mjs 的 routes：一個一個問，第一個認得這個路徑的回答。
     routes: async (method, p, query, dev, body) => {
       for (const r of routeList) { const out = await r(method, p, query, dev, body); if (out) return out; }
@@ -66,7 +71,7 @@ export function startExtras(o) {
     attachPatrol(patrol) { if (patrol) watchPatrol({ inbox, patrol, log }); },
     // 主程式啟動完、該接的都接好了之後呼叫：重開前留下、已經接不回去的確認標成失效；開始排程。
     ready() { inbox.expireOrphans(); for (const x of timers) x.start?.(); },
-    stop() { for (const x of timers) x.stop?.(); },
+    stop() { for (const x of timers) x.stop?.(); look.stop(); },
   };
   return ex;
 }

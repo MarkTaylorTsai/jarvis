@@ -28,6 +28,7 @@ const fakeApns = {
 };
 
 let extras;
+const alerts = () => pushes.filter((x) => x.headers['apns-push-type'] === 'alert');
 const phone = new Phone({ dir: root, name: 'Windows', port: 0, publicUrl: 'https://example.test', routes: (...a) => extras.routes(...a) });
 await phone.start();
 
@@ -86,7 +87,13 @@ const screen = {
   notify: (title, body) => screenWorld.notes.push(body),
 };
 const logs = [];
-extras = startExtras({ phone, apns: () => fakeApns, dataDir: root, name: 'Windows', log: (s) => logs.push(s), hostRun, screen: { ...screen, settle: 0 } });
+const { Tasks } = await import('../tasks.mjs');
+class FW extends EventEmitter { start() {} send() {} stop() {} async interrupt() {} }
+const glanceWorkers = [];
+const liveTasks = new Tasks({ makeWorker: () => { const w = new FW(); glanceWorkers.push(w); return w; } });
+let glanceClock = Date.now();
+extras = startExtras({ phone, apns: () => fakeApns, dataDir: root, name: 'Windows', log: (s) => logs.push(s), hostRun, screen: { ...screen, settle: 0 },
+  tasks: liveTasks, glance: { now: () => glanceClock, startAfter: 120000, updateGap: 20000, bgGap: 50 } });
 extras.hosts.now = () => hostClock;
 extras.attachPatrol(patrol);
 
@@ -103,10 +110,10 @@ await t('A 確認：同意會送回原來的流程、從待決定移掉、只推
   let got = null;
   const done = extras.consent({ question: '要刪除 old.log 嗎？', detail: 'Remove-Item old.log', source: 'task', what: '背景工作「整理磁碟」要做的' }, (a) => { got = a; });
   await sleep(20);
-  assert.equal(pushes.length, 1);
-  assert.equal(pushes[0].headers['apns-push-type'], 'alert');
-  assert.equal(pushes[0].payload.kind, 'inbox');
-  assert.match(pushes[0].payload.aps.alert.title, /待你決定：要刪除 old\.log 嗎/);
+  assert.equal(alerts().length, 1);
+  assert.equal(alerts()[0].headers['apns-push-type'], 'alert');
+  assert.equal(alerts()[0].payload.kind, 'inbox');
+  assert.match(alerts()[0].payload.aps.alert.title, /待你決定：要刪除 old\.log 嗎/);
   const l = await call(dev, 'GET', '/phone/inbox');
   assert.equal(l.status, 200);
   assert.equal(l.body.open, 1);
@@ -153,7 +160,7 @@ await t('A 專案巡檢：要你決定的事進收件匣、同一件只推一次
   patrol.emit('report', report);
   patrol.emit('report', report);           // 下一輪還是一樣的問題
   await sleep(20);
-  assert.equal(pushes.length, 1, '同一件只推一次');
+  assert.equal(alerts().length, 1, '同一件只推一次');
   const x = (await call(dev, 'GET', '/phone/inbox')).body.items.find((i) => i.kind === 'patrol');
   assert.match(x.background, /口譯筆記/);
   assert.equal(x.source, '專案巡檢');
@@ -187,7 +194,6 @@ await t('A 重開之後：接不回去的確認標成失效，巡檢的留著', 
 // ── B. 晨間簡報卡 ────────────────────────────────────────────────
 {
   const { nightPosts } = await import('../phone-briefing.mjs');
-  const { Tasks } = await import('../tasks.mjs');
   const nightDir = path.join(root, 'night');
   fs.mkdirSync(path.join(nightDir, '2026-12-08'), { recursive: true });
   fs.writeFileSync(path.join(nightDir, '2026-12-08', '早報.txt'), `夜班早報 12/08 晚上
@@ -288,19 +294,19 @@ await t('C 異常要連續兩次才推、同一個問題不重推、恢復時推
   pushes.length = 0;
   hostWorld.sites = 502;
   hostClock += 5 * 60000; await extras.hosts.check();
-  assert.equal(pushes.length, 0, '第一次失敗先不推');
+  assert.equal(alerts().length, 0, '第一次失敗先不推');
   assert.equal(extras.hosts.view().checks.find((x) => x.id === 'translate').statusText, '剛剛沒回應，再確認中');
   hostClock += 5 * 60000; await extras.hosts.check();
-  assert.equal(pushes.length, 2, '兩個網站各推一次');
-  assert.match(pushes[0].payload.aps.alert.title, /^異常：/);
-  assert.equal(pushes[0].payload.kind, 'hosts');
+  assert.equal(alerts().length, 2, '兩個網站各推一次');
+  assert.match(alerts()[0].payload.aps.alert.title, /^異常：/);
+  assert.equal(alerts()[0].payload.kind, 'hosts');
   hostClock += 5 * 60000; await extras.hosts.check();
-  assert.equal(pushes.length, 2, '同一個問題不重推');
+  assert.equal(alerts().length, 2, '同一個問題不重推');
   assert.equal(extras.hosts.view().summary.bad, 2);
   hostWorld.sites = 200;
   hostClock += 5 * 60000; await extras.hosts.check();
-  assert.equal(pushes.length, 4);
-  assert.match(pushes[3].payload.aps.alert.title, /^恢復正常：/);
+  assert.equal(alerts().length, 4);
+  assert.match(alerts()[3].payload.aps.alert.title, /^恢復正常：/);
 });
 
 await t('C 晚上讓給台電法律案：模型服務停著不算異常；白天停著才算', async () => {
@@ -312,16 +318,16 @@ await t('C 晚上讓給台電法律案：模型服務停著不算異常；白天
   assert.match(v.owner.text, /06:15 還給即時翻譯/);
   assert.equal(v.checks[0].state, 'ok');
   assert.ok(v.checks[0].details.some((d) => /讓出時段，正常/.test(d.value)));
-  assert.equal(pushes.length, 0);
+  assert.equal(alerts().length, 0);
   hostClock = new Date(2026, 11, 10, 7, 0).getTime();
   await extras.hosts.check(); hostClock += 5 * 60000; v = await extras.hosts.check();
   assert.equal(v.checks[0].state, 'bad');
   assert.match(v.checks[0].text, /語音辨識.*沒回應/);
-  assert.equal(pushes.length, 1);
+  assert.equal(alerts().length, 1);
   hostWorld.dgx = 'down';
   hostClock += 5 * 60000; v = await extras.hosts.check();
   assert.match(v.checks[0].text, /連不上 DGX/);
-  assert.equal(pushes.length, 1, '還是同一台異常，不重推');
+  assert.equal(alerts().length, 1, '還是同一台異常，不重推');
   hostWorld.dgx = 'ok';
   hostClock += 5 * 60000; await extras.hosts.check();
 });
@@ -404,6 +410,72 @@ await t('F 問 Jarvis：要簽章、送進大腦、等到回答一起帶回去�
   const slow = await call(dev, 'POST', '/phone/ask', { text: '幫我查一下', wait: 0.5 });
   assert.equal(slow.body.answered, false);
   assert.equal((await call(dev, 'POST', '/phone/ask', { text: '  ' })).status, 400);
+});
+
+// ── E. 小工具摘要、即時動態 ──────────────────────────────────────
+await t('E 小工具摘要：要簽章、工作數、待決定、主機狀態；數字變了送背景推播（不跳通知）', async () => {
+  assert.equal((await call(null, 'GET', '/phone/summary')).status, 401);
+  pushes.length = 0;
+  const task = liveTasks.start('長時間的報告', '寫報告');
+  await sleep(120);
+  const r = await call(dev, 'GET', '/phone/summary');
+  assert.equal(r.status, 200);
+  assert.equal(r.body.running, 1);
+  assert.deepEqual(r.body.runningTitles, ['長時間的報告']);
+  assert.equal(typeof r.body.pending, 'number');
+  assert.equal(r.body.hosts.total, 5);
+  const bg = pushes.filter((x) => x.headers['apns-push-type'] === 'background');
+  assert.equal(bg.length, 1);
+  assert.equal(bg[0].headers['apns-priority'], '5');
+  assert.equal(bg[0].payload.aps['content-available'], 1);
+  assert.equal(bg[0].payload.aps.alert, undefined, '背景推播不跳通知');
+  assert.equal(bg[0].payload.summary.running, 1);
+  task.__keep = true;
+});
+
+await t('E 即時動態：權杖要簽章、跑超過兩分鐘遠端開始、每步更新（節流）、做完結束', async () => {
+  const task = liveTasks.running()[0];
+  assert.equal((await call(null, 'POST', '/phone/activity', { kind: 'start-token', token: 'cd'.repeat(32) })).status, 401);
+  assert.equal((await call(dev, 'POST', '/phone/activity', { kind: 'start-token', token: 'not hex' })).status, 400);
+  assert.equal((await call(dev, 'POST', '/phone/activity', { kind: 'start-token', token: 'cd'.repeat(32) })).status, 200);
+  pushes.length = 0;
+  extras.glance.scan();
+  await sleep(20);
+  assert.equal(pushes.filter((x) => x.headers['apns-push-type'] === 'liveactivity').length, 0, '還沒跑滿兩分鐘');
+  glanceClock = Date.now() + 121000;
+  extras.glance.scan();
+  await sleep(20);
+  const start = pushes.find((x) => x.headers['apns-push-type'] === 'liveactivity');
+  assert.ok(start);
+  assert.equal(start.headers['apns-topic'], 'uk.marktsai.jarvis.push-type.liveactivity');
+  assert.equal(start.payload.aps.event, 'start');
+  assert.equal(start.payload.aps['attributes-type'], 'JarvisTaskAttributes');
+  assert.equal(start.payload.aps.attributes.task, 't' + task.id);
+  assert.equal(start.payload.aps['content-state'].title, '長時間的報告');
+  extras.glance.scan();
+  await sleep(20);
+  assert.equal(pushes.filter((x) => x.payload.aps.event === 'start').length, 1, '同一件只開一次');
+  // App 把更新權杖交回來，之後每一步更新
+  assert.equal((await call(dev, 'POST', '/phone/activity', { kind: 'update-token', task: 't' + task.id, token: 'ef'.repeat(32) })).status, 200);
+  const first = pushes.filter((x) => x.payload.aps.event === 'update');
+  assert.equal(first.length, 1);
+  assert.equal(first[0].headers['apns-priority'], '5');
+  glanceWorkers[glanceWorkers.length - 1].emit('tool', 'Read', { file_path: 'C:\\x\\報告.md' });
+  await sleep(20);
+  assert.equal(pushes.filter((x) => x.payload.aps.event === 'update').length, 1, '20 秒內不重複更新');
+  glanceClock += 21000;
+  extras.glance.scan();
+  await sleep(20);
+  const ups = pushes.filter((x) => x.payload.aps.event === 'update');
+  assert.equal(ups.length, 2, '節流過了就補送');
+  assert.equal(ups[1].payload.aps['content-state'].step, '讀 報告.md');
+  glanceWorkers[glanceWorkers.length - 1].emit('done', { ok: true, result: '好了' });
+  await sleep(20);
+  const end = pushes.find((x) => x.payload.aps.event === 'end');
+  assert.ok(end);
+  assert.equal(end.payload.aps['content-state'].statusText, '完成');
+  assert.ok(end.payload.aps['dismissal-date'] > end.payload.aps.timestamp);
+  assert.equal(extras.glance.state().acts['t' + task.id], undefined);
 });
 
 // ── 結束 ─────────────────────────────────────────────────────────
