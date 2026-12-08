@@ -3,6 +3,7 @@
 //   B. 晨間簡報卡（phone-briefing.mjs）
 //   C. 主機狀態燈（phone-hosts.mjs）
 //   D. 手機遠端看螢幕（phone-remote.mjs）
+//   F. 一鍵語音捷徑「問 Jarvis」：POST /phone/ask 送出一句話，最多等一下下，把 Jarvis 的回答直接帶回去給 Siri 唸
 // 主程式只要：startExtras(...) 建好，把 extras.routes 接到 Phone 的 routes，再在確認流程裡呼叫 extras.consent(...)。
 // 這個檔不引用 Electron（截圖、滑鼠鍵盤、閒置時間由主程式用函式傳進來），單元測試可以直接跑。
 import path from 'node:path';
@@ -39,6 +40,7 @@ export function startExtras(o) {
   const remote = o.screen ? remoteControl({ ...o.screen, log, name: o.name || '', now }) : null;
   const routeList = [inbox.routes(), briefing.routes(), hosts.routes()];
   if (remote) routeList.push(remote.routes);
+  routeList.push(askRoute({ phone, now }));
   const timers = [briefing, hosts];
   const ex = {
     inbox, briefing, hosts, remote,
@@ -67,4 +69,33 @@ export function startExtras(o) {
     stop() { for (const x of timers) x.stop?.(); },
   };
   return ex;
+}
+
+// F. 「問 Jarvis」（Siri、捷徑、動作按鈕）：跟 App 裡打字送出一樣進收件匣、交給大腦，
+// 再等最多 wait 秒（預設 20、最多 25：Siri 等不了太久），有回答就一起帶回去；來不及就說好了會推播。
+// POST /phone/ask { text, cid, wait } → { seq, answered, reply }
+export function askRoute({ phone, now = Date.now, poll = 300 }) {
+  return async (method, p, query, dev, body) => {
+    if (method !== 'POST' || p !== '/phone/ask') return null;
+    let b;
+    try { b = JSON.parse(Buffer.from(body || '').toString('utf8') || '{}'); } catch { return { code: 400, body: { error: '格式不對' } }; }
+    const text = String(b.text || '').trim().slice(0, 4000);
+    if (!text) return { code: 400, body: { error: '沒有內容' } };
+    const cid = String(b.cid || '').slice(0, 80);
+    let seq = cid && phone.cids.get(cid);
+    if (!seq) {
+      const msg = phone.post({ from: 'me', device: dev, cid: cid || undefined, text, via: 'shortcut' });
+      seq = msg.seq;
+      if (cid) phone.cids.set(cid, seq);
+      phone.enqueue(() => phone.prepare(dev, text, [], msg));
+    }
+    const wait = Math.min(25, Math.max(0, Number(b.wait ?? 20))) * 1000;
+    const until = now() + wait;
+    for (;;) {
+      const reply = phone.messages.filter((m) => m.seq > seq && m.from === 'jarvis' && m.text);
+      if (reply.length) return { code: 200, body: { seq, answered: true, reply: reply.map((m) => m.text).join('\n\n').slice(0, 4000) } };
+      if (now() >= until) return { code: 200, body: { seq, answered: false, reply: '' } };
+      await new Promise((r) => setTimeout(r, poll));
+    }
+  };
 }

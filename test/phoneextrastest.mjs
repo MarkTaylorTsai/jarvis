@@ -388,6 +388,24 @@ await t('D 打字：送得出去，內容不進紀錄；不能送的按鍵擋掉
   assert.equal((await call(dev, 'POST', '/phone/screen/type', { text: '' })).status, 400);
 });
 
+// ── F. 一鍵語音捷徑 ──────────────────────────────────────────────
+await t('F 問 Jarvis：要簽章、送進大腦、等到回答一起帶回去；等不到就回沒答完', async () => {
+  assert.equal((await call(null, 'POST', '/phone/ask', { text: '今天天氣' })).status, 401);
+  const heard = [];
+  const onMsg = (m) => { heard.push(m); setTimeout(() => phone.answer(m, '今天台北晴，最高 22 度。'), 200); };
+  phone.on('message', onMsg);
+  const r = await call(dev, 'POST', '/phone/ask', { text: '今天天氣怎樣', cid: 'siri-1', wait: 5 });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.answered, true);
+  assert.equal(r.body.reply, '今天台北晴，最高 22 度。');
+  assert.equal(heard[0].text, '今天天氣怎樣');
+  assert.equal(heard[0].userId, 'phone:' + dev.id, '回答送回手機這邊');
+  phone.off('message', onMsg);
+  const slow = await call(dev, 'POST', '/phone/ask', { text: '幫我查一下', wait: 0.5 });
+  assert.equal(slow.body.answered, false);
+  assert.equal((await call(dev, 'POST', '/phone/ask', { text: '  ' })).status, 400);
+});
+
 // ── 結束 ─────────────────────────────────────────────────────────
 phone.stop();
 extras.stop?.();
