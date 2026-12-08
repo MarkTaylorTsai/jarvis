@@ -1,0 +1,144 @@
+diff --git a/main.mjs b/main.mjs
+index cfb2036..aa09d00 100644
+--- a/main.mjs
++++ b/main.mjs
+@@ -19,6 +19,7 @@ import { readAnswer, isStandby, callsJarvis } from './answer.mjs';
+ import { looksUnfinished, endpointOptions } from './endpoint.mjs';
+ import { Tasks, describeTask } from './tasks.mjs';
+ import { taskBoard, watchTasks } from './phone-tasks.mjs';
++import { startExtras } from './phone-extras.mjs';
+ import { Peer, loadPeerConfig, peerTaskNote } from './peer.mjs';
+ import { Judge, isEcho, overheardPrompt, verdictText } from './judge.mjs';
+ import { Observer } from './observer.mjs';
+@@ -58,6 +59,7 @@ let holding = null;            // 主動開口的這一輪：大腦的話先收
+ let pendingSurprise = null;    // 準備好、但你不在電腦前而還沒說的話：{ lines, at }
+ let line = null;               // LINE 官方帳號（line.mjs），沒設定就是 null
+ let phone = null;              // iPhone 的 Jarvis App（phone.mjs），沒設定就是 null。訊息流程跟 LINE 共用（lineTurn、lineQueue…）
++let extras = null;             // 手機 App 的加值功能（phone-extras.mjs）：待你決定、晨間簡報、主機狀態、遠端看螢幕、小工具、問 Jarvis
+ let pairWin = null;            // 配對 iPhone 的視窗
+ let lineTurn = null;           // 正在處理的 LINE 訊息：{ userId, text, voice, images, heard, replyToken, at, blocks, cur, typing }
+ let lineAsk = null;            // 正在 LINE 上等你回答「可以嗎」：{ resolve, timer, msg, at }
+@@ -800,13 +802,21 @@ function deliverDue() {
+ 
+ // ── 口頭確認 ──────────────────────────────────────────────────────────
+ // question：唸出來的問題；detail：實際要執行的內容，顯示在畫面和通知上，讓你看得到真正要做什麼。
+-function askConsent(question, detail) {
++function askConsent(question, detail, inbox = true) {
+   return new Promise((resolve) => {
+     settleConfirm(false);
+     hush();
+-    const mine = { resolve, tries: 0, timer: null };
++    let fromPhone = null;
++    const mine = { resolve: (v) => { fromPhone?.('你在電腦前回答了，或等太久當作不要'); resolve(v); }, tries: 0, timer: null };
+     mine.timer = setTimeout(() => { if (confirm === mine) { settleConfirm(false); if (state === 'listening') { send('stop-listening'); setState('thinking'); } } }, 90000);
+     confirm = mine;
++    // 同一件也放進手機 App 的「待你決定」：從手機回覆跟口頭回答一樣算數。
++    if (inbox) fromPhone = extras?.consent({ question, detail, source: 'voice' }, ({ yes, text }) => {
++      if (confirm !== mine) return;
++      if (text) brain?.note(`使用者從手機回覆「${String(question).slice(0, 60)}」：${text}`);
++      settleConfirm(yes);
++      if (state === 'listening') { send('stop-listening'); setState('thinking'); }
++    }) || null;
+     if (detail) { send('caption', 'detail', '需要你同意：' + detail); notify('Jarvis 需要你同意', detail); }
+     const seq = speakSeq;
+     say(question);
+@@ -818,23 +828,35 @@ function askConsent(question, detail) {
+ let consentChain = Promise.resolve();
+ function backgroundConsent(task, question, detail) {
+   notify('Jarvis 背景工作「' + task.title + '」等你同意', detail || question);
++  // 手機 App 的「待你決定」也放一件：在手機回覆就不用等 Jarvis 有空開口問。
++  let phoneAnswer, asking = null;
++  const done = extras?.consent({ question, detail, source: 'task', what: `背景工作「${task.title}」要做的` }, ({ yes, text }) => {
++    phoneAnswer = yes;
++    if (asking && confirm === asking) { settleConfirm(yes); if (state === 'listening') { send('stop-listening'); setState('thinking'); } }
++    if (text && !yes) setTimeout(() => tasks.tell(task.id, `使用者對「${String(question).slice(0, 80)}」的回覆（那一步先不做）：${text}`).catch?.(() => {}), 500);
++  });
+   const job = consentChain.then(async () => {
+     const until = Date.now() + 10 * 60000;
+     while (!(state === 'idle' && !confirm && turnDone)) {
++      if (phoneAnswer !== undefined) return phoneAnswer;
+       if (Date.now() > until || task.status !== 'running') return false;
+       await new Promise((r) => setTimeout(r, 400));
+     }
++    if (phoneAnswer !== undefined) return phoneAnswer;
+     if (task.status !== 'running') return false;
+     setState('speaking');
+     turnDone = true;
+     sentencesQueued = sentencesPlayed = 0;
+     send('chime');
+     send('caption', 'user', '〔背景工作〕' + task.title);
+-    const ok = await askConsent('背景的「' + task.title + '」要先問你：' + question, detail);
++    const p = askConsent('背景的「' + task.title + '」要先問你：' + question, detail, false);
++    asking = confirm;
++    const ok = await p;
+     if (state === 'thinking') setState('idle');
+     return ok;
+   });
+   consentChain = job.catch(() => {});
++  job.finally(() => done?.('已經回答了，或等太久當作不要')).catch(() => {});
+   return job;
+ }
+ 
+@@ -1215,6 +1237,8 @@ app.whenReady().then(async () => {
+   if (!TESTING) startPhone();          // 要在大腦之前：大腦的工具清單裡有「傳檔案到手機」
+   if (!TESTING) startPatrol();
+   if (!TESTING) startNightShift();
++  extras?.attachPatrol(patrol);        // 巡檢要你決定的事也進手機的「待你決定」
++  extras?.ready();
+   tasks.on('change', () => { send('tasks', tasks.running().map((t) => t.title)); trayTip(); updateBarge(); });
+   startBrain();
+   if (cfg.bargeIn) {
+@@ -1485,7 +1509,17 @@ function startPhone() {
+   const name = c.name || (process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'Mac' : os.hostname());
+   const board = taskBoard({ tasks, peer: () => peer, name });
+   phone = new Phone({ dir: dataDir, name, port: c.port, publicUrl: c.publicUrl, pushPreview: c.pushPreview !== false, apns: getApns, log,
+-    ...lineMedia(), transcribe: (pcm) => stt.transcribe(pcm), speak: (text) => tts.synth(text), routes: board.routes });
++    ...lineMedia(), transcribe: (pcm) => stt.transcribe(pcm), speak: (text) => tts.synth(text),
++    routes: async (...a) => board.routes(...a) || (extras ? await extras.routes(...a) : null) });
++  // 加值功能（phone-extras.mjs）：一樣只有配對過、簽章驗過的手機用得到。設定在 config.json 的 phone.briefing、phone.hosts（都可以不寫）。
++  extras = startExtras({ phone, apns: getApns, dataDir, name, log, tasks, peer: () => peer, planner: () => assist?.planner, nightCfg: () => nightConfig(cfg),
++    briefing: c.briefing, hostsCfg: () => cfg.phone?.hosts,
++    screen: {
++      look: (w) => control.look(w), click: (x, y, b, n) => control.click(x, y, b, n), type: (t) => control.type(t), keys: (k) => control.keys(k),
++      idle: () => ({ seconds: powerMonitor.getSystemIdleTime(), locked: powerMonitor.getSystemIdleState(60) === 'locked', own: !!control && (control.inflight > 0 || Date.now() - control.ownAt < 3000) }),
++      busy: () => (!control ? '這台電腦沒有滑鼠鍵盤控制' : nightshift?.screenBusy() ? '夜班正在操作畫面' : control.hold ? '現在先別動手（' + control.hold + '）' : ''),
++      notify: (t, b) => notify(t, b),
++    } });
+   watchTasks({ board, phone, tasks, peer: () => peer });
+   phone.on('message', onChatMessage);
+   phone.on('paired', (d) => { notify('Jarvis 手機 App', `「${d.name}」配對好了，之後可以用 App 跟我聊天、傳檔案、通話。`); pairWin?.close(); if (tray) tray.setContextMenu(trayMenu()); });
+@@ -1619,10 +1653,19 @@ let lineAskChain = Promise.resolve();
+ function lineConsent(msg, question, detail) {
+   const job = lineAskChain.then(() => new Promise((resolve) => {
+     if (!chanOf(msg)) { resolve(false); return; }
+-    const a = { resolve, msg, timer: null, at: Date.now() };
+-    a.timer = setTimeout(() => { if (lineAsk === a) { lineAsk = null; resolve(false); lineSend({ userId: msg.userId }, '等不到你回答，那一步我就不做了。'); } }, 10 * 60000);
++    const a = { resolve: (v) => { a.done?.('已經在對話裡回答了，或等太久當作不要'); resolve(v); }, msg, timer: null, at: Date.now() };
++    a.timer = setTimeout(() => { if (lineAsk === a) { lineAsk = null; a.resolve(false); lineSend({ userId: msg.userId }, '等不到你回答，那一步我就不做了。'); } }, 10 * 60000);
+     lineAsk = a;
+     const q = String(question).replace(/完整(指令|內容)在畫面上。?/g, '');
++    // 手機 App 的「待你決定」也放一件，在那裡回覆跟在對話裡回「可以／不要」一樣。
++    a.done = extras?.consent({ question: q, detail, source: 'chat' }, ({ yes, text }) => {
++      if (lineAsk !== a) return;
++      lineAsk = null;
++      clearTimeout(a.timer);
++      if (text) brain?.note(`使用者從手機的「待你決定」回覆「${q.slice(0, 60)}」：${text}`);
++      a.resolve(yes);
++      lineSend({ userId: msg.userId }, yes ? '（你在「待你決定」按了同意，我照做。）' : '（你在「待你決定」回覆了，這一步先不做。）');
++    }) || null;
+     lineSend(msg, `要先問你：${q}${detail ? '\n實際要做的是：' + detail : ''}\n回「可以」我才做，其他回答都當作不要。`, ['可以', '不要']);
+   }));
+   lineAskChain = job.catch(() => {});
+diff --git a/phone.mjs b/phone.mjs
+index 7ed3d08..13bd00a 100644
+--- a/phone.mjs
++++ b/phone.mjs
+@@ -307,7 +307,7 @@ export class Phone extends EventEmitter {
+     if (req.method === 'POST' && p === '/phone/unpair') { this.unpair(dev, '（手機自己取消的）'); return json(res, 200, { ok: true }); }
+     if (req.method === 'GET' && p === '/phone/me') return json(res, 200, { computer: this.o.name, computerId: this.id, device: this.list().find((d) => d.id === dev), last: this.seq });
+     // 主程式加掛的路徑（例如 phone-tasks.mjs 的背景工作清單）：一樣要先通過上面的簽章驗證。
+-    const extra = await this.o.routes?.(req.method, p, query, dev);
++    const extra = await this.o.routes?.(req.method, p, query, dev, body);
+     if (extra) return json(res, extra.code || 200, extra.body);
+     return fail(res, 404, 'not found');
+   }
