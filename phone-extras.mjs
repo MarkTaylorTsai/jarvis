@@ -1,12 +1,17 @@
 // 手機 App 的加值功能，組在一起交給主程式：
 //   A. 待你決定收件匣（phone-inbox.mjs）
+//   B. 晨間簡報卡（phone-briefing.mjs）
 // 主程式只要：startExtras(...) 建好，把 extras.routes 接到 Phone 的 routes，再在確認流程裡呼叫 extras.consent(...)。
 // 這個檔不引用 Electron（截圖、滑鼠鍵盤、閒置時間由主程式用函式傳進來），單元測試可以直接跑。
+import path from 'node:path';
 import { Inbox, watchPatrol, textMeaning } from './phone-inbox.mjs';
+import { Briefing } from './phone-briefing.mjs';
 import { alertAll } from './phone-push.mjs';
 
 export { textMeaning };
 
+// o：{ phone, apns（Apns 或回傳它的函式）, dataDir, name, log, now,
+//      tasks, peer() , planner(), nightCfg() → { logDir }, briefing: { at, enabled }（預設值） }
 export function startExtras(o) {
   const { phone, apns, dataDir, log = () => {}, now = Date.now } = o;
   const ctx = { phone, apns, log };
@@ -14,9 +19,17 @@ export function startExtras(o) {
     dir: dataDir, now, log,
     push: (x) => alertAll(ctx, { title: '待你決定：' + x.title.slice(0, 60), body: x.background || x.source || '', kind: 'inbox', id: x.id }),
   });
-  const routeList = [inbox.routes()];
+  const briefing = new Briefing({
+    dir: dataDir, now, log, tasks: o.tasks, peer: o.peer || (() => null), planner: o.planner || (() => null), inbox,
+    nightDir: () => o.nightCfg?.()?.logDir || path.join(dataDir, 'nightshift'),
+    nightState: () => path.join(dataDir, 'nightshift-state.json'),
+    defaults: o.briefing,
+    push: (c) => alertAll(ctx, { title: c.title, body: c.summary, kind: 'briefing', id: c.id }),
+  });
+  const routeList = [inbox.routes(), briefing.routes()];
+  const timers = [briefing];
   const ex = {
-    inbox,
+    inbox, briefing,
     // 交給 phone.mjs 的 routes：一個一個問，第一個認得這個路徑的回答。
     routes: async (method, p, query, dev, body) => {
       for (const r of routeList) { const out = await r(method, p, query, dev, body); if (out) return out; }
@@ -37,8 +50,9 @@ export function startExtras(o) {
       return (why) => inbox.close(x.id, why || '已經在別的地方回答了');
     },
     attachPatrol(patrol) { if (patrol) watchPatrol({ inbox, patrol, log }); },
-    // 主程式啟動完、該接的都接好了之後呼叫：重開前留下、已經接不回去的確認標成失效。
-    ready() { inbox.expireOrphans(); },
+    // 主程式啟動完、該接的都接好了之後呼叫：重開前留下、已經接不回去的確認標成失效；開始排程。
+    ready() { inbox.expireOrphans(); for (const x of timers) x.start?.(); },
+    stop() { for (const x of timers) x.stop?.(); },
   };
   return ex;
 }

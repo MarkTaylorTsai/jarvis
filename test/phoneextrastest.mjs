@@ -157,6 +157,92 @@ await t('A 重開之後：接不回去的確認標成失效，巡檢的留著', 
   assert.equal(l.items.find((i) => i.title === '要不要換資料庫？').status, 'open');
 });
 
+// ── B. 晨間簡報卡 ────────────────────────────────────────────────
+{
+  const { nightPosts } = await import('../phone-briefing.mjs');
+  const { Tasks } = await import('../tasks.mjs');
+  const nightDir = path.join(root, 'night');
+  fs.mkdirSync(path.join(nightDir, '2026-12-08'), { recursive: true });
+  fs.writeFileSync(path.join(nightDir, '2026-12-08', '早報.txt'), `夜班早報 12/08 晚上
+
+【發了什麼】
+LinkedIn：沒發也沒互動。Chrome 的 LinkedIn 還是停在登入頁。
+YouTube（今晚做好 1 長 3 短）：
+長片「Claude Code Skills vs MCP vs Hooks」8 分 28 秒，排 12/09 凌晨 4:00 https://youtu.be/fv3Wowqk-90
+Short 1「MCP Server Ate 12,496 Tokens」排 12/09 中午 12:00 https://youtube.com/shorts/M_54Zs2DlZc
+
+【表現】
+YouTube 48 小時觀看 142
+
+【卡住、要你處理】
+1. LinkedIn 要重新登入。
+2. 其他沒有。
+`);
+  fs.writeFileSync(path.join(root, 'nightshift-state.json'), JSON.stringify({ nights: { '2026-12-08': { phases: { make: { status: 'done' }, linkedin: { status: 'done' }, upload: { status: 'done' }, wrapup: { status: 'failed' } } } } }));
+  class W extends EventEmitter { start() {} send() {} stop() {} async interrupt() {} }
+  const ws = [];
+  const tasks = new Tasks({ makeWorker: () => { const w = new W(); ws.push(w); return w; } });
+  tasks.start('整理會議記錄', '整理'); tasks.start('掃描弱點', '掃描'); tasks.start('寫週報', '寫');
+  ws[0].emit('done', { ok: true, result: '好了' });
+  ws[1].emit('done', { ok: false, error: '登入過期' });
+  const planner = { reminders: () => [{ id: 1, text: '跟 MIA 開會', at: new Date(2026, 11, 9, 10, 0).getTime() }, { id: 2, text: '下週的事', at: new Date(2026, 11, 15, 9, 0).getTime() }], todos: () => [{ id: 3, text: '回覆宇祥' }] };
+  let clock = new Date(2026, 11, 9, 3, 59).getTime();
+  const sent = [];
+  // 用 extras 裡那一份（API 才是同一個），換成測試用的時鐘和資料。
+  const b = extras.briefing;
+  Object.assign(b.o, { tasks, planner: () => planner, nightDir: () => nightDir, nightState: () => path.join(root, 'nightshift-state.json'), push: (c) => sent.push(c) });
+  b.now = () => clock;
+
+  await t('B 早報解析：YouTube 每支一行、LinkedIn 那一行、要你處理的事', async () => {
+    const p = nightPosts(fs.readFileSync(path.join(nightDir, '2026-12-08', '早報.txt'), 'utf8'));
+    assert.deepEqual(p.youtube.map((v) => [v.kind, v.title]), [['長片', 'Claude Code Skills vs MCP vs Hooks'], ['Short', 'MCP Server Ate 12,496 Tokens']]);
+    assert.match(p.linkedin[0], /沒發也沒互動/);
+    assert.deepEqual(p.stuck, ['1. LinkedIn 要重新登入。']);
+  });
+
+  await t('B 04:00 到了才推一次、同一天不重推，卡片內容齊全', async () => {
+    assert.equal(await b.tick(), false);
+    clock = new Date(2026, 11, 9, 4, 0, 10).getTime();
+    const c = await b.tick();
+    assert.ok(c);
+    assert.equal(await b.tick(), false, '同一天只送一次');
+    assert.equal(sent.length, 1);
+    assert.equal(c.title, '晨間簡報 12/9（週三）');
+    assert.match(c.summary, /YouTube 2 支.*工作完成 1、失敗 1.*今天提醒 1.*待決定 \d/);
+    const sec = Object.fromEntries(c.sections.map((s) => [s.key, s]));
+    assert.match(sec.night.lines.map((l) => l.text).join('\n'), /長片：「Claude Code Skills vs MCP vs Hooks」/);
+    assert.match(sec.night.lines.map((l) => l.text).join('\n'), /數字與早報 沒做完/);
+    assert.ok(sec.night.lines.some((l) => l.warn && /重新登入/.test(l.text)));
+    assert.deepEqual(sec.tasks.lines.map((l) => l.text), ['完成：「整理會議記錄」', '失敗：「掃描弱點」（登入過期）', '進行中：「寫週報」']);
+    assert.deepEqual(sec.today.lines.map((l) => l.text), ['10:00 提醒：跟 MIA 開會', '待辦：回覆宇祥']);
+    assert.match(c.speech, /晨間簡報/);
+    assert.match(c.full, /夜班早報/);
+  });
+
+  await t('B 找不到的欄位寫沒有資料，原因列在 missing', async () => {
+    clock = new Date(2026, 11, 11, 4, 1).getTime();
+    const c = b.make(clock, false);
+    assert.ok(c.missing.some((m) => /2026-12-10 晚上的早報/.test(m)));
+    assert.ok(c.sections[0].lines.some((l) => l.text === 'YouTube：沒有資料'));
+  });
+
+  await t('B API：要簽章、看今天的卡、改時間、馬上重做', async () => {
+    clock = new Date(2026, 11, 9, 8, 0).getTime();
+    assert.equal((await call(null, 'GET', '/phone/briefing')).status, 401);
+    const r = await call(dev, 'GET', '/phone/briefing');
+    assert.equal(r.status, 200);
+    assert.equal(r.body.card.id, '2026-12-09');
+    assert.equal(r.body.preview, false);
+    assert.equal((await call(dev, 'POST', '/phone/briefing/settings', { at: '25:00' })).status, 400);
+    const s = await call(dev, 'POST', '/phone/briefing/settings', { at: '9:30' });
+    assert.deepEqual(s.body.settings, { at: '09:30', enabled: true });
+    assert.equal((await call(dev, 'GET', '/phone/briefing/list')).body.cards[0].id, '2026-12-09');
+    const n = await call(dev, 'POST', '/phone/briefing/now', {});
+    assert.equal(n.status, 200);
+    assert.equal(sent.length, 1, '沒說要推就不推');
+  });
+}
+
 // ── 結束 ─────────────────────────────────────────────────────────
 phone.stop();
 extras.stop?.();
