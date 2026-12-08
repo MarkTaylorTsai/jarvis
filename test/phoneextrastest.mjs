@@ -60,7 +60,22 @@ const patrol = Object.assign(new EventEmitter(), {
   flush: async function () { this.flushed++; },
 });
 
-extras = startExtras({ phone, apns: () => fakeApns, dataDir: root, name: 'Windows', log: () => {} });
+// 假的主機檢查：DGX 的 ssh 輸出、網站回應都由測試決定，不會真的連出去。
+const hostWorld = { dgx: 'ok', sites: 200 };
+const dgxOut = () => hostWorld.dgx === 'down' ? { out: '', err: 'ssh: connect to host timed out' } : { out: `GPU=3, 45
+MEM=80.0/121.7
+PORT_18782=${hostWorld.dgx === 'engines-off' ? '000' : '200'}
+PORT_18785=${hostWorld.dgx === 'engines-off' ? '000' : '200'}
+PID_server=up
+PID_edge=up
+PID_cloudflared-named=up
+LOAD=0.1
+END=1`, err: '' };
+let hostClock = new Date(2026, 11, 9, 10, 0).getTime();
+const hostRun = { ssh: async () => dgxOut(), http: async (url) => (url.includes('/phone/me') ? { status: 401, ms: 5 } : { status: hostWorld.sites, body: '{"status":"ok","sessions":2}', ms: 5 }) };
+
+extras = startExtras({ phone, apns: () => fakeApns, dataDir: root, name: 'Windows', log: () => {}, hostRun });
+extras.hosts.now = () => hostClock;
 extras.attachPatrol(patrol);
 
 // ── A. 待你決定收件匣 ─────────────────────────────────────────────
@@ -242,6 +257,62 @@ YouTube 48 小時觀看 142
     assert.equal(sent.length, 1, '沒說要推就不推');
   });
 }
+
+// ── C. 主機狀態燈 ────────────────────────────────────────────────
+await t('C 都正常：DGX 細節、網站場次、兩台 Jarvis，顯示 DGX 現在給誰用', async () => {
+  assert.equal((await call(null, 'GET', '/phone/hosts')).status, 401);
+  const r = await call(dev, 'POST', '/phone/hosts/check', {});
+  assert.equal(r.status, 200);
+  assert.equal(r.body.summary.text, '5 項都正常');
+  assert.equal(r.body.owner.who, '即時翻譯');
+  assert.match(r.body.owner.text, /18:00 起讓給台電法律案/);
+  const dgx = r.body.checks[0];
+  assert.equal(dgx.id, 'dgx');
+  assert.ok(dgx.details.some((d) => d.label === '翻譯（Gemma）' && d.value === '正常回應'));
+  assert.ok(r.body.checks.find((x) => x.id === 'translate').details.some((d) => d.label === '正在進行的場次' && d.value === '2'));
+});
+
+await t('C 異常要連續兩次才推、同一個問題不重推、恢復時推一次', async () => {
+  pushes.length = 0;
+  hostWorld.sites = 502;
+  hostClock += 5 * 60000; await extras.hosts.check();
+  assert.equal(pushes.length, 0, '第一次失敗先不推');
+  assert.equal(extras.hosts.view().checks.find((x) => x.id === 'translate').statusText, '剛剛沒回應，再確認中');
+  hostClock += 5 * 60000; await extras.hosts.check();
+  assert.equal(pushes.length, 2, '兩個網站各推一次');
+  assert.match(pushes[0].payload.aps.alert.title, /^異常：/);
+  assert.equal(pushes[0].payload.kind, 'hosts');
+  hostClock += 5 * 60000; await extras.hosts.check();
+  assert.equal(pushes.length, 2, '同一個問題不重推');
+  assert.equal(extras.hosts.view().summary.bad, 2);
+  hostWorld.sites = 200;
+  hostClock += 5 * 60000; await extras.hosts.check();
+  assert.equal(pushes.length, 4);
+  assert.match(pushes[3].payload.aps.alert.title, /^恢復正常：/);
+});
+
+await t('C 晚上讓給台電法律案：模型服務停著不算異常；白天停著才算', async () => {
+  pushes.length = 0;
+  hostWorld.dgx = 'engines-off';
+  hostClock = new Date(2026, 11, 9, 23, 0).getTime();
+  let v = await extras.hosts.check(); hostClock += 5 * 60000; v = await extras.hosts.check();
+  assert.equal(v.owner.who, '台電法律案');
+  assert.match(v.owner.text, /06:15 還給即時翻譯/);
+  assert.equal(v.checks[0].state, 'ok');
+  assert.ok(v.checks[0].details.some((d) => /讓出時段，正常/.test(d.value)));
+  assert.equal(pushes.length, 0);
+  hostClock = new Date(2026, 11, 10, 7, 0).getTime();
+  await extras.hosts.check(); hostClock += 5 * 60000; v = await extras.hosts.check();
+  assert.equal(v.checks[0].state, 'bad');
+  assert.match(v.checks[0].text, /語音辨識.*沒回應/);
+  assert.equal(pushes.length, 1);
+  hostWorld.dgx = 'down';
+  hostClock += 5 * 60000; v = await extras.hosts.check();
+  assert.match(v.checks[0].text, /連不上 DGX/);
+  assert.equal(pushes.length, 1, '還是同一台異常，不重推');
+  hostWorld.dgx = 'ok';
+  hostClock += 5 * 60000; await extras.hosts.check();
+});
 
 // ── 結束 ─────────────────────────────────────────────────────────
 phone.stop();
