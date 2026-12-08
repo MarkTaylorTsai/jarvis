@@ -332,6 +332,14 @@ await t('C 晚上讓給台電法律案：模型服務停著不算異常；白天
   hostClock += 5 * 60000; await extras.hosts.check();
 });
 
+await t('C 設定關掉（例如 Mac 那台）：不檢查，API 回 404 讓 App 改看另一台', async () => {
+  const { HostWatch } = await import('../phone-hosts.mjs');
+  const off = new HostWatch({ dir: root, cfg: () => ({ enabled: false }), run: hostRun });
+  off.start();
+  assert.equal(off.timer, null);
+  assert.equal(await off.routes()('GET', '/phone/hosts'), null);
+});
+
 // ── D. 手機遠端看螢幕 ────────────────────────────────────────────
 await t('D 看螢幕：要簽章、回傳截圖和電腦前有沒有人', async () => {
   assert.equal((await call(null, 'GET', '/phone/screen?display=1')).status, 401);

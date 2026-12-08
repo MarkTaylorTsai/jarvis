@@ -6,6 +6,7 @@
 // 狀態從正常變異常（連續兩次才算，避免網路抖一下就吵）、或恢復正常時推播；同一個問題不重複推。
 // 這裡絕對不重開、停止或修改任何服務：DGX 上只讀檔案、看程序表、對本機的健康檢查網址發 GET。
 //
+// 設定（config.json 的 phone.hosts，可以不寫）：{ minutes: 5～10, enabled: false 就整個關掉, dgx, lend, sites, jarvis }
 // API：GET /phone/hosts  → { at, minutes, owner, summary, checks }
 //      POST /phone/hosts/check → 馬上看一次（30 秒內最多一次）
 import fs from 'node:fs';
@@ -130,6 +131,7 @@ export class HostWatch {
 
   start() {
     this.stop();
+    if (this.c().enabled === false) return;            // 設定 phone.hosts.enabled = false：這台不檢查（例如 Mac，交給 Windows 那台看）
     const loop = () => { this.timer = setTimeout(async () => { await this.check().catch((e) => this.log('主機狀態檢查出錯：' + e.message)); loop(); }, this.c().minutes * 60000); this.timer.unref?.(); };
     setTimeout(() => this.check().catch(() => {}), 20000).unref?.();
     loop();
@@ -205,6 +207,7 @@ export class HostWatch {
 
   routes() {
     return async (method, p) => {
+      if (!p.startsWith('/phone/hosts') || this.c().enabled === false) return null;   // 關掉時回 404，App 就改看另一台的
       if (method === 'GET' && p === '/phone/hosts') return { code: 200, body: this.view() };
       if (method === 'POST' && p === '/phone/hosts/check') {
         if (!this.busy && this.now() - (this.state.at || 0) < 30000) return { code: 200, body: { ...this.view(), note: '30 秒內剛看過，先給你剛才的結果' } };
