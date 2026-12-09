@@ -16,6 +16,7 @@ import { EventEmitter } from 'node:events';
 import { WebSocketServer } from 'ws';
 import { MediaError } from './media.mjs';
 import { safeName, prepareFile } from './files.mjs';
+import { paragraphize } from './textfmt.mjs';
 
 export const MAX_FILE = 200e6;          // 單一檔案最大（兩個方向都一樣）
 export const CHUNK = 8e6;               // 上傳一次送多少（Cloudflare 一個請求最多 100 MB，分段送）
@@ -375,6 +376,7 @@ export class Phone extends EventEmitter {
   async answer(msg, text, quick) {
     text = String(text || '').trim();
     if (!text) return;
+    if (!msg?.call) text = paragraphize(text);   // 文字訊息自動分段；通話中的回答是要唸的，不動
     const m = this.post({ from: 'jarvis', text, quick: quick?.length ? quick : undefined, call: msg?.call || undefined });
     if (msg?.call && !msg.spoken) this.callSay(msg.userId, text);
     return m;

@@ -10,6 +10,7 @@ import { Brain } from './brain.mjs';
 import { createBrain, chainFor } from './brains.mjs';
 import { PROVIDERS, keysTemplate, loadKeys, keyFor, targetLabel } from './providers.mjs';
 import { Wake } from './wake.mjs';
+import { paragraphize } from './textfmt.mjs';
 import { captureScreens } from './screen.mjs';
 import { IS_MAC, fixPath, setAutoStart, NEED, SETTINGS_URL } from './mac.mjs';
 import { Control } from './control.mjs';
@@ -689,7 +690,7 @@ async function onHotkey() {
 function notify(title, body) {
   try {
     if (!Notification.isSupported()) return;
-    new Notification({ title, body: String(body).slice(0, 300), icon: path.join(HERE, 'web', 'icon.png') }).show();
+    new Notification({ title, body: paragraphize(body).slice(0, 300), icon: path.join(HERE, 'web', 'icon.png') }).show();
   } catch (e) { log('通知失敗', e.message); }
 }
 
@@ -743,7 +744,7 @@ function onTaskFinished(t) {
   if (t.lineTo && chanOf({ userId: t.lineTo })) {
     const ok = t.status === 'done';
     const body = (t.result || '').trim() || (ok ? '做好了。' : '');
-    lineSend({ userId: t.lineTo }, ok ? `背景的「${t.title}」做好了。\n${body}` : `背景的「${t.title}」沒有做完，原因是${(t.error || '不明').slice(0, 120)}。\n${body}`);
+    lineSend({ userId: t.lineTo }, ok ? `背景的「${t.title}」做好了。\n\n${body}` : `背景的「${t.title}」沒有做完，原因是${(t.error || '不明').slice(0, 120)}。\n\n${body}`);
     brain?.note(`背景工作 #${t.id}「${t.title}」${ok ? '完成' : '沒有完成'}，系統已經把結果用 LINE 傳給使用者了：${body.slice(0, 120)}`);
     return;
   }
