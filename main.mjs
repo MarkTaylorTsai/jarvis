@@ -26,6 +26,8 @@ import { claudeEnv } from './brain.mjs';
 import { Presence } from './presence.mjs';
 import { LoginWatch, LOGIN_SAY, LOGIN_WHY, claudeExe, readStatus } from './login.mjs';
 import { Line, consentOf, takeTurn, waitingForSet } from './line.mjs';
+import { Phone } from './phone.mjs';
+import { Apns, resolveApnsConfig } from './apns.mjs';
 import { hearVoice, prepareImage } from './media.mjs';
 import { Voiceprint, MODEL_FILE as VOICE_MODEL } from './voice.mjs';
 import fs from 'node:fs';
@@ -50,6 +52,8 @@ let patrol = null;             // 專案巡檢（patrol.mjs）
 let holding = null;            // 主動開口的這一輪：大腦的話先收著，確定你在電腦前才唸
 let pendingSurprise = null;    // 準備好、但你不在電腦前而還沒說的話：{ lines, at }
 let line = null;               // LINE 官方帳號（line.mjs），沒設定就是 null
+let phone = null;              // iPhone 的 Jarvis App（phone.mjs），沒設定就是 null。訊息流程跟 LINE 共用（lineTurn、lineQueue…）
+let pairWin = null;            // 配對 iPhone 的視窗
 let lineTurn = null;           // 正在處理的 LINE 訊息：{ userId, text, voice, images, heard, replyToken, at, blocks, cur, typing }
 let lineAsk = null;            // 正在 LINE 上等你回答「可以嗎」：{ resolve, timer, msg, at }
 const lineQueue = [];          // Jarvis 忙的時候傳來的 LINE 訊息，等他有空再處理
@@ -267,7 +271,7 @@ async function cutOff(byLine = false) {
   softHold = null;
   accepting = false;
   holding = null;
-  if (lineTurn) { const t = lineTurn; lineTurn = null; clearInterval(t.typing); if (!byLine) lineSend(t, '電腦前有人把我打斷了，剛才那件事沒有做完。'); }
+  if (lineTurn) { const t = lineTurn; lineTurn = null; clearInterval(t.typing); if (t.call) phone?.callHush(t.userId); if (!byLine) lineSend(t, '電腦前有人把我打斷了，剛才那件事沒有做完。'); }
   send('stop-listening');
   hush();
   settleConfirm(false);
@@ -527,6 +531,9 @@ ipcMain.on('barge-utterance', async (_e, bytes, id) => {
   }
 });
 
+// 測試用：關掉畫面端真的麥克風，之後的聲音只從 feedMic 來。
+const NO_MIC = "micReady = async () => {}; if (stream) stream.getTracks().forEach((t) => t.stop()); if (node) node.port.onmessage = null; ctx = { state: 'running', resume: async () => {} };";
+
 function onWake(score) {
   if (state !== 'idle') return;
   log('聽到 Hey Jarvis（' + score.toFixed(2) + '）');
@@ -717,7 +724,7 @@ function makeAssist(dir, onDue) {
 function onDue(r) {
   notify('Jarvis 提醒', r.text);
   // 你不在電腦前：提醒也用 LINE 傳一份（line.remindWhenAway 設成 false 就不傳）。
-  if (line && cfg.line.remindWhenAway !== false && presence && !presence.canSpeak()) for (const id of line.owners) lineSend({ userId: id }, '提醒你：' + r.text);
+  if (cfg.line.remindWhenAway !== false && presence && !presence.canSpeak()) for (const id of awayTargets()) lineSend({ userId: id }, '提醒你：' + r.text);
   dueQueue.push({ kind: 'reminder', item: r });
   if (state === 'idle') deliverDue();
 }
@@ -731,7 +738,7 @@ function onTaskFinished(t) {
     return;
   }
   if (t.status === 'cancelled') return;
-  if (t.lineTo && line) {
+  if (t.lineTo && chanOf({ userId: t.lineTo })) {
     const ok = t.status === 'done';
     const body = (t.result || '').trim() || (ok ? '做好了。' : '');
     lineSend({ userId: t.lineTo }, ok ? `背景的「${t.title}」做好了。\n${body}` : `背景的「${t.title}」沒有做完，原因是${(t.error || '不明').slice(0, 120)}。\n${body}`);
@@ -841,9 +848,9 @@ function startPeer() {
   peer = new Peer({ ...c, lineHere: !!cfg.line?.enabled, stateFile: path.join(dir, 'peer-state.json'), log,
     describe: () => tasks.list.filter((t) => t.peer && (t.status === 'running' || Date.now() - t.ended < 30 * 60000)).map((t) => describeTask(t)).join('\n') });
   const tell = (caption, title, lineText, note, lineTo) => {
-    if (lineTo && line) { lineSend({ userId: lineTo }, lineText); brain?.note(note + '（系統已經用 LINE 傳給使用者了）'); return; }
+    if (lineTo && chanOf({ userId: lineTo })) { lineSend({ userId: lineTo }, lineText); brain?.note(note + '（系統已經用' + chanName({ userId: lineTo }) + '傳給使用者了）'); return; }
     notify(title, lineText);
-    if (line && cfg.line.remindWhenAway !== false && presence && !presence.canSpeak()) for (const id of line.owners) lineSend({ userId: id }, lineText);
+    if (cfg.line.remindWhenAway !== false && presence && !presence.canSpeak()) for (const id of awayTargets()) lineSend({ userId: id }, lineText);
     dueQueue.push({ kind: 'speak', item: { caption, line: lineText, note: note + '（系統已經唸給使用者聽了）' } });
     if (state === 'idle') deliverDue();
   };
@@ -881,7 +888,7 @@ function startPeer() {
 
 function startBrain() {
   // 大腦用哪一家模型看設定（provider、providerModel、fallbacks）；預設 Claude，跟原本完全一樣。
-  brain = createBrain(cfg, assist, { tasks, peer, log, patrol });
+  brain = createBrain(cfg, assist, { tasks, peer, log, patrol, phone, showPairing });
   brain.on('notice', (s) => log('大腦：' + s));
   brain.on('degraded', (d) => { if (d.login) login?.fail('大腦'); });   // Claude 登入過期，這一句由備援模型回答了
   brain.control = control;
@@ -889,7 +896,7 @@ function startBrain() {
   // 大腦有時會在兩次工具呼叫之間冒出英文旁白（「Now I'll…」）。整句沒有中文的先扣著：
   // 後面接著用工具就丟掉，後面是正常回覆或這一輪結束才唸出來。
   let held = [];
-  const speak = (s) => (holding ? holding.push(s) : softHold ? softHold.push(s) : say(s));
+  const speak = (s) => (lineTurn?.call && phone ? (lineTurn.spoken = true, phone.callSay(lineTurn.userId, s)) : holding ? holding.push(s) : softHold ? softHold.push(s) : say(s));
   const release = () => { for (const s of held) speak(s); held = []; };
   const splitter = new SentenceSplitter((s) => {
     if (!accepting || skipped) return;
@@ -1090,6 +1097,7 @@ function trayMenu() {
       { label: '完整面板（顯示文字）', type: 'radio', checked: !isOrb(), click: () => setLook('full') },
       { label: '只有核心（圓圈）', type: 'radio', checked: isOrb(), click: () => setLook('orb') },
     ] },
+    { label: 'iPhone（Jarvis App）', submenu: phoneMenu() },
     { label: '記住我的聲音（聲紋）', click: () => enrollVoice() },
     { label: '忘記我的聲音', click: () => { voiceprint?.clear(); log('聲紋：清掉了'); notify('Jarvis', '已經忘記你的聲音了，現在誰說話都會聽。'); } },
     { label: '大腦模型', submenu: (() => { try { return modelMenu(); } catch (e) { log('模型選單出錯：' + e.message); return [{ label: '（讀不到模型設定）', enabled: false }]; } })() },
@@ -1137,7 +1145,10 @@ app.whenReady().then(async () => {
   if (SHOT) { await shots(); app.exit(0); return; }
   if (BARGE_TEST) {
     cfg.followUpSeconds = 0;               // 說完不開麥克風
-    cfg.wakeWord = false;
+    cfg.wakeWord = process.env.BARGE_ONLY === 'wake';   // 喚醒詞那段要真的聽 Hey Jarvis
+    // 測試不開真的麥克風：聲音一律由 feedMic 餵進去
+    const noMic = () => win.webContents.executeJavaScript(NO_MIC).catch(() => {});
+    if (win.webContents.isLoading()) win.webContents.once('dom-ready', noMic); else await noMic();
     cfg.dispatch = process.env.BARGE_ONLY === 'dispatch';   // 其他段落要他自己動手才測得到插話，只有 dispatch 那段開調度模式
     win.webContents.setAudioMuted(true);   // 照樣播放（流程才會走），但不出聲
   } else {
@@ -1166,13 +1177,14 @@ app.whenReady().then(async () => {
       // 另一台 Jarvis 派來的：危險動作一律先問這台的使用者（有接 LINE 就在 LINE 上問，不然等 Jarvis 有空時開口問）。
       if (peerStarting) { task.peer = peerStarting; w.fromPeer = peer?.o.trust === true ? 'trusted' : true; }
       else if (lineTurn) { task.lineTo = lineTurn.userId; w.fromLine = true; }
-      const owner = task.peer && line ? [...line.owners][0] : '';
+      const owner = task.peer ? awayTargets()[0] || '' : '';
       w.confirm = (q, d) => (task.lineTo || owner ? lineConsent({ userId: task.lineTo || owner }, `${task.peer ? task.peer.from + ' 的 Jarvis 派來的' : '背景的'}「${task.title}」要先問你：${q}`, d) : backgroundConsent(task, q, d));
       return w;
     },
   });
   tasks.on('finished', onTaskFinished);
   if (!TESTING) startPeer();
+  if (!TESTING) startPhone();          // 要在大腦之前：大腦的工具清單裡有「傳檔案到手機」
   if (!TESTING) startPatrol();
   tasks.on('change', () => { send('tasks', tasks.running().map((t) => t.title)); trayTip(); updateBarge(); });
   startBrain();
@@ -1222,6 +1234,16 @@ app.whenReady().then(async () => {
         injectUtterance: (pcm) => ipcMain.emit('utterance', {}, new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength)),
         makeLine: (fetch) => { const l = new Line({ channelSecret: 's', channelAccessToken: 't', owners: ['me'], fetch, log, ...lineMedia() }); startLine(l); return l; },
         decodeVoice,
+        // 把一段 16 kHz 的聲音照實際速度餵進畫面端的麥克風入口（不開真的麥克風）
+        feedMic: (pcm) => win.webContents.executeJavaScript(`(async () => {
+          ${NO_MIC}
+          const pcm = Int16Array.from(${JSON.stringify(Array.from(pcm))});
+          for (let i = 0; i < pcm.length; i += 128) {
+            onAudio(Float32Array.from(pcm.subarray(i, i + 128), (x) => x / 32768));
+            if (i % 1280 === 0) await new Promise((r) => setTimeout(r, 80));
+          }
+          return { wakeOn, state, listening };
+        })()`),
         injectStart: (id) => ipcMain.emit('barge-start', {}, id),
         injectEndCheck: (id, pcm) => ipcMain.emit('end-check', {}, id, new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength)),
         inject: (pcm) => ipcMain.emit('barge-utterance', {}, new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength)) });
@@ -1383,16 +1405,21 @@ function startLine(made) {
     notify('Jarvis LINE 配對', '用手機 LINE 傳「' + code + '」給 Jarvis 的官方帳號，就完成配對。');
   });
   line.on('paired', () => notify('Jarvis LINE', '配對好了，之後可以用 LINE 打字、傳語音或圖片給 Jarvis。'));
-  line.on('message', (m) => {
-    log('LINE 收到：' + (m.voice ? '〔語音〕' : '') + (m.images ? '〔圖片〕' : m.text.slice(0, 60)));
+  line.on('message', onChatMessage);
+  if (!made) line.start();
+}
+
+// LINE 或手機 App 傳來一則訊息（兩邊的訊息長得一樣，回覆照 userId 送回原來的地方）。
+function onChatMessage(m) {
+    log(chanName(m) + ' 收到：' + (m.call ? '〔通話〕' : '') + (m.voice ? '〔語音〕' : '') + (m.images ? '〔圖片〕' : m.files ? '〔檔案〕' + m.files.map((x) => x.name).join('、') : m.text.slice(0, 60)));
     const answer = lineAsk && consentOf(lineAsk, m);
     if (answer) {                           // 正在等你回答「可以嗎」
       const a = lineAsk;
       lineAsk = null;
       clearTimeout(a.timer);
-      if (m.images) {                       // 圖片不算同意；圖本身等這一輪做完再看
+      if (m.images || m.files) {            // 圖片、檔案不算同意；內容等這一輪做完再看
         lineQueue.push(m);
-        line.loading(m.userId);
+        chanOf(m)?.loading(m.userId);
         a.resolve(false);
         return;
       }
@@ -1400,37 +1427,100 @@ function startLine(made) {
       if (lineTurn && a.msg === lineTurn) {
         Object.assign(lineTurn, { replyToken: m.replyToken, at: m.at, replied: false });
         if (m.voice) (lineTurn.heard ||= []).push(m.text);
-      } else if (m.voice) lineSend(m, '聽到：' + m.text);
-      line.loading(m.userId);
+      } else if (m.voice && !m.call) lineSend(m, '聽到：' + m.text);
+      chanOf(m)?.loading(m.userId);
       a.resolve(answer === 'yes');
       return;
     }
-    if (lineBusy() && judge && cfg.sideChat !== false && !m.images && !login?.lost) { lineWhileBusy(m); return; }
+    if (lineBusy() && judge && cfg.sideChat !== false && !m.images && !m.files && !login?.lost) { lineWhileBusy(m); return; }
     lineQueue.push(m);
-    line.loading(m.userId);
+    chanOf(m)?.loading(m.userId);
     pumpLine();
-  });
-  if (!made) line.start();
+}
+
+// ── iPhone 的 Jarvis App（取代 LINE：沒有則數上限、任何檔案都能互傳、可以直接通話） ──────────
+// 訊息從哪裡來就回到哪裡：手機 App 的使用者編號開頭是 phone:，其他是 LINE。
+const chanOf = (to) => (String(to?.userId || '').startsWith('phone:') ? phone : line);
+const chanName = (to) => (String(to?.userId || '').startsWith('phone:') ? '手機 App' : 'LINE');
+// 你不在電腦前時要通知誰：有配對 iPhone 就傳到 App（LINE 推播有每月額度），沒有才用 LINE。phone.alsoLine 設成 true 就兩邊都傳。
+function awayTargets() {
+  if (phone?.devices.size) return [...phone.owners, ...(cfg.phone?.alsoLine && line ? line.owners : [])];
+  return line ? [...line.owners] : [];
+}
+
+function startPhone() {
+  const c = cfg.phone;
+  if (!c?.enabled) return;
+  let apns = null;
+  const ac = resolveApnsConfig(c.apns, process.env.JARVIS_DATA_DIR || DATA_DIR);
+  if (ac) {
+    try { apns = new Apns({ ...ac, log }); log(`手機 App：推播已啟用（金鑰 ${ac.keyId}，${ac.sandbox ? 'sandbox' : 'production'}）`); } catch (e) { log('手機 App：推播金鑰讀不到，先不推播：' + e.message); }
+  } else if (c.apns) log('手機 App：推播設定不完整（要 teamId、bundleId，和 phone 資料夾裡的 AuthKey_*.p8），先不推播');
+  const name = c.name || (process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'Mac' : os.hostname());
+  phone = new Phone({ dir: process.env.JARVIS_DATA_DIR || DATA_DIR, name, port: c.port, publicUrl: c.publicUrl, pushPreview: c.pushPreview !== false, apns, log,
+    ...lineMedia(), transcribe: (pcm) => stt.transcribe(pcm), speak: (text) => tts.synth(text) });
+  phone.on('message', onChatMessage);
+  phone.on('paired', (d) => { notify('Jarvis 手機 App', `「${d.name}」配對好了，之後可以用 App 跟我聊天、傳檔案、通話。`); pairWin?.close(); if (tray) tray.setContextMenu(trayMenu()); });
+  phone.on('unpaired', () => { if (tray) tray.setContextMenu(trayMenu()); });
+  phone.on('call', ({ on }) => send('caption', 'jarvis', on ? '〔手機通話開始〕' : '〔手機通話結束〕'));
+  phone.start();
+}
+
+// 配對視窗：QR code（用 App 掃，或用 iPhone 相機掃），10 分鐘內有效。底下附安裝頁的 QR code。
+async function showPairing() {
+  if (!phone) { notify('Jarvis 手機 App', '手機 App 沒有開：設定檔的 phone.enabled 要設成 true、phone.publicUrl 填公開網址。'); return; }
+  if (!cfg.phone.publicUrl) { notify('Jarvis 手機 App', '設定檔的 phone.publicUrl 還沒填（手機從外面連進來的網址）。'); return; }
+  const p = phone.newPairing();
+  const QR = (await import('qrcode')).default;
+  const qr = (text, w) => QR.toString(text, { type: 'svg', errorCorrectionLevel: 'M', margin: 2, width: w });
+  const until = new Date(p.until).toLocaleTimeString('zh-TW', { hour12: false, hour: '2-digit', minute: '2-digit' });
+  const esc = (t) => String(t).replace(/[<>&]/g, (ch) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' })[ch]);
+  const html = `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><title>配對 iPhone</title>
+<style>body{font:15px "Microsoft JhengHei UI",-apple-system,sans-serif;margin:0;padding:20px 24px;background:#fff;color:#111}h1{font-size:20px;margin:0 0 6px}
+.qr svg{width:300px;height:300px;display:block;margin:8px auto}.small svg{width:120px;height:120px}.row{display:flex;gap:14px;align-items:center;border-top:1px solid #ccc;margin-top:14px;padding-top:12px}
+code{font-size:22px;letter-spacing:3px;font-weight:700}p{margin:6px 0;line-height:1.5}</style></head><body>
+<h1>配對 iPhone（${esc(phone.o.name)} 這台）</h1>
+<p>① 打開 iPhone 上的 Jarvis App → 「＋ 配對電腦」 → 掃這個 QR code（也可以直接用相機掃）。</p>
+<div class="qr">${await qr(p.link, 300)}</div>
+<p>配對碼：<code>${p.code}</code>　${until} 前有效，只能用一次。</p>
+<div class="row"><div class="small">${await qr(p.url + '/phone/app', 120)}</div><p>還沒裝 App？用 iPhone 相機掃左邊這個，或用 Safari 打開<br>${esc(p.url)}/phone/app</p></div>
+</body></html>`;
+  pairWin?.close();
+  pairWin = new BrowserWindow({ width: 440, height: 640, title: '配對 iPhone', autoHideMenuBar: true, webPreferences: { sandbox: true, contextIsolation: true, javascript: false } });
+  pairWin.on('closed', () => { pairWin = null; });
+  pairWin.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+  setTimeout(() => { if (phone.pairing?.code === p.code) { phone.cancelPairing(); pairWin?.close(); } }, p.until - Date.now());
+}
+
+function phoneMenu() {
+  if (!phone) return [{ label: '（設定檔的 phone.enabled 沒有開）', enabled: false }];
+  const list = phone.list();
+  return [
+    { label: '配對新的 iPhone（顯示 QR code）', click: () => showPairing().catch((e) => log('配對視窗出錯：' + e.message)) },
+    { type: 'separator' },
+    ...(list.length ? list.map((d) => ({ label: `取消配對：${d.name}`, click: () => { phone.unpair(d.id, '（從系統匣取消的）'); notify('Jarvis 手機 App', `已經取消「${d.name}」的配對。`); } }))
+      : [{ label: '（還沒有配對的 iPhone）', enabled: false }]),
+  ];
 }
 
 // 他正在忙（這一輪還沒結束）的時候 LINE 來了訊息：不用等他忙完，先讓判斷員看一眼。
 // 問進度 → 直接回你，手上的事不停；另一件事 → 先回「收到」，排著等這一輪結束；要他停或改手上的事 → 才打斷他。
 const lineBusy = () => !turnDone || state === 'thinking' || state === 'speaking';
 async function lineWhileBusy(m) {
-  line.loading(m.userId);
+  chanOf(m)?.loading(m.userId);
   let r = { action: 'LATER', say: '' };
   try { r = await judge.decideFull({ doing, saying: '', lastUser, heard: m.text.slice(0, 600), status: statusText(), mine: true, viaLine: true }); } catch (e) { log('LINE 插話判斷失敗：' + e.message); }
   log(`LINE 忙碌中收到「${m.text.slice(0, 40)}」→ ${r.action}${r.say ? '：' + r.say : ''}`);
   probe.emit('line-busy', { text: m.text, action: r.action, say: r.say || '' });
   if (r.action === 'SAY') {                 // 代答：這則不用再給大腦處理，只讓他知道有這回事
     lineSend(m, r.say);
-    brain?.note(`你忙的時候使用者在 LINE 問「${m.text.slice(0, 60)}」，系統已經替你回答：${r.say.slice(0, 100)}`);
+    brain?.note(`你忙的時候使用者在${chanName(m)}問「${m.text.slice(0, 60)}」，系統已經替你回答：${r.say.slice(0, 100)}`);
     return;
   }
   lineQueue.push(m);
   if ((r.action === 'STOP' || r.action === 'CUT_IN') && lineBusy()) {
     await cutOff(true);
-    brain?.note('你手上的事被使用者這則 LINE 訊息打斷了，已經停下來');
+    brain?.note('你手上的事被使用者這則' + chanName(m) + '訊息打斷了，已經停下來');
     if (state !== 'idle') setState('idle'); else pumpLine();
     return;
   }
@@ -1444,11 +1534,11 @@ async function lineWhileBusy(m) {
 
 // Jarvis 有空就處理排著的 LINE 訊息；排了好幾則就合成一輪，回覆用最新那則的回覆權杖。
 function pumpLine() {
-  if (!line || lineTurn || !lineQueue.length || !isFree()) return;
-  if (waitingForSet(lineQueue, line.now())) { setTimeout(pumpLine, 1000); return; }
+  if ((!line && !phone) || lineTurn || !lineQueue.length || !isFree()) return;
+  if (waitingForSet(lineQueue, Date.now())) { setTimeout(pumpLine, 1000); return; }
   const m = { ...takeTurn(lineQueue), blocks: [], cur: '' };
-  m.typing = setInterval(() => line.loading(m.userId), 55000);
-  send('caption', 'user', '〔LINE〕' + m.text);
+  m.typing = setInterval(() => chanOf(m)?.loading(m.userId), 55000);
+  send('caption', 'user', `〔${m.call ? '手機通話' : chanName(m)}〕` + m.text);
   ask(m.text, { line: m });
 }
 
@@ -1468,7 +1558,7 @@ function finishLine(r) {
   let text = t.blocks.filter((b) => /[㐀-鿿]/.test(b) || b.length <= 12).join('\n\n').replace(/〔略過〕/g, '').trim();
   if (!r.ok) text += (text ? '\n\n' : '') + '這次沒有做完，原因是：' + String(r.error).slice(0, 200);
   lineSend(t, text || '好了。');
-  send('caption', 'jarvis', '〔已用 LINE 回覆〕' + (text || '好了。').slice(0, 120));
+  send('caption', 'jarvis', `〔已用${chanName(t)}回覆〕` + (text || '好了。').slice(0, 120));
   if (!runLater()) setState('idle');
 }
 
@@ -1482,14 +1572,16 @@ function failLine(why) {
 }
 
 function lineSend(to, text, quick) {
-  if (!line) return Promise.resolve();
-  if (to.heard?.length) {                // 語音訊息：第一次回他時，開頭附上聽到了什麼
+  const ch = chanOf(to);
+  if (!ch) return Promise.resolve();
+  if (to.heard?.length && !to.call) {    // 語音訊息：第一次回他時，開頭附上聽到了什麼
     text = to.heard.map((h) => '聽到：' + h).join('\n') + '\n\n' + text;
     to.heard = [];
   }
-  return line.answer(to.replyToken ? to : { userId: to.userId }, text, quick).catch((e) => {
-    log('LINE 傳送失敗：' + e.message);
-    notify('Jarvis 傳 LINE 失敗', e.message);
+  const sent = ch === phone ? phone.answer(to, text, quick) : line.answer(to.replyToken ? to : { userId: to.userId }, text, quick);
+  return Promise.resolve(sent).catch((e) => {
+    log(chanName(to) + ' 傳送失敗：' + e.message);
+    notify('Jarvis 傳' + chanName(to) + '失敗', e.message);
   });
 }
 
@@ -1497,8 +1589,8 @@ function lineSend(to, text, quick) {
 let lineAskChain = Promise.resolve();
 function lineConsent(msg, question, detail) {
   const job = lineAskChain.then(() => new Promise((resolve) => {
-    if (!line) { resolve(false); return; }
-    const a = { resolve, msg, timer: null, at: line.now() };
+    if (!chanOf(msg)) { resolve(false); return; }
+    const a = { resolve, msg, timer: null, at: Date.now() };
     a.timer = setTimeout(() => { if (lineAsk === a) { lineAsk = null; resolve(false); lineSend({ userId: msg.userId }, '等不到你回答，那一步我就不做了。'); } }, 10 * 60000);
     lineAsk = a;
     const q = String(question).replace(/完整(指令|內容)在畫面上。?/g, '');
@@ -1593,7 +1685,7 @@ function startPatrol() {
       },
       notify: (text) => {
         notify('Jarvis 專案巡檢', text);
-        if (patrolConfig(cfg).line && line) for (const id of line.owners) lineSend({ userId: id }, text);
+        if (patrolConfig(cfg).line) for (const id of awayTargets()) lineSend({ userId: id }, text);
       },
       rules: () => assist.memory.index(),
       setSetting: (k, v) => {
@@ -1611,7 +1703,10 @@ function startPatrol() {
   patrol.on('report', (r) => {
     const sent = r.sends.filter((s) => s.ok).length;
     log(`專案巡檢：看了 ${r.rows.length} 個對話，送了 ${sent} 則，${r.asks.length} 件要使用者決定${r.errors.length ? '，問題：' + r.errors.join('；') : ''}`);
-    if (sent || r.asks.length) brain?.note(`你剛才在背景（沒有出聲）做了一次專案巡檢：替使用者催了 ${sent} 個 Claude 對話繼續做${r.asks.length ? '，有 ' + r.asks.length + ' 件要他決定（' + r.asks.map((a) => a.title).join('、') + '），已經用 LINE 通知他' : ''}。紀錄在 ${patrol.logDir}`);
+    // 只有這次真的有新東西（催了對話、或新通知了要他決定的事）才告訴大腦；
+    // 同一則提示用同一個標籤，還沒被讀到之前新的會蓋掉舊的，不會一次塞一堆一樣的。
+    const fresh = r.notified || [];
+    if (sent || fresh.length) brain?.note(`你剛才在背景（沒有出聲）做了一次專案巡檢：${sent ? `替使用者催了 ${sent} 個 Claude 對話繼續做` : ''}${sent && fresh.length ? '；' : ''}${fresh.length ? '有 ' + fresh.length + ' 件新的要他決定（' + fresh.map((a) => a.title).join('、') + '），已經通知他' : ''}。紀錄在 ${patrol.logDir}`, 'patrol');
   });
   patrol.start();
   const c = patrolConfig(cfg);
@@ -1652,6 +1747,10 @@ async function shots() {
   }
 }
 
-app.on('second-instance', () => { if (win) win.show(); });
+// 再開一次 Jarvis：帶 --pair-phone 就跳出配對 iPhone 的 QR code（遠端也叫得出來），否則把視窗叫出來。
+app.on('second-instance', (e, argv) => {
+  if (argv.includes('--pair-phone')) showPairing().catch((err) => log('配對視窗出錯：' + err.message));
+  else if (win) win.show();
+});
 app.on('window-all-closed', (e) => e.preventDefault());
 app.on('will-quit', () => { globalShortcut.unregisterAll(); patrol?.stop(); stt?.stop(); brain?.stop(); judge?.stop(); observer?.stop(); tasks?.stopAll(); peer?.stop(); control?.stop(); assist?.planner.stop(); });

@@ -85,6 +85,17 @@ export const DEFAULTS = {
     confirm: true,                    // 從 LINE 來的指令，刪除、推送、對外發送這類動作先在 LINE 上問你（免確認模式下也一樣）
     remindWhenAway: true,             // 提醒到了而你不在電腦前，也用 LINE 傳一份
   },
+  // 選用：iPhone 的 Jarvis App（取代 LINE）。手機配對這台電腦後，可以打字、傳語音、互傳任何檔案、直接通話，沒有則數上限。
+  // 伺服器只聽 127.0.0.1，公開網址由 Cloudflare 通道轉進來（通道設定加一條 /phone 轉到這個埠，見 README）。
+  phone: {
+    enabled: false,
+    port: 28792,                      // 本機的埠（只聽 127.0.0.1）
+    publicUrl: '',                    // 手機從外面連進來的網址，例如 https://jarvis.example.com（做成配對 QR code）
+    name: '',                         // 這台電腦在 App 裡叫什麼，空白就用 Windows／Mac
+    pushPreview: true,                // 推播通知顯示回覆的開頭（false：只顯示「有新訊息」）
+    alsoLine: false,                  // 不在電腦前的通知（提醒、巡檢、夜班）也用 LINE 傳一份
+    apns: null,                       // Apple 推播：{ keyFile: '.p8 的路徑', keyId, teamId, bundleId, sandbox: false }，沒有就不推播
+  },
   // 專案巡檢：每隔一段時間看一遍 Claude 桌面版裡最近有動靜的專案對話。停住了、但明顯可以繼續的，替你送一句指令叫它做完；
   // 要你決定的事（花錢、刪資料、上線、授權、各有利弊…）記下來用 LINE 通知你。只在你離開電腦幾分鐘、Jarvis 有空時才操作畫面。
   // 各項的意思見 patrol.mjs 的 PATROL_DEFAULTS。也可以直接跟 Jarvis 說「暫停巡檢」「恢復巡檢」「現在巡一次」。
@@ -100,6 +111,6 @@ export function loadConfig(userDataDir) {
   } catch (e) {
     if (e.code !== 'ENOENT') console.error('config.json 讀不懂，改用預設值：', e.message);
   }
-  return { ...DEFAULTS, ...user, remoteAsr: { ...DEFAULTS.remoteAsr, ...(user.remoteAsr || {}) }, line: { ...DEFAULTS.line, ...(user.line || {}) }, patrol: { ...DEFAULTS.patrol, ...(user.patrol || {}) },
+  return { ...DEFAULTS, ...user, remoteAsr: { ...DEFAULTS.remoteAsr, ...(user.remoteAsr || {}) }, line: { ...DEFAULTS.line, ...(user.line || {}) }, phone: { ...DEFAULTS.phone, ...(user.phone || {}) }, patrol: { ...DEFAULTS.patrol, ...(user.patrol || {}) },
     providers: user.providers && typeof user.providers === 'object' ? user.providers : {}, fallbacks: Array.isArray(user.fallbacks) ? user.fallbacks : [], file };
 }
