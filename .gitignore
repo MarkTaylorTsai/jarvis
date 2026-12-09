@@ -3,3 +3,12 @@ models/
 bin/
 shots/
 *.log
+# 金鑰和個人設定一律不進 git（正常是放在家目錄的 .jarvis 資料夾，這裡只是防手滑）
+keys.json
+config.json
+peer.json
+.env
+.env.*
+*.key
+*.pem
+logs/

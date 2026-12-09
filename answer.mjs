@@ -13,6 +13,12 @@ export function isStandby(text) {
   return !!t && STANDBY.test(t);
 }
 
+// 句子裡有叫 Jarvis（含語音辨識常見的同音字）：一定是對他說的，不管聲紋怎麼說。
+const NAMED = /jarvis|jervis|賈維斯|佳維斯|加維斯|嘉維斯|家維斯|甲維斯|查維斯|賈維|價維斯/i;
+export function callsJarvis(text) {
+  return NAMED.test(String(text || '').replace(/\s+/g, ''));
+}
+
 // 回傳 'yes'、'no' 或 'unclear'。
 export function readAnswer(text) {
   const t = String(text || '').replace(/[\s，。,.!！、~～「」"'?？]/g, '').toLowerCase();

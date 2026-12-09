@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PATROL_DEFAULTS } from './patrol.mjs';
 
 export const DEFAULTS = {
   userName: '',                       // Jarvis 怎麼稱呼你，留空就不特別稱呼
@@ -17,7 +18,18 @@ export const DEFAULTS = {
     '- 幽默不能犧牲正確：結果、數字、失敗和風險照實講，不要為了好笑而誇大或亂編。',
   ].join('\n'),
   hotkey: 'Control+Alt+J',           // 按一下開始聽；Jarvis 說話或做事時按一下會打斷他
-  model: 'claude-opus-5-5',           // 大腦用的模型（走 Claude 訂閱用量）
+  model: 'claude-opus-5-5',           // 大腦用的 Claude 模型（走 Claude 訂閱用量）
+  // 大腦用哪一家（說明見 docs/模型供應商.md）：'claude' = 上面的 Claude 訂閱（預設）；
+  // 也可以是 'gemini'、'openai'、'deepseek'、'qwen'、'kimi'、'glm'、'openrouter'、'ollama' …（完整清單在 providers.mjs）。
+  // 金鑰不要寫在這裡，填在同一個資料夾的 keys.json（系統匣 → 大腦模型 → 填 API 金鑰）。
+  provider: 'claude',
+  providerModel: '',                  // 那一家用哪個模型，留空 = 那一家的預設模型
+  // 備援：主要的模型這一句還沒開口就失敗（斷線、額度用完、登入過期）時，依序改用這些，例如
+  // [{ "provider": "gemini", "model": "gemini-3.8-flash" }, { "provider": "claude" }]
+  fallbacks: [],
+  // 各家的額外設定，例如 { "custom": { "baseURL": "https://…/v1", "model": "…", "vision": true }, "ollama": { "model": "qwen3-vl:8b" } }
+  providers: {},
+  historyMessages: 80,                // 其他家模型：對話紀錄最多留幾則（Claude 自己管）
   autoStart: false,                   // 設成 true：登入 Windows 後自動啟動
   hudScale: 1,                        // 視窗連內容一起縮放，0.25 到 2（0.5 = 一半大小）
   hudMode: 'full',                    // 'full'：完整面板；'orb'：只顯示圓圈
@@ -25,7 +37,11 @@ export const DEFAULTS = {
   wakeWord: true,                     // 待命時聽「Hey Jarvis」（在這台電腦上判斷，聲音不外送）
   wakeThreshold: 0.5,                 // 0 到 1，越高越不容易誤觸發、也越不容易叫醒
   followUpSeconds: 8,                 // 說完之後繼續聽你接話的秒數，0 = 不接續
-  listenMaxSeconds: 180,              // 一段話最多聽幾秒（10 到 300）。停頓不到一秒不會被切斷
+  endSilenceSeconds: 2,               // 安靜幾秒算你講完了（0.5 到 6）
+  endExtendSeconds: 1.8,              // 聽起來還沒講完（「嗯」「然後」「因為」結尾）就再多等幾秒（0.5 到 5）
+  endMaxExtends: 3,                   // 上面那種延長最多幾次（0 到 6），不會一直聽下去
+  bargeOnSpeech: true,                // 他在說話時你一開口（連續約 0.4 秒、比他自己漏進麥克風的聲音大）就先閉嘴聽你說，不等聲紋
+  listenMaxSeconds: 180,            // 一段話最多聽幾秒（10 到 300），到了就先送出去
   confirm: 'bypass',                  // 'bypass'：一律不問直接做；'ask'：刪除、推送、對外發送等動作先口頭問你
   // 定時觀察：每隔一段時間（你在電腦前、他在待命時）看一眼螢幕，用一句話記下你在做什麼（截圖不留），
   // 慢慢整理出你的工作習慣存進記憶；看到好時機會主動給你一個小驚喜。截圖會送到 Anthropic，所以預設關閉。
@@ -69,6 +85,10 @@ export const DEFAULTS = {
     confirm: true,                    // 從 LINE 來的指令，刪除、推送、對外發送這類動作先在 LINE 上問你（免確認模式下也一樣）
     remindWhenAway: true,             // 提醒到了而你不在電腦前，也用 LINE 傳一份
   },
+  // 專案巡檢：每隔一段時間看一遍 Claude 桌面版裡最近有動靜的專案對話。停住了、但明顯可以繼續的，替你送一句指令叫它做完；
+  // 要你決定的事（花錢、刪資料、上線、授權、各有利弊…）記下來用 LINE 通知你。只在你離開電腦幾分鐘、Jarvis 有空時才操作畫面。
+  // 各項的意思見 patrol.mjs 的 PATROL_DEFAULTS。也可以直接跟 Jarvis 說「暫停巡檢」「恢復巡檢」「現在巡一次」。
+  patrol: { ...PATROL_DEFAULTS },
   localModel: 'Xenova/whisper-small', // 在這台電腦上辨識用的模型（第一次會自動下載）
 };
 
@@ -80,5 +100,6 @@ export function loadConfig(userDataDir) {
   } catch (e) {
     if (e.code !== 'ENOENT') console.error('config.json 讀不懂，改用預設值：', e.message);
   }
-  return { ...DEFAULTS, ...user, remoteAsr: { ...DEFAULTS.remoteAsr, ...(user.remoteAsr || {}) }, line: { ...DEFAULTS.line, ...(user.line || {}) }, file };
+  return { ...DEFAULTS, ...user, remoteAsr: { ...DEFAULTS.remoteAsr, ...(user.remoteAsr || {}) }, line: { ...DEFAULTS.line, ...(user.line || {}) }, patrol: { ...DEFAULTS.patrol, ...(user.patrol || {}) },
+    providers: user.providers && typeof user.providers === 'object' ? user.providers : {}, fallbacks: Array.isArray(user.fallbacks) ? user.fallbacks : [], file };
 }
