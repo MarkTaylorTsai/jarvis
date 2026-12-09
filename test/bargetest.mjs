@@ -25,7 +25,7 @@ function toM4a(mp3) {
   });
 }
 
-export async function bargeTest({ tts, log, probe, work, ask, state, inject, surprise, setHere, running, makeLine, enrollVoice, injectVoice, injectBarge, injectUtterance, startLogin, decodeVoice, injectStart, injectEndCheck }) {
+export async function bargeTest({ tts, log, probe, work, ask, state, inject, surprise, setHere, running, makeLine, enrollVoice, injectVoice, injectBarge, injectUtterance, startLogin, decodeVoice, feedMic, injectStart, injectEndCheck }) {
   const results = [];
   const check = (name, ok, detail) => { results.push(ok); log(`${ok ? '通過' : '失敗'}  ${name}  ${detail || ''}`); };
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -39,12 +39,12 @@ export async function bargeTest({ tts, log, probe, work, ask, state, inject, sur
   probe.on('echo', (t) => echoes.push(t));
 
   for (let i = 1; i <= 6; i++) fs.writeFileSync(path.join(work, `資料${i}.txt`), `第 ${i} 份資料：${['預算', '人力', '時程', '風險', '供應商', '客戶'][i - 1]}，數字是 ${i * 137}。`);
-  const bystander = await say('欸你晚餐要吃什麼？我想說去吃火鍋。');
-  const correction = await say('不對不對，摘要要存成 txt 檔，不要存成 md。');
-  const laterReq = await say('Jarvis，等一下也幫我在工作資料夾建一個叫待辦的資料夾。');
-  const stop = await say('好了好了，不用講了，停。');
-
-  const only = process.env.BARGE_ONLY || '';   // 只跑某一段：surprise、line、voice
+  const only = process.env.BARGE_ONLY || '';   // 只跑某一段：surprise、line、voice、wake（wake 只用 macOS 內建 say，不需要 ffmpeg）
+  const [bystander, correction, laterReq, stop] = only === 'wake' ? [] : [
+    await say('欸你晚餐要吃什麼？我想說去吃火鍋。'),
+    await say('不對不對，摘要要存成 txt 檔，不要存成 md。'),
+    await say('Jarvis，等一下也幫我在工作資料夾建一個叫待辦的資料夾。'),
+    await say('好了好了，不用講了，停。')];
   if (!only) {
   // ── 一、他在做事時：旁人聊天不理他、你糾正他就馬上改 ─────────────────
   log('── 他在做事時插話');
@@ -471,6 +471,46 @@ export async function bargeTest({ tts, log, probe, work, ask, state, inject, sur
     if (!gaps.length) log('這次那一句沒有在做事途中唸完，再試一次');
   }
   check('講完一句又去做事 → 畫面回到處理中', gaps.length > 0 && gaps.every((g) => g === 'thinking'), gaps.length ? '唸完、還在做事時畫面是 ' + gaps.join('、') : '三次都測不到');
+  }
+
+  if (only === 'wake' && feedMic) {
+  // ── 八、喊 Hey Jarvis 再說話（macOS，用內建 say 合成）：整段聲音從畫面端的麥克風入口餵進去，
+  // 走真的喚醒詞、靜音判斷、辨識、聲紋。說話的聲音故意跟登記的聲紋不同（模擬聲紋把本人認錯），
+  // 中間停 1.5 秒，要聽成同一句、而且要回答，不能回到待命。
+  log('── 喚醒後說話');
+  const sayWav = (text, voice) => new Promise((resolve, reject) => {
+    const f = path.join(os.tmpdir(), `jarvis-wake-${process.pid}-${Math.random().toString(36).slice(2)}.wav`);
+    execFile('say', ['-v', voice, '-o', f, '--file-format=WAVE', '--data-format=LEI16@16000', text], (err) => {
+      try {
+        if (err) return reject(err);
+        const b = fs.readFileSync(f);
+        let o = 12;
+        while (o + 8 <= b.length && b.toString('ascii', o, o + 4) !== 'data') o += 8 + b.readUInt32LE(o + 4);
+        const n = Math.min(b.readUInt32LE(o + 4), b.length - o - 8) >> 1;
+        resolve(Int16Array.from({ length: n }, (_, i) => b.readInt16LE(o + 8 + i * 2)));
+      } finally { fs.rmSync(f, { force: true }); }
+    });
+  });
+  const gap = (s) => new Int16Array(Math.round(16000 * s));
+  const join = (...parts) => { const out = new Int16Array(parts.reduce((a, p) => a + p.length, 0)); let o = 0; for (const p of parts) { out.set(p, o); o += p.length; } return out; };
+  if (enrollVoice) {
+    const clips = [];
+    for (const l of ['今天天氣很好，我們去公園走走吧。', '幫我把昨天的會議紀錄整理一下。', '你剛剛說的那個檔案放在哪裡？', '我晚一點再跟你確認明天的行程。']) clips.push(await sayWav(l, 'Meijia'));
+    const cal = await enrollVoice(clips);
+    log(`登記聲紋（Meijia）：門檻 ${cal.high}／${cal.low}`);
+  }
+  const heyJ = await sayWav('Hey Jarvis', 'Samantha');
+  const cmd = join(heyJ, gap(0.7), await sayWav('請幫我算一下，', 'Eddy (Chinese (Taiwan))'), gap(1.5), await sayWav('三加五等於多少？', 'Eddy (Chinese (Taiwan))'), gap(3));
+  const notMe = [], a0 = asks.length, s0 = said.length;
+  probe.on('not-me', (t) => notMe.push(t));
+  await waitFor(() => state() === 'idle', 30000);
+  log('餵完聲音，畫面端：' + JSON.stringify(await feedMic(join(gap(1), cmd))));
+  const asked = await waitFor(() => asks.slice(a0).find((a) => /三|3/.test(a.text)), 30000);
+  check('喊 Hey Jarvis 後說話（聲紋不像）→ 照樣聽', !!asked && !notMe.length, asked ? `聽到「${asked.text}」` : notMe.length ? '被聲紋擋掉：' + notMe.join('／') : '沒聽到（狀態 ' + state() + '）');
+  check('中間停 1.5 秒 → 還是同一句', !!asked && /算/.test(asked.text) && /三|3/.test(asked.text) && asks.slice(a0).length === 1, asks.slice(a0).map((a) => a.text).join('／'));
+  const answered = await waitFor(() => said.slice(s0).find((s) => /8|八/.test(s)), 60000);
+  check('有回答', !!answered, answered || said.slice(s0).join('／') || '沒說話');
+  await waitFor(() => state() === 'idle', 60000);
   }
 
   const ok = results.every(Boolean);
