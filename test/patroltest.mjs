@@ -261,6 +261,74 @@ t('巡檢失敗（讀不到對話）會通知；同一個錯誤當天不重複�
   assert.match(w.notes[0], /巡檢出了問題/);
 });
 
+t('通知只一次：同一件事連續兩次巡檢（對話有新回覆、判斷換個說法）只通知一次；內容明顯變了才再通知；重開後也記得', async () => {
+  const w = world();
+  w.add('部署交接', [prompt('備份'), say('備份完成，通知信箱要你本人設定。'), endMark()]);
+  w.verdicts['部署交接'] = { state: 'ask_user', reason: '要本人做', question: '備份已完成，通知信沒寄出，因為信箱還沒設定，要您本人到資訊電腦執行 mailset.ps1。' };
+  const r1 = await w.p.run();
+  assert.equal(w.notes.length, 1);
+  assert.equal(r1.notified.length, 1);
+  // 對話又多了一句回覆（新的 uuid），判斷換個說法講同一件事
+  const f = w.files['T:部署交接'];
+  f.entries = [...f.entries, prompt('好', 0), say('了解，還是要你本人設定信箱。', 0), endMark(0)];
+  f.mtimeMs = Date.now() - 30 * 60000;
+  w.verdicts['部署交接'] = { state: 'ask_user', reason: '要本人做', question: '備份已完成，但通知信沒寄出，因為信箱還沒設定，需要您本人到資訊電腦執行 mailset.ps1。' };
+  w.p.state.lastRun = 0;
+  const r2 = await w.p.run();
+  assert.equal(w.asked.length, 2, '有新動靜，重新判斷了');
+  assert.equal(r2.asks.length, 1);
+  assert.equal(r2.notified.length, 0);
+  assert.equal(w.notes.length, 1, '同一件事不再通知');
+  // 重開：新的 Patrol 讀同一個狀態檔
+  const again = new Patrol({ cfg: () => ({ patrol: { enabled: true } }), dir: w.p.dir, here: dir, env: {}, cwd: dir, host: { notify: () => { throw new Error('不該通知'); } } });
+  assert.equal(again.isNewAsk({ id: 'local_部署交接', key: 'x', question: '備份已完成，通知信沒寄出，信箱還沒設定，要您本人執行 mailset.ps1。' }), false);
+  // 內容明顯變了 → 再通知
+  f.entries = [...f.entries, prompt('那升級', 0), say('升級方案每月多 3000 元，要升嗎？', 0), endMark(0)];
+  f.mtimeMs = Date.now() - 30 * 60000;
+  w.verdicts['部署交接'] = { state: 'ask_user', reason: '花錢', question: '要不要升級雲端方案？每月多 3000 元。' };
+  w.p.state.lastRun = 0;
+  const r3 = await w.p.run();
+  assert.equal(r3.notified.length, 1);
+  assert.equal(w.notes.length, 2);
+  assert.match(w.notes[1], /升級雲端方案/);
+});
+
+t('通知送不出去就算了：不重試、不留待補送，下次巡檢也不補', async () => {
+  const w = world();
+  let tries = 0;
+  w.p.host.notify = () => { tries++; return Promise.reject(new Error('LINE 429 額度用完')); };
+  w.add('要決定', [prompt('估價'), say('A 還是 B？'), endMark()]);
+  w.verdicts['要決定'] = { state: 'ask_user', reason: 'r', question: '選 A 還是 B？' };
+  await w.p.run();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(tries, 1);
+  w.p.state.lastRun = 0;
+  await w.p.run();
+  assert.equal(tries, 1, '下次巡檢不補送');
+  assert.equal(w.p.pending.length, 0);
+  // 要送進對話的訊息送不出去：記在紀錄，不另外通知、不留著重送
+  w.add('停住3', [prompt('做'), say('要繼續嗎？'), endMark()]);
+  w.verdicts['停住3'] = { state: 'continue', reason: 'r', message: '繼續。' };
+  w.setUi({ ok: false, error: '找不到視窗' });
+  w.p.state.lastRun = 0;
+  const r = await w.p.run();
+  assert.equal(r.sends.length, 1);
+  assert.equal(w.p.pending.length, 0);
+  assert.equal(tries, 1);
+});
+
+t('大腦提示：同一種（巡檢）只留最新一則，不會疊一堆', async () => {
+  const { addNote, turnStamp } = await import('../brain.mjs');
+  const notes = [];
+  for (let i = 0; i < 20; i++) addNote(notes, '巡檢提示 ' + i, 'patrol');
+  addNote(notes, '別的事');
+  assert.equal(notes.length, 2);
+  const s = turnStamp({}, notes);
+  assert.match(s, /巡檢提示 19/);
+  assert.doesNotMatch(s, /巡檢提示 18/);
+  assert.match(s, /別的事/);
+});
+
 for (const [name, fn] of tests) {
   try { await fn(); passed++; console.log('通過  ' + name); }
   catch (e) { console.log('失敗  ' + name + '\n' + (e.stack || e.message)); process.exitCode = 1; }

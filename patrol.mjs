@@ -45,6 +45,18 @@ const day = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${p
 const hm = (t = Date.now()) => { const d = new Date(t); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
 const oneLine = (s) => String(s || '').replace(/\s+/g, ' ').trim();
 
+// 兩句話有多像（0～1，用相鄰兩個字的重疊算）。判斷模型每次換個說法講同一件事，不能因為字不一樣就再通知一次。
+export function similarity(a, b) {
+  const grams = (s) => { const t = String(s || '').replace(/[\s，。、：；！？「」（）,.:;!?()"'`-]/g, '').toLowerCase(); const out = new Map(); for (let i = 0; i < t.length - 1; i++) { const g = t.slice(i, i + 2); out.set(g, (out.get(g) || 0) + 1); } return out; };
+  const A = grams(a), B = grams(b);
+  let both = 0, total = 0;
+  for (const [g, n] of A) { both += Math.min(n, B.get(g) || 0); total += n; }
+  for (const n of B.values()) total += n;
+  if (!total) return String(a || '').trim() === String(b || '').trim() ? 1 : 0;
+  return (2 * both) / total;
+}
+export const SAME_ASK = 0.55;  // 跟上次通知的內容像到這個程度，就算同一件事，不再通知
+
 // ── 判斷 ──────────────────────────────────────────────────────────────
 export const JUDGE = `你是使用者的私人助理 Jarvis，正在替他巡檢他在 Claude 桌面版裡同時進行的專案對話。每個對話裡都有一個 Claude 在幫他做專案。
 使用者交代：對話停下來、但其實可以繼續時，直接送一句指令叫它做完；明顯的決定由你代他做；真的要他本人判斷的事先記下來通知他，不要自己決定。
@@ -203,7 +215,15 @@ export class Patrol extends EventEmitter {
   get logDir() { return this.cfg.logDir || path.join(this.dir, 'patrol'); }
 
   load() {
-    try { const s = JSON.parse(fs.readFileSync(this.stateFile, 'utf8')); return { sessions: {}, notified: [], ...s }; } catch { return { sessions: {}, notified: [], lastRun: 0, pausedUntil: 0 }; }
+    // asked：每個對話上次通知使用者要決定的內容 { question, at }，重開後也記得，同一件事不再通知
+    try {
+      const s = { sessions: {}, notified: [], asked: {}, ...JSON.parse(fs.readFileSync(this.stateFile, 'utf8')) };
+      // 舊版狀態檔沒有 asked：已經通知過的對話，用它目前的判斷補上，免得換版後又通知一次。
+      for (const [id, st] of Object.entries(s.sessions)) {
+        if (!s.asked[id] && st.verdict?.state === 'ask_user' && st.verdict.question && s.notified.some((k) => k.startsWith(id + '|'))) s.asked[id] = { question: st.verdict.question, at: st.judgedAt || 0 };
+      }
+      return s;
+    } catch { return { sessions: {}, notified: [], asked: {}, lastRun: 0, pausedUntil: 0 }; }
   }
   save() { try { fs.writeFileSync(this.stateFile, JSON.stringify(this.state, null, 1)); } catch (e) { this.log('巡檢：狀態存不進去：' + e.message); } }
 
@@ -356,7 +376,7 @@ export class Patrol extends EventEmitter {
       const entry = { title: p.s.title, message: p.v.message, at: this.now(), ...r };
       if (p.row) { p.row.sent = r; delete p.row.deferred; }
       if (report) report.sends.push(entry); else this.appendLog(`- ${hm()} 補送「${p.s.title}」：${r.ok ? '已送出' : '沒送出（' + r.error + '）'}「${p.v.message}」`);
-      if (!r.ok && !r.skip && !r.user && !report) this.notify(`專案巡檢：要送給「${p.s.title}」的訊息沒送出去（${r.error}）。`, `send|${p.key}`);
+      // 沒送出去就算了：只記在紀錄裡，不另外通知、不留著重送（使用者交代的）。
       if (r.user) { this.pending.unshift(p); this.log('巡檢：使用者回來了，停手'); return; }
     }
   }
@@ -396,19 +416,38 @@ export class Patrol extends EventEmitter {
       if (this.state.notified.length > 500) this.state.notified = this.state.notified.slice(-500);
       this.save();
     }
-    try { this.host.notify?.(text); } catch (e) { this.log('巡檢：通知失敗：' + e.message); }
+    // 送一次就好：送不出去（LINE 失敗、額度用完）也不重試、不排隊補送。已經記成「通知過」了。
+    try { const r = this.host.notify?.(text); if (r?.catch) r.catch((e) => this.log('巡檢：通知沒送出去，不補送：' + e.message)); }
+    catch (e) { this.log('巡檢：通知沒送出去，不補送：' + e.message); }
     return true;
   }
 
-  // 要使用者決定的事、巡檢失敗：合成一則通知。同一件事只通知一次。
+  // 這件要使用者決定的事，之前通知過沒有：同一個對話、內容差不多，就算通知過了。
+  isNewAsk(a) {
+    if (this.state.notified.includes(a.key)) return false;
+    const prev = this.state.asked[a.id];
+    return !prev || similarity(prev.question, a.question) < SAME_ASK;
+  }
+
+  // 要使用者決定的事、巡檢失敗：合成一則通知。同一件事只通知一次，內容明顯變了才再通知。
+  // 「通知過」的紀錄先存檔再送，所以送不出去也不會下次再補。
   alert(report) {
     const lines = [];
-    for (const a of report.asks) if (!this.state.notified.includes(a.key)) { lines.push(`・${a.title}：${a.question}`); this.state.notified.push(a.key); }
-    const fails = report.sends.filter((s) => !s.ok && !s.skip && !s.user);
-    for (const f of fails) lines.push(`・要送給「${f.title}」的訊息沒送出去：${f.error}`);
-    const errKey = report.errors.length ? `err|${day()}|${report.errors.join('|').slice(0, 200)}` : '';
-    if (errKey && !this.state.notified.includes(errKey)) { lines.push('・巡檢出了問題：' + report.errors.join('；').slice(0, 300)); this.state.notified.push(errKey); }
+    report.notified = [];
+    for (const a of report.asks) {
+      if (!this.isNewAsk(a)) continue;
+      lines.push(`・${a.title}：${a.question}`);
+      report.notified.push(a);
+      this.state.asked[a.id] = { question: a.question, at: report.at };
+      this.state.notified.push(a.key);
+    }
+    // 巡檢出錯：同一個錯誤只通知一次；恢復正常之後再出錯才再通知。
+    const errKey = report.errors.length ? `err|${report.errors.join('|').slice(0, 200)}` : '';
+    if (errKey && this.state.lastErr !== errKey) lines.push('・巡檢出了問題：' + report.errors.join('；').slice(0, 300));
+    this.state.lastErr = errKey;
     if (this.state.notified.length > 500) this.state.notified = this.state.notified.slice(-500);
+    const asked = Object.entries(this.state.asked);
+    if (asked.length > 300) this.state.asked = Object.fromEntries(asked.sort((x, y) => y[1].at - x[1].at).slice(0, 300));
     this.save();
     if (!lines.length) return false;
     const sent = report.sends.filter((s) => s.ok).length;
