@@ -11,7 +11,7 @@
     "assisttest": "electron . --assist-test",
     "unittest": "node test/unit.mjs",
     "endpointtest": "node test/endpointtest.mjs",
-    "test": "node test/unit.mjs && node test/endpointtest.mjs && node test/providers.mjs && node test/patroltest.mjs && node test/filestest.mjs",
+    "test": "node test/unit.mjs && node test/endpointtest.mjs && node test/providers.mjs && node test/patroltest.mjs && node test/filestest.mjs && node test/phonetest.mjs",
     "patroltest": "node test/patroltest.mjs",
     "patrol": "node scripts/patrol.mjs",
     "build": "node scripts/check-syntax.mjs",
@@ -19,14 +19,17 @@
     "judgetest": "node test/judgetest.mjs",
     "providertest": "node test/providers.mjs",
     "providers": "node scripts/providers.mjs",
-    "filestest": "node test/filestest.mjs"
+    "filestest": "node test/filestest.mjs",
+    "phonetest": "node test/phonetest.mjs"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.332",
     "@huggingface/transformers": "^4.3.2",
     "electron": "43.8.10",
     "msedge-tts": "^2.1.1",
-    "opencc-js": "^1.4.2"
+    "opencc-js": "^1.4.2",
+    "qrcode": "^1.5.4",
+    "ws": "^8.23.1"
   },
   "license": "MIT",
   "author": "Mark Tsai",

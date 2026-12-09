@@ -22,6 +22,8 @@ export class ApiBrain extends EventEmitter {
     this.tasks = opts.tasks || null;
     this.peer = opts.peer || null;
     this.patrol = opts.patrol || null;
+    this.phone = opts.phone || null;
+    this.showPairing = opts.showPairing || (() => {});
     this.target = opts.target;
     this.fetchImpl = opts.fetch || ((...a) => fetch(...a));
     this.turn = null;

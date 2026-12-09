@@ -241,6 +241,41 @@ Jarvis 能做你坐在電腦前能做的事，請在你信任的環境使用。�
 
 額度：回覆一則訊息不算 LINE 的免費額度，但只能在收到訊息後短時間內使用。做比較久的事、背景工作的結果和提醒，會用推播傳送，推播算在官方帳號每月的免費則數裡。
 
+### 選用：iPhone 的 Jarvis App（取代 LINE）
+
+用自己的 iPhone App 跟 Jarvis 講話，不經過 LINE：沒有每月推播額度、任何類型的檔案都能雙向傳（單檔 200 MB）、可以直接撥「電話」跟他對話。用法跟 LINE 一樣：打字、傳語音訊息、照片、影片、檔案，他做完用 App 回你；危險動作先在 App 上問你；你不在電腦前時，提醒、背景工作結果、巡檢和夜班通知也傳到 App（有配對 iPhone 就不再用 LINE 推播，`phone.alsoLine` 設成 `true` 兩邊都傳）。LINE 照舊可以用。
+
+一支 iPhone 可以配對好幾台電腦（例如 Windows 和 Mac 各一個 Jarvis），每台是一個獨立的對話，各自的記憶和設定不互通。App 的原始碼在另一個私人 repo（jarvis-ios）。
+
+1. 設定檔加上：
+
+   ```json
+   "phone": { "enabled": true, "publicUrl": "https://jarvis.example.com" }
+   ```
+
+   伺服器只聽 `127.0.0.1:28792`。`publicUrl` 是手機從外面連進來的網址：跟 LINE 共用 Cloudflare 通道的話，在通道設定加一條（放在最後的 404 之前）：
+
+   ```yaml
+     - hostname: jarvis.example.com
+       path: ^/phone(/.*)?$
+       service: http://127.0.0.1:28792
+   ```
+
+2. 重開 Jarvis。從系統匣選「iPhone（Jarvis App）→ 配對新的 iPhone」，或跟他說「配對手機」，畫面會出現 QR code（10 分鐘內有效、只能用一次）。
+3. 在 App 按「＋ 配對電腦」掃 QR code，確認電腦名稱和網址後按配對。
+4. 安裝：App 用 ad hoc 簽章（不上 App Store）。把 `Jarvis.ipa` 和 `info.json` 放在資料夾的 `phone/app/`，iPhone 用 Safari 打開 `<publicUrl>/phone/app` 按安裝；只有在 Apple 開發者帳號註冊過的 iPhone 裝得起來。
+
+通話：按聊天畫面右上的電話。手機把麥克風的聲音一路傳過來，這台電腦用平常的語音辨識（遠端伺服器優先、本機 Whisper 備援）聽出一句一句的話，交給大腦；回答一句一句用 Edge 語音合成傳回手機播。iPhone 用通話模式消回音，開擴音也行；他說話時你直接開口就能打斷。
+
+推播（選用）：App 關著時要收到通知，在 Apple 開發者網站建一把 APNs 金鑰（.p8），放在資料夾裡，設定 `"apns": { "keyFile": "…/AuthKey_XXXX.p8", "keyId": "XXXX", "teamId": "…", "bundleId": "…" }`。沒設也不會漏訊息：所有訊息都留在這台電腦的收件匣，打開 App 就補齊。
+
+安全上的設計：
+
+- 每支 iPhone 在自己的 Secure Enclave 產生金鑰，配對時只交出公鑰；之後每個請求（含即時連線和通話）都要用那支手機的私鑰簽章，簽的是方法、路徑、時間、一次性編號和內容的雜湊，舊的請求不能重送、內容不能被改。這台電腦上沒有任何能冒充手機的密鑰。
+- 配對碼 10 個字、10 分鐘、只能用一次、猜錯 5 次作廢；從網址打開的配對連結 App 一定先讓你確認是哪一台、哪個網址。
+- 取消配對：系統匣「iPhone（Jarvis App）→ 取消配對：…」、跟 Jarvis 說「取消配對我的舊手機」，或在 App 裡取消；取消後那支手機的請求一律擋下、連線馬上斷掉。
+- 訊息、檔案存在資料夾的 `phone/` 底下，留 60 天。推播只帶回覆開頭（`pushPreview: false` 改成只顯示「有新訊息」）。
+
 ### 選用：兩台電腦的 Jarvis 互通
 
 你有兩台電腦各跑一個 Jarvis 時（例如一台 Windows、一台 Mac），可以讓它們直接互相傳話、派工作、拿回結果。對 Jarvis 說「叫 Mac 幫我…」「跟另一台說…」「Mac 那邊做好了沒」就行。
@@ -285,6 +320,7 @@ SSH 金鑰允許轉送連接埠的話，也可以改用常駐通道：把 `pipe`
 | 看螢幕 | Electron `desktopCapturer` 截滑鼠所在的螢幕 | `screen.mjs` |
 | 動手 | 常駐的 PowerShell 小幫手呼叫 `user32`；打字是直接送出鍵盤輸入，不經過剪貼簿 | `control.mjs`、`input-helper.ps1` |
 | 記憶 | 一件事一個 Markdown 檔；摘要組成目錄，每次啟動帶進大腦，細節需要時才讀 | `memory.mjs` |
+| 手機 App | 本機伺服器：配對、每個請求驗手機的 P-256 簽章；收件匣、分段上傳下載、即時連線、通話（音量斷句 → 辨識 → 大腦 → 一句一句合成）、ad hoc 安裝頁、APNs 推播 | `phone.mjs`、`apns.mjs` |
 | LINE | 本機 webhook 伺服器驗簽章、只收配對過的帳號；回覆權杖新鮮就回覆，否則推播；語音轉文字、圖片縮小後給大腦看 | `line.mjs`、`media.mjs` |
 | 聲紋 | 80 維 fbank → CAM++（onnxruntime）算聲音特徵，跟登記的幾段比，取最像的兩段平均；門檻依你登記時每段自己互比的分數決定 | `voice.mjs` |
 | 登入狀態 | 讀 `claude auth status`（只讀不改），失效時每 15 秒看一次，重新登入就換一個新的大腦 | `login.mjs` |
@@ -305,7 +341,7 @@ SSH 金鑰允許轉送連接埠的話，也可以改用常駐通道：把 `pipe`
 npm run unittest
 ```
 
-純邏輯，幾秒跑完：記憶、對話紀錄、提醒待辦、危險動作判斷（含已知的繞過寫法）、口頭同意判斷、待機指令、背景工作的生命週期、LINE 的文字／語音／圖片流程（假的 LINE，不會真的傳訊息）。
+純邏輯，幾秒跑完：記憶、對話紀錄、提醒待辦、危險動作判斷（含已知的繞過寫法）、口頭同意判斷、待機指令、背景工作的生命週期、LINE 的文字／語音／圖片流程（假的 LINE，不會真的傳訊息）。`npm run phonetest` 測手機 App 的伺服器：配對、簽章和重送、取消配對、訊息、分段上傳、下載、即時連線、通話斷句和插話、安裝頁、推播（本機假手機，不連網路）。
 
 ```powershell
 npm run selftest
