@@ -18,10 +18,14 @@ import { Planner } from './planner.mjs';
 import { readAnswer, isStandby, callsJarvis } from './answer.mjs';
 import { looksUnfinished, endpointOptions } from './endpoint.mjs';
 import { Tasks, describeTask } from './tasks.mjs';
+import { taskBoard, watchTasks } from './phone-tasks.mjs';
+import { startExtras } from './phone-extras.mjs';
 import { Peer, loadPeerConfig, peerTaskNote } from './peer.mjs';
 import { Judge, isEcho, overheardPrompt, verdictText } from './judge.mjs';
 import { Observer } from './observer.mjs';
 import { Patrol, patrolConfig } from './patrol.mjs';
+import { NightShift, nightConfig } from './nightshift.mjs';
+import { execFile } from 'node:child_process';
 import { claudeEnv } from './brain.mjs';
 import { Presence } from './presence.mjs';
 import { LoginWatch, LOGIN_SAY, LOGIN_WHY, claudeExe, readStatus } from './login.mjs';
@@ -39,7 +43,8 @@ const SELF_TEST = process.argv.includes('--self-test');
 const CONTROL_TEST = process.argv.includes('--control-test');
 const SHOT = process.argv.includes('--shot');   // 只截幾張畫面就結束（檢查介面用）
 const BARGE_TEST = process.argv.includes('--barge-test');   // 用合成語音測插話流程（npm run bargetest）
-const TESTING = SELF_TEST || CONTROL_TEST || SHOT || BARGE_TEST || process.argv.includes('--assist-test');
+const NIGHT_RUN = process.argv.includes('--night-run');   // 夜班實測：不開視窗、不開語音，照測試模式跑一輪就結束（nightrun.mjs）
+const TESTING = SELF_TEST || CONTROL_TEST || SHOT || BARGE_TEST || NIGHT_RUN || process.argv.includes('--assist-test');
 
 // 設定和資料固定放在家目錄的 .jarvis（原因見 datadir.mjs），不跟著 package.json 的名字變。
 // 測試模式的瀏覽器暫存放到別處，正在跑的 Jarvis 不用關也能測。
@@ -49,10 +54,12 @@ if (!GOT_LOCK) app.quit();
 
 let cfg, win, tray, stt, tts, brain, wake, control, assist, tasks, observer, presence;
 let patrol = null;             // 專案巡檢（patrol.mjs）
+let nightshift = null;         // 夜班：晚上自己經營 LinkedIn、YouTube（nightshift.mjs）
 let holding = null;            // 主動開口的這一輪：大腦的話先收著，確定你在電腦前才唸
 let pendingSurprise = null;    // 準備好、但你不在電腦前而還沒說的話：{ lines, at }
 let line = null;               // LINE 官方帳號（line.mjs），沒設定就是 null
 let phone = null;              // iPhone 的 Jarvis App（phone.mjs），沒設定就是 null。訊息流程跟 LINE 共用（lineTurn、lineQueue…）
+let extras = null;             // 手機 App 的加值功能（phone-extras.mjs）：待你決定、晨間簡報、主機狀態、遠端看螢幕、小工具、問 Jarvis
 let pairWin = null;            // 配對 iPhone 的視窗
 let lineTurn = null;           // 正在處理的 LINE 訊息：{ userId, text, voice, images, heard, replyToken, at, blocks, cur, typing }
 let lineAsk = null;            // 正在 LINE 上等你回答「可以嗎」：{ resolve, timer, msg, at }
@@ -798,13 +805,21 @@ function deliverDue() {
 
 // ── 口頭確認 ──────────────────────────────────────────────────────────
 // question：唸出來的問題；detail：實際要執行的內容，顯示在畫面和通知上，讓你看得到真正要做什麼。
-function askConsent(question, detail) {
+function askConsent(question, detail, inbox = true) {
   return new Promise((resolve) => {
     settleConfirm(false);
     hush();
-    const mine = { resolve, tries: 0, timer: null };
+    let fromPhone = null;
+    const mine = { resolve: (v) => { fromPhone?.('你在電腦前回答了，或等太久當作不要'); resolve(v); }, tries: 0, timer: null };
     mine.timer = setTimeout(() => { if (confirm === mine) { settleConfirm(false); if (state === 'listening') { send('stop-listening'); setState('thinking'); } } }, 90000);
     confirm = mine;
+    // 同一件也放進手機 App 的「待你決定」：從手機回覆跟口頭回答一樣算數。
+    if (inbox) fromPhone = extras?.consent({ question, detail, source: 'voice' }, ({ yes, text }) => {
+      if (confirm !== mine) return;
+      if (text) brain?.note(`使用者從手機回覆「${String(question).slice(0, 60)}」：${text}`);
+      settleConfirm(yes);
+      if (state === 'listening') { send('stop-listening'); setState('thinking'); }
+    }) || null;
     if (detail) { send('caption', 'detail', '需要你同意：' + detail); notify('Jarvis 需要你同意', detail); }
     const seq = speakSeq;
     say(question);
@@ -816,23 +831,35 @@ function askConsent(question, detail) {
 let consentChain = Promise.resolve();
 function backgroundConsent(task, question, detail) {
   notify('Jarvis 背景工作「' + task.title + '」等你同意', detail || question);
+  // 手機 App 的「待你決定」也放一件：在手機回覆就不用等 Jarvis 有空開口問。
+  let phoneAnswer, asking = null;
+  const done = extras?.consent({ question, detail, source: 'task', what: `背景工作「${task.title}」要做的` }, ({ yes, text }) => {
+    phoneAnswer = yes;
+    if (asking && confirm === asking) { settleConfirm(yes); if (state === 'listening') { send('stop-listening'); setState('thinking'); } }
+    if (text && !yes) setTimeout(() => tasks.tell(task.id, `使用者對「${String(question).slice(0, 80)}」的回覆（那一步先不做）：${text}`).catch?.(() => {}), 500);
+  });
   const job = consentChain.then(async () => {
     const until = Date.now() + 10 * 60000;
     while (!(state === 'idle' && !confirm && turnDone)) {
+      if (phoneAnswer !== undefined) return phoneAnswer;
       if (Date.now() > until || task.status !== 'running') return false;
       await new Promise((r) => setTimeout(r, 400));
     }
+    if (phoneAnswer !== undefined) return phoneAnswer;
     if (task.status !== 'running') return false;
     setState('speaking');
     turnDone = true;
     sentencesQueued = sentencesPlayed = 0;
     send('chime');
     send('caption', 'user', '〔背景工作〕' + task.title);
-    const ok = await askConsent('背景的「' + task.title + '」要先問你：' + question, detail);
+    const p = askConsent('背景的「' + task.title + '」要先問你：' + question, detail, false);
+    asking = confirm;
+    const ok = await p;
     if (state === 'thinking') setState('idle');
     return ok;
   });
   consentChain = job.catch(() => {});
+  job.finally(() => done?.('已經回答了，或等太久當作不要')).catch(() => {});
   return job;
 }
 
@@ -1000,6 +1027,20 @@ function createWindow() {
   // 不讓自己的視窗出現在截圖裡，Jarvis 看螢幕時才看得到被它蓋住的東西。
   if (!SHOT) win.setContentProtection(true);
   win.loadFile(path.join(HERE, 'web', 'index.html'), isOrb() ? { query: { mode: 'orb' } } : {});
+  // 視窗可以用滑鼠拖：拖到大半跑出螢幕外（或拔掉螢幕、改解析度）就看不到了，自動移回右下角。
+  win.on('moved', keepOnScreen);
+  for (const ev of ['display-removed', 'display-metrics-changed']) screen.on(ev, () => setTimeout(keepOnScreen, 500));
+}
+
+// 視窗露在任何一個螢幕裡的面積不到一半，就移回主螢幕右下角。
+function keepOnScreen() {
+  if (!win || win.isDestroyed()) return;
+  const b = win.getBounds();
+  const seen = Math.max(0, ...screen.getAllDisplays().map(({ workArea: a }) =>
+    Math.max(0, Math.min(b.x + b.width, a.x + a.width) - Math.max(b.x, a.x)) * Math.max(0, Math.min(b.y + b.height, a.y + a.height) - Math.max(b.y, a.y))));
+  if (seen >= b.width * b.height / 2) return;
+  win.setBounds(hudBounds());
+  log('視窗跑到螢幕外了，移回右下角');
 }
 
 // 從系統匣切換外觀：馬上換（不用重開），並記進設定檔，下次啟動照樣用這個。
@@ -1093,9 +1134,16 @@ function trayMenu() {
       { label: '現在巡一次', enabled: !!patrol, click: () => { patrol.run({ manual: true }).catch((e) => log('巡檢出錯：' + e.message)); } },
       { label: '打開巡檢紀錄資料夾', enabled: !!patrol, click: () => { try { fs.mkdirSync(patrol.logDir, { recursive: true }); } catch {} shell.openPath(patrol.logDir); } },
     ] },
+    { label: '夜班（LinkedIn、YouTube）', submenu: [
+      { label: nightshift ? nightshift.status() : '夜班：沒有啟動', enabled: false },
+      { label: '每晚自動做', type: 'checkbox', checked: !!nightshift && nightConfig(cfg).enabled, enabled: !!nightshift, click: (item) => { nightshift.setEnabled(item.checked); } },
+      { label: '現在跑一次（測試模式）', enabled: !!nightshift, click: () => nightshift.runNow({ test: true }) },
+      { label: '打開每日紀錄資料夾', enabled: !!nightshift, click: () => { const d = nightConfig(cfg).logDir; if (d) { try { fs.mkdirSync(d, { recursive: true }); } catch {} shell.openPath(d); } } },
+    ] },
     { label: '外觀', submenu: [
       { label: '完整面板（顯示文字）', type: 'radio', checked: !isOrb(), click: () => setLook('full') },
       { label: '只有核心（圓圈）', type: 'radio', checked: isOrb(), click: () => setLook('orb') },
+      { label: '移回右下角', click: () => { win.setBounds(hudBounds()); win.showInactive(); } },
     ] },
     { label: 'iPhone（Jarvis App）', submenu: phoneMenu() },
     { label: '記住我的聲音（聲紋）', click: () => enrollVoice() },
@@ -1116,6 +1164,14 @@ app.whenReady().then(async () => {
   stt = new Stt(cfg, log);
   tts = new Tts(cfg, log);
   control = new Control(HERE);
+  if (NIGHT_RUN) {
+    const { nightRun } = await import('./nightrun.mjs');
+    const minutes = Number((process.argv.find((a) => a.startsWith('--minutes=')) || '').split('=')[1]) || 300;
+    const ok = await nightRun({ cfg, control, createBrain, makeAssist, log, here: HERE, dataDir: process.env.JARVIS_DATA_DIR || DATA_DIR, minutes });
+    control.stop();
+    app.exit(ok ? 0 : 1);
+    return;
+  }
   // Jarvis 點滑鼠時讓自己的視窗可以被點穿，才不會點到自己。
   control.shield = (on) => { if (win && !win.isDestroyed()) win.setIgnoreMouseEvents(on); };
   const voiceReady = tts.pick().then((v) => log(v ? '語音：' + v : '語音：Edge 語音都不能用，改用 Windows 內建語音'));
@@ -1186,6 +1242,9 @@ app.whenReady().then(async () => {
   if (!TESTING) startPeer();
   if (!TESTING) startPhone();          // 要在大腦之前：大腦的工具清單裡有「傳檔案到手機」
   if (!TESTING) startPatrol();
+  if (!TESTING) startNightShift();
+  extras?.attachPatrol(patrol);        // 巡檢要你決定的事也進手機的「待你決定」
+  extras?.ready();
   tasks.on('change', () => { send('tasks', tasks.running().map((t) => t.title)); trayTip(); updateBarge(); });
   startBrain();
   if (cfg.bargeIn) {
@@ -1451,19 +1510,39 @@ function awayTargets() {
 function startPhone() {
   const c = cfg.phone;
   if (!c?.enabled) return;
-  let apns = null;
-  const ac = resolveApnsConfig(c.apns, process.env.JARVIS_DATA_DIR || DATA_DIR);
-  if (ac) {
-    try { apns = new Apns({ ...ac, log }); log(`手機 App：推播已啟用（金鑰 ${ac.keyId}，${ac.sandbox ? 'sandbox' : 'production'}）`); } catch (e) { log('手機 App：推播金鑰讀不到，先不推播：' + e.message); }
-  } else if (c.apns) log('手機 App：推播設定不完整（要 teamId、bundleId，和 phone 資料夾裡的 AuthKey_*.p8），先不推播');
+  // 推播金鑰：設定檔 phone.apns 寫了 keyFile/keyId 就用；沒寫就到資料夾的 phone/ 找 AuthKey_XXXX.p8。
+  // 要推播時才去找（最多一分鐘找一次），金鑰檔放進去不用重開 Jarvis。
+  const dataDir = process.env.JARVIS_DATA_DIR || DATA_DIR;
+  let apns = null, apnsAt = 0, apnsWhy = '';
+  const getApns = () => {
+    if (apns || Date.now() - apnsAt < 60000) return apns;
+    apnsAt = Date.now();
+    const r = resolveApnsConfig(c.apns || {}, [path.join(dataDir, 'phone'), dataDir]);
+    if (r.missing) { if (apnsWhy !== r.missing) log('手機 App：推播還沒設定好，缺 ' + (apnsWhy = r.missing)); return null; }
+    try { apns = new Apns({ ...r, log }); log(`手機 App：推播已啟用（金鑰 ${r.keyId}）`); } catch (e) { log('手機 App：推播金鑰讀不到，先不推播：' + e.message); }
+    return apns;
+  };
   const name = c.name || (process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'Mac' : os.hostname());
-  phone = new Phone({ dir: process.env.JARVIS_DATA_DIR || DATA_DIR, name, port: c.port, publicUrl: c.publicUrl, pushPreview: c.pushPreview !== false, apns, log,
-    ...lineMedia(), transcribe: (pcm) => stt.transcribe(pcm), speak: (text) => tts.synth(text) });
+  const board = taskBoard({ tasks, peer: () => peer, name });
+  phone = new Phone({ dir: dataDir, name, port: c.port, publicUrl: c.publicUrl, pushPreview: c.pushPreview !== false, apns: getApns, log,
+    ...lineMedia(), transcribe: (pcm) => stt.transcribe(pcm), speak: (text) => tts.synth(text),
+    routes: async (...a) => board.routes(...a) || (extras ? await extras.routes(...a) : null) });
+  // 加值功能（phone-extras.mjs）：一樣只有配對過、簽章驗過的手機用得到。設定在 config.json 的 phone.briefing、phone.hosts（都可以不寫）。
+  extras = startExtras({ phone, apns: getApns, dataDir, name, log, tasks, peer: () => peer, planner: () => assist?.planner, nightCfg: () => nightConfig(cfg),
+    briefing: c.briefing, hostsCfg: () => cfg.phone?.hosts,
+    screen: {
+      look: (w) => control.look(w), click: (x, y, b, n) => control.click(x, y, b, n), type: (t) => control.type(t), keys: (k) => control.keys(k),
+      idle: () => ({ seconds: powerMonitor.getSystemIdleTime(), locked: powerMonitor.getSystemIdleState(60) === 'locked', own: !!control && (control.inflight > 0 || Date.now() - control.ownAt < 3000) }),
+      busy: () => (!control ? '這台電腦沒有滑鼠鍵盤控制' : nightshift?.screenBusy() ? '夜班正在操作畫面' : control.hold ? '現在先別動手（' + control.hold + '）' : ''),
+      notify: (t, b) => notify(t, b),
+    } });
+  watchTasks({ board, phone, tasks, peer: () => peer });
   phone.on('message', onChatMessage);
   phone.on('paired', (d) => { notify('Jarvis 手機 App', `「${d.name}」配對好了，之後可以用 App 跟我聊天、傳檔案、通話。`); pairWin?.close(); if (tray) tray.setContextMenu(trayMenu()); });
   phone.on('unpaired', () => { if (tray) tray.setContextMenu(trayMenu()); });
   phone.on('call', ({ on }) => send('caption', 'jarvis', on ? '〔手機通話開始〕' : '〔手機通話結束〕'));
   phone.start();
+  getApns();
 }
 
 // 配對視窗：QR code（用 App 掃，或用 iPhone 相機掃），10 分鐘內有效。底下附安裝頁的 QR code。
@@ -1590,10 +1669,19 @@ let lineAskChain = Promise.resolve();
 function lineConsent(msg, question, detail) {
   const job = lineAskChain.then(() => new Promise((resolve) => {
     if (!chanOf(msg)) { resolve(false); return; }
-    const a = { resolve, msg, timer: null, at: Date.now() };
-    a.timer = setTimeout(() => { if (lineAsk === a) { lineAsk = null; resolve(false); lineSend({ userId: msg.userId }, '等不到你回答，那一步我就不做了。'); } }, 10 * 60000);
+    const a = { resolve: (v) => { a.done?.('已經在對話裡回答了，或等太久當作不要'); resolve(v); }, msg, timer: null, at: Date.now() };
+    a.timer = setTimeout(() => { if (lineAsk === a) { lineAsk = null; a.resolve(false); lineSend({ userId: msg.userId }, '等不到你回答，那一步我就不做了。'); } }, 10 * 60000);
     lineAsk = a;
     const q = String(question).replace(/完整(指令|內容)在畫面上。?/g, '');
+    // 手機 App 的「待你決定」也放一件，在那裡回覆跟在對話裡回「可以／不要」一樣。
+    a.done = extras?.consent({ question: q, detail, source: 'chat' }, ({ yes, text }) => {
+      if (lineAsk !== a) return;
+      lineAsk = null;
+      clearTimeout(a.timer);
+      if (text) brain?.note(`使用者從手機的「待你決定」回覆「${q.slice(0, 60)}」：${text}`);
+      a.resolve(yes);
+      lineSend({ userId: msg.userId }, yes ? '（你在「待你決定」按了同意，我照做。）' : '（你在「待你決定」回覆了，這一步先不做。）');
+    }) || null;
     lineSend(msg, `要先問你：${q}${detail ? '\n實際要做的是：' + detail : ''}\n回「可以」我才做，其他回答都當作不要。`, ['可以', '不要']);
   }));
   lineAskChain = job.catch(() => {});
@@ -1678,6 +1766,7 @@ function startPatrol() {
         const c = patrolConfig(cfg);
         if (login?.lost) return 'Claude 登入過期了';
         if (!isFree() || lineTurn || pendingSurprise || lineQueue.length) return 'Jarvis 正在忙或在跟你說話';
+        if (nightshift?.screenBusy()) return '夜班正在操作畫面';
         if (powerMonitor.getSystemIdleState(60) === 'locked') return '電腦鎖定中，沒辦法操作畫面';
         const idle = powerMonitor.getSystemIdleTime();
         if (idle < c.idleMinutes * 60) return `你在用電腦（要閒置 ${c.idleMinutes} 分鐘才動手）`;
@@ -1711,6 +1800,80 @@ function startPatrol() {
   patrol.start();
   const c = patrolConfig(cfg);
   log(c.enabled ? `專案巡檢：每 ${c.minutes} 分鐘一次${patrol.paused() ? '（目前暫停中）' : ''}` : '專案巡檢：關閉（設定 patrol.enabled）');
+}
+
+// ── 夜班 ──────────────────────────────────────────────────────────────
+// 每晚使用者不在電腦前時，自己經營 LinkedIn、YouTube（nightshift.mjs）。
+// 要操作畫面的段落：閒置夠久才開始；使用者一動滑鼠鍵盤（不是 Jarvis 自己送的），馬上停手、還原畫面。
+function startNightShift() {
+  const dir = process.env.JARVIS_DATA_DIR || DATA_DIR;
+  const screenFile = path.join(dir, 'night-screen.json');
+  let savedClip = null;
+  nightshift = new NightShift({
+    cfg: () => cfg, stateFile: path.join(dir, 'nightshift-state.json'), log,
+    host: {
+      makeWorker: ({ screen }) => {
+        const w = createBrain(cfg, { memory: assist.memory, host: assist.host, readOnly: true }, { role: 'worker' });
+        if (screen) w.control = control;
+        w.confirm = async (q) => { log('夜班工作者想問：' + q + '（晚上沒人可以問，當作不要）'); return false; };
+        w.on('done', (r) => { if (r.login) login?.fail('夜班'); });
+        w.on('error', (e) => { if (e.login) login?.fail('夜班'); });
+        return w;
+      },
+      canAct: () => {
+        if (login?.lost) return 'Claude 登入過期了';
+        if (!control) return '沒有滑鼠鍵盤控制';
+        if (!isFree() || lineTurn || pendingSurprise || lineQueue.length) return 'Jarvis 正在忙或在跟你說話';
+        if (powerMonitor.getSystemIdleState(60) === 'locked') return '電腦鎖定中，沒辦法操作畫面';
+        return '';
+      },
+      idleSeconds: () => powerMonitor.getSystemIdleTime(),
+      userInput: () => {
+        if (powerMonitor.getSystemIdleState(60) === 'locked') return '電腦鎖定了';
+        const own = control && (control.inflight > 0 || Date.now() - control.ownAt < 3000);
+        if (powerMonitor.getSystemIdleTime() <= 1 && !own) return '使用者動了滑鼠鍵盤';
+        return '';
+      },
+      hold: (why) => { if (control) control.hold = why; },
+      screen: (mode) => new Promise((resolve, reject) => {
+        try {
+          if (mode === 'save') savedClip = clipboard.readText();
+          else if (savedClip !== null) { clipboard.writeText(savedClip); if (mode === 'close') savedClip = null; }
+        } catch {}
+        execFile('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(HERE, 'scripts', 'night-screen.ps1'), mode, screenFile],
+          { windowsHide: true, timeout: 30000 }, (e, out) => (e ? reject(e) : resolve(String(out).trim())));
+      }),
+      send: async (text) => {
+        notify('Jarvis 夜班', text.slice(0, 200));
+        if (nightConfig(cfg).line) for (const id of awayTargets()) await lineSend({ userId: id }, text);
+      },
+    },
+  });
+  nightshift.setEnabled = (on) => {
+    cfg.nightshift = { ...cfg.nightshift, enabled: !!on };
+    try {
+      let user = {};
+      try { user = JSON.parse(fs.readFileSync(cfg.file, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      user.nightshift = { ...(user.nightshift || {}), enabled: !!on };
+      fs.writeFileSync(cfg.file, JSON.stringify(user, null, 2));
+    } catch (e) { log('設定檔寫不進去：' + e.message); }
+    log('夜班：' + (on ? '開' : '關'));
+    if (tray) tray.setContextMenu(trayMenu());
+  };
+  nightshift.on('finished', (night) => log('夜班收工：' + night));
+  nightshift.start();
+  // 手動觸發：資料夾裡出現 nightshift-run-now.json（{"test": true, "minutes": 240}）就馬上跑一輪，讀完刪掉。
+  setInterval(() => {
+    const f = path.join(dir, 'nightshift-run-now.json');
+    if (!fs.existsSync(f)) return;
+    let o = {};
+    try { o = JSON.parse(fs.readFileSync(f, 'utf8') || '{}'); } catch {}
+    try { fs.unlinkSync(f); } catch {}
+    log('夜班：收到手動觸發 ' + JSON.stringify(o));
+    nightshift.runNow({ test: o.test !== false, minutes: Number(o.minutes) || 0 });
+  }, 15000);
+  const c = nightConfig(cfg);
+  log(c.enabled ? `夜班：每晚 ${c.start}～${c.end}，閒置 ${c.idleMinutes} 分鐘才動手，早報 ${c.reportAt}` : '夜班：關閉（設定 nightshift.enabled）');
 }
 
 // 檢查介面用：四種狀態各截一張圖存到 shots/。
@@ -1753,4 +1916,4 @@ app.on('second-instance', (e, argv) => {
   else if (win) win.show();
 });
 app.on('window-all-closed', (e) => e.preventDefault());
-app.on('will-quit', () => { globalShortcut.unregisterAll(); patrol?.stop(); stt?.stop(); brain?.stop(); judge?.stop(); observer?.stop(); tasks?.stopAll(); peer?.stop(); control?.stop(); assist?.planner.stop(); });
+app.on('will-quit', () => { globalShortcut.unregisterAll(); patrol?.stop(); nightshift?.stop(); stt?.stop(); brain?.stop(); judge?.stop(); observer?.stop(); tasks?.stopAll(); peer?.stop(); control?.stop(); assist?.planner.stop(); });

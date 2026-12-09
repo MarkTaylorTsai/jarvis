@@ -306,6 +306,9 @@ export class Phone extends EventEmitter {
     }
     if (req.method === 'POST' && p === '/phone/unpair') { this.unpair(dev, '（手機自己取消的）'); return json(res, 200, { ok: true }); }
     if (req.method === 'GET' && p === '/phone/me') return json(res, 200, { computer: this.o.name, computerId: this.id, device: this.list().find((d) => d.id === dev), last: this.seq });
+    // 主程式加掛的路徑（例如 phone-tasks.mjs 的背景工作清單）：一樣要先通過上面的簽章驗證。
+    const extra = await this.o.routes?.(req.method, p, query, dev, body);
+    if (extra) return json(res, extra.code || 200, extra.body);
     return fail(res, 404, 'not found');
   }
 
@@ -553,16 +556,23 @@ export class Phone extends EventEmitter {
     try { call.ws.send(JSON.stringify({ type: 'stop' })); } catch {}
   }
 
-  // 每一台有推播權杖的手機都推（就算 App 的連線還沒斷也推：剛切到背景時連線常常還掛著，跳過就收不到；App 在前景時 iOS 自己會處理）。
+  // 每支有推播權杖的手機都推一則。不看「即時連線還在不在」：App 切到背景後，連線在伺服器這邊
+  // 還會掛著幾十秒（iOS 已經把 App 凍結了），那段時間回的話以前就不會跳通知。App 開在前景時
+  // 自己會把通知藏起來（willPresent 回傳空的），所以照推不會重複吵。
+  // o.apns 可以是 Apns，也可以是每次呼叫才去拿的函式（金鑰檔晚一點才放進資料夾也不用重開）。
   pushAway(msg) {
-    const apns = this.o.apns;
-    if (!apns) return;
+    const apns = typeof this.o.apns === 'function' ? this.o.apns() : this.o.apns;
+    if (!apns) {
+      if ([...this.devices.values()].some((d) => d.apnsToken) && !this.warnedNoApns) { this.warnedNoApns = true; this.log('手機 App：手機要了推播，但這台電腦沒有推播金鑰，App 關著時不會跳通知（見 README「推播」）'); }
+      return;
+    }
     const body = this.o.pushPreview ? (msg.text || (msg.files?.length ? `傳來檔案：${msg.files.map((f) => f.name).join('、')}` : '有新訊息')).slice(0, 180) : '有新訊息';
     for (const d of this.devices.values()) {
       if (!d.apnsToken) continue;
       apns.send(d.apnsToken, { title: 'Jarvis（' + this.o.name + '）', body, seq: msg.seq, computerId: this.id }).then((r) => {
         if (r.status === 410 || (r.status === 400 && /BadDeviceToken/.test(r.reason || ''))) { d.apnsToken = undefined; this.saveDevices(); }
         else if (r.status !== 200) this.log(`手機 App：推播失敗 ${r.status} ${r.reason || ''}`);
+        else if (!this.pushedOk) { this.pushedOk = true; this.log(`手機 App：推播送出（${d.name}）`); }
       }).catch((e) => this.log('手機 App：推播失敗：' + e.message));
     }
   }

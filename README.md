@@ -267,7 +267,7 @@ Jarvis 能做你坐在電腦前能做的事，請在你信任的環境使用。�
 
 通話：按聊天畫面右上的電話。手機把麥克風的聲音一路傳過來，這台電腦用平常的語音辨識（遠端伺服器優先、本機 Whisper 備援）聽出一句一句的話，交給大腦；回答一句一句用 Edge 語音合成傳回手機播。iPhone 用通話模式消回音，開擴音也行；他說話時你直接開口就能打斷。
 
-推播（選用）：App 關著時要收到通知，在 Apple 開發者網站建一把 APNs 金鑰（.p8），放在資料夾裡，設定 `"apns": { "keyFile": "…/AuthKey_XXXX.p8", "keyId": "XXXX", "teamId": "…", "bundleId": "…" }`。沒設也不會漏訊息：所有訊息都留在這台電腦的收件匣，打開 App 就補齊。
+推播（選用）：App 關著時要收到通知，在 Apple 開發者網站（Certificates, Identifiers & Profiles → Keys → ＋，勾 Apple Push Notifications service）建一把 APNs 金鑰，下載的 `AuthKey_XXXXXXXXXX.p8` 原檔名放進資料夾的 `phone/` 底下就好（檔名裡就是金鑰編號，一分鐘內自動啟用，不用重開）。設定檔寫 `"apns": { "teamId": "…", "bundleId": "…" }`；要指定別的位置就加 `keyFile`、`keyId`。ad hoc 安裝的 App 用正式環境（`sandbox: false`），權杖屬於另一邊時會自動換。紀錄檔會寫「推播已啟用」「推播送出」或缺什麼。App 開在前景時不跳通知，切到背景或關掉就會跳。沒設也不會漏訊息：所有訊息都留在這台電腦的收件匣，打開 App 就補齊。
 
 安全上的設計：
 

@@ -29,6 +29,9 @@ export class Control {
     this.last = null;      // 最近一次截圖：是哪個螢幕、圖多大
     this.placed = null;    // 我們最後把滑鼠放在哪、什麼時候
     this.shield = null;    // 外面提供：(on) => 讓 Jarvis 自己的視窗暫時可以被點穿
+    this.ownAt = 0;        // 我們自己最後一次送出滑鼠鍵盤動作的時間（夜班用來分辨是不是使用者在動）
+    this.inflight = 0;     // 正在送的動作數
+    this.hold = '';        // 不是空字串 = 先別動手（例如夜班發現使用者回來了），原因寫在這裡
   }
 
   // 等小幫手回一行；逾時就把它關掉，下次會重新啟動一個，不會永遠卡住。
@@ -89,8 +92,10 @@ export class Control {
     const run = async () => {
       await this.helper();
       const reply = this.expect(CMD_TIMEOUT, '這個動作');
+      this.inflight++;
+      this.ownAt = Date.now();
       this.proc.stdin.write(line + '\n');
-      return reply;
+      try { return await reply; } finally { this.inflight--; this.ownAt = Date.now(); }
     };
     const job = this.queue.then(run, run);
     this.queue = job.catch(() => {});
@@ -119,6 +124,7 @@ export class Control {
 
   // 使用者自己動了滑鼠，就停手。
   async guard() {
+    if (this.hold) throw new UserMoved(this.hold);
     if (!this.placed || Date.now() - this.placed.at > 30000) return;
     const [, x, y] = (await this.cmd('pos')).split(' ').map(Number);
     // 門檻 40 像素：碰到桌子或滑鼠輕微飄移（十幾像素）不算，使用者真的伸手去動才算。

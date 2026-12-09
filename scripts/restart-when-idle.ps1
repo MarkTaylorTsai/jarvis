@@ -22,7 +22,7 @@ $log = Join-Path $logDir 'restart-when-idle.log'
 function Write-Step($m) { "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $m" | Out-File $log -Append -Encoding utf8 }
 
 function Get-JarvisMain {
-  @(Get-CimInstance Win32_Process -Filter "Name='electron.exe'" | Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -notmatch '--type=|--\w+-test' })
+  @(Get-CimInstance Win32_Process -Filter "Name='electron.exe'" | Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -notmatch '--type=|--\w+-test|--night-run' })
 }
 function Get-Workers($mains) {
   $ids = @($mains | ForEach-Object { $_.ProcessId })
