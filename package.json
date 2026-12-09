@@ -11,7 +11,7 @@
     "assisttest": "electron . --assist-test",
     "unittest": "node test/unit.mjs",
     "endpointtest": "node test/endpointtest.mjs",
-    "test": "node test/unit.mjs && node test/endpointtest.mjs && node test/providers.mjs && node test/patroltest.mjs && node test/filestest.mjs && node test/phonetest.mjs",
+    "test": "node test/unit.mjs && node test/endpointtest.mjs && node test/providers.mjs && node test/patroltest.mjs && node test/filestest.mjs && node test/phonetest.mjs && node test/textfmttest.mjs",
     "patroltest": "node test/patroltest.mjs",
     "patrol": "node scripts/patrol.mjs",
     "build": "node scripts/check-syntax.mjs",
@@ -20,7 +20,8 @@
     "providertest": "node test/providers.mjs",
     "providers": "node scripts/providers.mjs",
     "filestest": "node test/filestest.mjs",
-    "phonetest": "node test/phonetest.mjs"
+    "phonetest": "node test/phonetest.mjs",
+    "textfmttest": "node test/textfmttest.mjs"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.332",

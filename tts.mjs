@@ -145,7 +145,8 @@ export class SentenceSplitter {
     this.buf += delta;
     for (;;) {
       // 句尾標點就切；一直沒有句尾、但已經超過 60 個字，就在最後一個逗號切，免得等太久才出聲。
-      const m = this.buf.match(/^[\s\S]*?(?:[。！？!?；\n]|\.(?=\s))/);
+      // 行首的列舉記號「1. 」不算句尾，跟後面那一點一起唸。
+      const m = this.buf.match(/^[\s\S]*?(?:[。！？!?；\n]|(?<!(?:^|\n)\s*\d{1,2})\.(?=\s))/);
       let s = m ? m[0] : null;
       if (!s && this.buf.length > 60) {
         const cut = Math.max(this.buf.lastIndexOf('，'), this.buf.lastIndexOf(','));
