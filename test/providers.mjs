@@ -8,7 +8,7 @@ import path from 'node:path';
 import { loadConfig } from '../config.mjs';
 import { PROVIDERS, brainChain, resolveTarget, keyFor, loadKeys, keysTemplate, targetLabel } from '../providers.mjs';
 import { createBrain, FallbackBrain } from '../brains.mjs';
-import { Brain, persona, workerPersona } from '../brain.mjs';
+import { Brain, persona, workerPersona, RELAY_RULE } from '../brain.mjs';
 import { ApiBrain } from '../api-brain.mjs';
 import { toJsonSchema, readStream, parseArgs, ApiError, joinUrl } from '../llm.mjs';
 import { Memory } from '../memory.mjs';
@@ -180,6 +180,13 @@ t('人設：其他家模型不提 Claude Code 和小幫手；不能用工具時�
   assert.ok(n.includes('不能使用工具') && !n.includes('start_background_task'));
   assert.ok(!workerPersona(null, 'basic').includes('Agent 工具'));
   assert.ok(persona({}, null, {}, null).includes('你是調度員'));
+});
+
+t('人設：傳話給其他 AI 要直接下指示，不轉述「使用者說…」（調度、一般、背景工作者、其他家模型都有）', () => {
+  assert.match(RELAY_RULE, /使用者說/);
+  assert.match(RELAY_RULE, /口氣就像使用者本人直接下指示/);
+  for (const p of [persona({}, null, {}, null), persona({ dispatch: false }, null, {}, null), persona({ dispatch: false }, null, null, null, 'basic'), workerPersona(null), workerPersona(null, 'basic')]) assert.ok(p.includes(RELAY_RULE));
+  assert.ok(!persona({}, null, {}, null, 'none').includes(RELAY_RULE));
 });
 
 t('串流：工具呼叫的參數分好幾段送來也拼得回去，Gemini 的 thought_signature 留著', async () => {

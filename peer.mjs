@@ -347,7 +347,7 @@ export function peerTools({ tool, z, peer, meta = () => ({}) }) {
     tool('peer_say', `傳一句話給使用者另一台電腦（${P}）上的 Jarvis。那一台會跳通知、有空時唸出來，並記得這件事。只是傳話，對方不會回覆；要它做事或查東西並拿到結果，用 peer_start_task。`,
       { text: z.string().describe('要傳的話，寫完整，對方看不到你們的對話') },
       guard(async (a) => { await peer.say(a.text); return text(`${P} 收到了。用一句話跟使用者說已經傳過去。`); }), opts),
-    tool('peer_start_task', `把一件工作派給另一台電腦（${P}）的 Jarvis 在它那邊的背景做（例如要用到那台電腦上的檔案、程式或畫面的事）。做完結果會自動傳回來，系統會告訴使用者。instructions 要寫完整，對方看不到你們的對話。對方那台如果設定要先問，做刪除、推送、對外發送這類動作前會先問那台電腦前的使用者；付款不做。`,
+    tool('peer_start_task', `把一件工作派給另一台電腦（${P}）的 Jarvis 在它那邊的背景做（例如要用到那台電腦上的檔案、程式或畫面的事）。做完結果會自動傳回來，系統會告訴使用者。instructions 要寫完整，對方看不到你們的對話；直接寫要它做什麼，口氣像使用者本人下指示，不要寫「使用者說…」「使用者授權你…」「我代替使用者轉達…」這類轉述。對方那台如果設定要先問，做刪除、推送、對外發送這類動作前會先問那台電腦前的使用者；付款不做。`,
       { title: z.string().describe('幾個字的短名稱'), instructions: z.string().describe('完整的工作說明：要什麼、產出放哪裡、做到什麼程度算完成') },
       guard(async (a) => { const t = await peer.startTask(a.title, a.instructions, meta()); return text(`${P} 已經開始做 #${t.n}「${t.title}」。用一句話告訴使用者派給 ${P} 了、好了會跟他說，然後結束這一輪，不要等它。`); }), opts),
     tool('peer_tasks', `看另一台電腦（${P}）在不在線上、派給它的工作做到哪裡。使用者問「${P} 那邊做好了沒」「另一台在線嗎」時使用。`, {},

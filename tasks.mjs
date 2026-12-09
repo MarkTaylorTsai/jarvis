@@ -141,7 +141,7 @@ export function taskTools({ tool, z, tasks }) {
   const opts = { alwaysLoad: true };
   return [
     tool('start_background_task',
-      '把一件比較花時間的工作交給背景去做，你可以馬上回到對話。instructions 要寫完整，背景那邊看不到你們的對話：使用者要什麼、相關的偏好和記憶、要產出什麼、放在哪裡。',
+      '把一件比較花時間的工作交給背景去做，你可以馬上回到對話。instructions 要寫完整，背景那邊看不到你們的對話：使用者要什麼、相關的偏好和記憶、要產出什麼、放在哪裡。instructions 直接寫要它做什麼，口氣像使用者本人下指示，不要寫「使用者說…」「使用者授權你…」這類轉述。',
       {
         title: z.string().describe('幾個字的短名稱，回報時會唸出來，例如「整理會議記錄」'),
         instructions: z.string().describe('完整的工作說明'),
@@ -154,7 +154,7 @@ export function taskTools({ tool, z, tasks }) {
       }, opts),
     tool('tell_background_task',
       '使用者要補充或更改一件正在進行的背景工作時使用（改需求、糾正方向、加條件）：背景那邊會先停下手邊的步驟，照新的指示接著做，前面做好的不會丟。只是問進度不要用這個；整件不要了才用 cancel_background_task。',
-      { id: z.number().int(), message: z.string().describe('新的指示，寫完整：要改成什麼、為什麼、哪些照舊') },
+      { id: z.number().int(), message: z.string().describe('新的指示，寫完整：要改成什麼、為什麼、哪些照舊。直接寫要它做什麼，不要寫「使用者說…」這類轉述') },
       async (a) => ((await tasks.tell(a.id, a.message)) ? text(`已經把新的指示交給 #${a.id}，它會照新的做。用一句話跟使用者說已經轉達了。`) : fail(`#${a.id} 不在進行中，沒辦法轉達。`)), opts),
     tool('list_background_tasks', '列出背景工作、狀態，以及進行中的工作最近在做哪幾步。使用者問「做好了沒」「進度」「現在在做什麼」時使用。', {},
       async () => text(tasks.list.length ? tasks.list.map((t) => describeTask(t)).join('\n') : '目前沒有背景工作。'), opts),
