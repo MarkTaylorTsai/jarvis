@@ -7,7 +7,7 @@ import path from 'node:path';
 import { Memory } from '../memory.mjs';
 import { Journal } from '../journal.mjs';
 import { Planner, parseWhen } from '../planner.mjs';
-import { needsConfirm, describe, dispatchRule, dispatchOn, OWN_STEPS } from '../brain.mjs';
+import { needsConfirm, describe, dispatchRule, dispatchOn, OWN_STEPS, persona, workerPersona, RELAY_RULE } from '../brain.mjs';
 import { readAnswer, isStandby } from '../answer.mjs';
 import { Tasks, describeTask } from '../tasks.mjs';
 import { isEcho, parseAction, parseReply, checkStop } from '../judge.mjs';
@@ -575,6 +575,12 @@ t('LINE 媒體：同意判斷、合成一輪、等圖片到齊', () => {
   assert.equal(waitingForSet([set(1), set(2)], 2000), false);
   assert.equal(waitingForSet([set(1)], 6000), false);
   assert.equal(waitingForSet([{ text: 'x' }], 1), false);
+});
+
+t('人設：傳話給其他 AI 要直接下指示，不轉述「使用者說…」（調度、一般、背景工作者都有）', () => {
+  assert.match(RELAY_RULE, /使用者說/);
+  assert.match(RELAY_RULE, /口氣就像使用者本人直接下指示/);
+  for (const p of [persona({}, null, {}, null), persona({ dispatch: false }, null, {}, null), persona({}, null, null, null), workerPersona(null)]) assert.ok(p.includes(RELAY_RULE));
 });
 
 t('調度模式：主大腦自己最多動手兩步，小幫手一律改派背景', () => {
