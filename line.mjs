@@ -10,6 +10,7 @@ import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import { MediaError, MAX_VOICE_SECONDS } from './media.mjs';
 import { MAX_FILE_BYTES, saveFile, prepareFile, describeFile } from './files.mjs';
+import { paragraphize } from './textfmt.mjs';
 
 const API = 'https://api.line.me/v2/bot';
 const DATA_API = 'https://api-data.line.me/v2/bot';
@@ -347,9 +348,9 @@ export class Line extends EventEmitter {
     }
   }
 
-  // messages：字串或訊息物件；字串會照長度切開。quick：快速回覆按鈕的文字。
+  // messages：字串或訊息物件；字串會先自動分段（模型忘了分段時的保底），再照長度切開。quick：快速回覆按鈕的文字。
   build(text, quick) {
-    const msgs = chunks(text).map((t) => ({ type: 'text', text: t }));
+    const msgs = chunks(paragraphize(text)).map((t) => ({ type: 'text', text: t }));
     if (quick?.length && msgs.length) msgs[msgs.length - 1].quickReply = { items: quick.map((q) => ({ type: 'action', action: { type: 'message', label: q, text: q } })) };
     return msgs;
   }
