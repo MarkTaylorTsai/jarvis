@@ -19,6 +19,7 @@ let wakeOn = false;
 let ctx, stream, node, listening = false;
 let chunks = [], speechMs = 0, silenceMs = 0, started = false, floor = 0.004, waitTimer = null, skipMs = 0;
 let maxMs = 180000;            // 一次最多聽多久（設定檔的 listenMaxSeconds），到了就先送出去
+let endMs = 2000;              // 停頓多久才算講完（設定檔的 endSilenceMs）
 let micLevel = 0;
 
 async function micReady() {
