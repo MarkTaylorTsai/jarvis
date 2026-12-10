@@ -491,6 +491,13 @@ export class Phone extends EventEmitter {
     ws.on('error', () => {});
     ws.on('message', () => {});
     try { ws.send(JSON.stringify({ type: 'hello', computer: this.o.name, computerId: this.id, last: this.seq })); } catch {}
+    if (this.netState) try { ws.send(JSON.stringify(this.netState)); } catch {}   // 正在等網路重連：剛連上的手機也要知道
+  }
+
+  // Jarvis 連不上伺服器、正在等網路重連時，手機 App 顯示「等網路重連中」而不是失敗。on = false 收掉。
+  setNetStatus(on, text = '', since = 0) {
+    this.netState = on ? { type: 'status', state: 'reconnecting', text, since } : null;
+    this.broadcast(on ? this.netState : { type: 'status', state: 'ok', text: '', since: 0 });
   }
 
   // 通話：手機送 16 kHz 16-bit 單聲道 PCM（二進位），電腦找出一句一句的話、辨識、交給大腦；

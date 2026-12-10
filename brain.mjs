@@ -8,6 +8,7 @@ import { taskTools } from './tasks.mjs';
 import { peerTools } from './peer.mjs';
 import { patrolTools } from './patrol.mjs';
 import { phoneTools } from './phone.mjs';
+import { Retry, isTransient, cliRetries, RESUME_NOTE } from './reconnect.mjs';
 
 // kit：'claude' = Claude Code 的完整工具（預設，跟原本一字不差）；'basic' = 其他家模型，用 Jarvis 自己做的幾個檔案、指令、網頁工具，沒有小幫手；
 // 'none' = 這個模型不能用工具，只能聊天。
@@ -300,13 +301,21 @@ export class Brain extends EventEmitter {
     this.control = null; // 外面提供：看螢幕、操作滑鼠鍵盤的物件（control.mjs）
     this.toolNames = [];
     this.ownSteps = 0;   // 這一輪自己用了幾次檔案、指令、網路工具（調度模式用）
+    // 斷線自動重連（reconnect.mjs）：sessionId 用來在工作階段整個掛掉時接回同一段對話。
+    this.sessionId = null;
+    this.retry = new Retry(cfg);
+    this.retryTimer = null;
+    this.netWait = null;   // 正在等網路：{ since, attempt, delay, why }；外面（背景工作清單、手機）拿來顯示「等網路重連中」
+    this.epoch = 0;
   }
 
-  env() { return claudeEnv(); }
+  // Claude Code 自己的 API 重試次數拉高（小幫手也吃這個設定），斷線時先在原地等一陣子。
+  env() { return this.longRetry === false ? claudeEnv() : { ...claudeEnv(), CLAUDE_CODE_MAX_RETRIES: cliRetries(this.cfg) }; }
 
-  async *input() {
-    while (!this.closed) {
+  async *input(epoch = this.epoch) {
+    while (!this.closed && epoch === this.epoch) {
       if (!this.waiting.length) await new Promise((r) => { this.wake = r; });
+      if (epoch !== this.epoch) return;   // 工作階段重開了，換新的那一個接訊息
       while (this.waiting.length) {
         yield { type: 'user', message: { role: 'user', content: this.waiting.shift() }, parent_tool_use_id: null };
       }
@@ -386,10 +395,14 @@ export class Brain extends EventEmitter {
     return list;
   }
 
-  start() {
+  // resume：接回之前的工作階段（斷線後工作階段掛掉時用），前面做過的事模型都還看得到。
+  start(resume = null) {
+    const epoch = ++this.epoch;
+    if (this.wake) { const w = this.wake; this.wake = null; w(); }   // 舊的輸入迴圈收掉
     this.q = query({
-      prompt: this.input(),
+      prompt: this.input(epoch),
       options: {
+        ...(resume ? { resume } : {}),
         cwd: this.cfg.cwd,
         model: this.cfg.model,
         env: this.env(),
@@ -424,12 +437,82 @@ export class Brain extends EventEmitter {
         canUseTool: async (tool, input) => ({ behavior: 'allow', updatedInput: input }),
       },
     });
-    this.loop();
+    this.loop(this.q, epoch);
   }
 
-  async loop() {
+  // ── 斷線自動重連 ──
+  // 開始等網路（或再等一輪）。回傳 false = 等太久了，放棄。
+  waitNet(why, since = 0) {
+    const s = this.retry.schedule(since);
+    if (!s) return false;
+    const first = !this.netWait;
+    this.netWait = { since: s.since, attempt: s.attempt, delay: s.delay, why: String(why || '').slice(0, 160) };
+    this.emit('reconnecting', { ...this.netWait, first });
+    return s;
+  }
+  waitNetCli(msg) {
+    if (this.netWait) { this.netWait.attempt = msg.attempt; return; }
+    if (!this.retry.since) this.retry.since = Date.now();
+    this.netWait = { since: this.retry.since, attempt: msg.attempt || 1, delay: msg.retry_delay_ms || 0, why: 'api' };
+    this.emit('reconnecting', { ...this.netWait, first: true });
+  }
+  netBack() {
+    if (!this.netWait) return;
+    const w = this.netWait;
+    this.netWait = null;
+    this.retry.reset();   // 下次再斷，重新算 30 分鐘
+    this.emit('reconnected', { since: w.since, ms: Date.now() - w.since, attempts: w.attempt });
+  }
+  clearRetry() {
+    clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    this.retry.reset();
+    this.netWait = null;
+  }
+
+  // 這一輪因為網路或伺服器暫時出錯沒做完：等一下，在同一個工作階段叫它接著做。回傳 true = 已排好重試。
+  retryTurn(why) {
+    if (this.closed || this.interrupting || this.longRetry === false) return false;
+    const s = this.waitNet(why, this.netWait?.since);
+    if (!s) return false;
+    clearTimeout(this.retryTimer);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      if (this.closed) return;
+      this.busy = true;
+      this.waiting.push(RESUME_NOTE);
+      if (this.wake) { const w = this.wake; this.wake = null; w(); }
+    }, s.delay);
+    return true;
+  }
+
+  // 工作階段整個掛掉（程序結束、串流斷掉）但這一輪還沒做完：等一下用 resume 接回同一段對話，再叫它接著做。
+  recoverSession(why) {
+    if (this.closed || this.interrupting || !this.sessionId || this.longRetry === false) return false;
+    const s = this.waitNet(why, this.netWait?.since);
+    if (!s) return false;
+    clearTimeout(this.retryTimer);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      if (this.closed) return;
+      try { this.q?.close?.(); } catch {}
+      this.busy = true;
+      this.waiting.push(RESUME_NOTE);
+      this.start(this.sessionId);
+    }, s.delay);
+    return true;
+  }
+
+  async loop(q = this.q, epoch = this.epoch) {
+    let turnError = null;   // 這一輪 assistant 訊息帶的錯誤代號（overloaded、server_error…）
     try {
-      for await (const msg of this.q) {
+      for await (const msg of q) {
+        if (epoch !== this.epoch) return;   // 已經換成新的工作階段，舊的不管了
+        if (msg.session_id) this.sessionId = msg.session_id;
+        // Claude Code 自己在重試 API（網路斷線、伺服器出錯）：外面顯示「等網路重連中」，這一輪還沒失敗。
+        if (msg.type === 'system' && msg.subtype === 'api_retry') { this.waitNetCli(msg); continue; }
+        // 有正常的東西回來了：網路恢復
+        if (this.netWait && ((msg.type === 'stream_event') || (msg.type === 'assistant' && !msg.error))) this.netBack();
         if (msg.type === 'stream_event' && !msg.parent_tool_use_id) {
           const ev = msg.event;
           if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta') {
@@ -438,6 +521,7 @@ export class Brain extends EventEmitter {
           }
           else if (ev.type === 'content_block_stop') this.emit('break');
         } else if (msg.type === 'assistant' && !msg.parent_tool_use_id) {
+          if (msg.error) turnError = msg.error;
           if (msg.error && isLoginError(msg.error)) this.loginFailed = true;
           for (const block of msg.message.content || []) {
             if (block.type === 'tool_use') {
@@ -446,23 +530,39 @@ export class Brain extends EventEmitter {
             }
           }
         } else if (msg.type === 'result') {
+          const ok = msg.subtype === 'success' && !msg.is_error;
+          const login = !ok && (this.loginFailed || isLoginError('', msg.result));
+          const text = typeof msg.result === 'string' ? msg.result : '';
+          const code = turnError;
+          turnError = null;
+          // 網路斷線、伺服器暫時出錯：不算失敗，等一下叫它在同一個工作階段接著做（this.busy 維持 true）。
+          if (!ok && !login && !this.interrupting && msg.subtype !== 'error_max_turns' && isTransient(code, text || msg.subtype)
+              && this.retryTurn(text || code || msg.subtype)) continue;
+          const gaveUp = !ok && !login && this.retry.active;   // 等太久，放棄了
+          const waited = gaveUp ? Math.round((this.retry.now() - this.retry.since) / 60000) : 0;
+          this.clearRetry();
+          this.interrupting = false;
           this.busy = false;
           if (this.turn && this.assist?.journal) {
             try { this.assist.journal.add({ user: this.turn.user, reply: this.turn.reply, tools: this.turn.tools }); } catch {}
           }
           this.turn = null;
-          const ok = msg.subtype === 'success' && !msg.is_error;
-          const login = !ok && (this.loginFailed || isLoginError('', msg.result));
           this.loginFailed = false;
-          const why = { error_during_execution: '執行中斷了', error_max_turns: '步驟太多，先停下來了' }[msg.subtype] || msg.result || msg.subtype;
-          this.emit('done', { ok, login, error: ok ? null : login ? LOGIN_WHY : why, usage: msg.usage, result: typeof msg.result === 'string' ? msg.result : '' });
+          const why = gaveUp ? `網路斷線（或伺服器出錯）等了 ${waited} 分鐘還是連不上，先停下來了` : { error_during_execution: '執行中斷了', error_max_turns: '步驟太多，先停下來了' }[msg.subtype] || msg.result || msg.subtype;
+          this.emit('done', { ok, login, error: ok ? null : login ? LOGIN_WHY : why, usage: msg.usage, result: text });
         }
       }
     } catch (e) {
-      this.busy = false;
+      if (epoch !== this.epoch) return;
       e.login = isLoginError('', e.message);
+      // 這一輪做到一半工作階段掛了（多半是斷線）：接回同一段對話繼續，不算失敗。
+      if (!e.login && this.busy && this.recoverSession(e.message)) return;
+      this.busy = false;
+      this.clearRetry();
       this.emit('error', e);
     }
+    if (epoch !== this.epoch) return;
+    if (!this.closed && this.busy && this.recoverSession('工作階段意外結束')) return;
     if (!this.closed) this.emit('closed');
   }
 
@@ -478,6 +578,7 @@ export class Brain extends EventEmitter {
   send(text, { followUp = false, overheard = false, proactive = false, line = false } = {}) {
     this.busy = true;
     this.ownSteps = 0;
+    this.interrupting = false;
     this.remote = !!line;
     this.turn = { user: text, reply: '', tools: [] };
     const stamp = turnStamp({ followUp, overheard, proactive, line }, this.notes);
@@ -493,12 +594,22 @@ export class Brain extends EventEmitter {
   }
 
   async interrupt() {
+    // 正在等網路重連：不用等了，這一輪就此結束。
+    if (this.retryTimer) {
+      this.clearRetry();
+      this.busy = false;
+      this.turn = null;
+      this.emit('done', { ok: false, login: false, error: '被打斷了，沒有做完', interrupted: true, result: '' });
+      return;
+    }
     if (!this.busy || !this.q) return;
+    this.interrupting = true;
     try { await this.q.interrupt(); } catch {}
   }
 
   stop() {
     this.closed = true;
+    clearTimeout(this.retryTimer);
     if (this.wake) this.wake();
     try { this.q?.close?.(); } catch {}
   }

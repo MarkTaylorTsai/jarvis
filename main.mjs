@@ -28,6 +28,7 @@ import { Patrol, patrolConfig } from './patrol.mjs';
 import { NightShift, nightConfig } from './nightshift.mjs';
 import { execFile } from 'node:child_process';
 import { claudeEnv } from './brain.mjs';
+import { WAITING_TEXT } from './reconnect.mjs';
 import { Presence } from './presence.mjs';
 import { LoginWatch, LOGIN_SAY, LOGIN_WHY, claudeExe, readStatus } from './login.mjs';
 import { Line, consentOf, takeTurn, waitingForSet } from './line.mjs';
@@ -1003,6 +1004,31 @@ function startBrain() {
   });
   brain.confirm = (q, d) => (lineTurn ? lineConsent(lineTurn, q, d) : askConsent(q, d));
   brain.on('standby', () => { noFollowUp = true; standbyWanted = true; log('大腦判斷要待機'); });
+  // 斷線自動重連（reconnect.mjs）：大腦自己會等網路回來再接著做。這裡只負責讓人知道在等：
+  // 等超過幾秒（不是一下下的小斷線）才講一次、手機 App 上顯示「等網路重連中」，網路回來就收掉。
+  let netTimer = null, netTold = false;
+  const netStatus = (on, since) => { try { phone?.setNetStatus(on, on ? WAITING_TEXT : '', since || 0); } catch {} };
+  brain.on('reconnecting', (w) => {
+    if (w.first) log(`大腦：連不上伺服器（${String(w.why || '').slice(0, 80)}），${WAITING_TEXT}`);
+    else log(`大腦：${WAITING_TEXT}，第 ${w.attempt} 次，${Math.round((w.delay || 0) / 1000)} 秒後再試`);
+    if (netTimer || netTold) return;
+    netTimer = setTimeout(() => {
+      netTimer = null;
+      if (!brain?.netWait || turnDone) return;
+      netTold = true;
+      netStatus(true, brain.netWait.since);
+      if (lineTurn || holding || !accepting) return;
+      setState('thinking', WAITING_TEXT);
+      say('網路好像斷了，我等它恢復，再從剛才的進度接著做。');
+    }, 12000);
+  });
+  brain.on('reconnected', (w) => {
+    clearTimeout(netTimer);
+    netTimer = null;
+    log(`大腦：網路恢復（等了 ${Math.round((w.ms || 0) / 1000)} 秒），接著做`);
+    if (netTold) { netTold = false; netStatus(false); if (state === 'thinking') setState('thinking', '接著做'); }
+  });
+  brain.on('done', () => { clearTimeout(netTimer); netTimer = null; if (netTold) { netTold = false; netStatus(false); } });
   brain.start();
 }
 
@@ -1249,7 +1275,7 @@ app.whenReady().then(async () => {
   tasks.on('change', () => { send('tasks', tasks.running().map((t) => t.title)); trayTip(); updateBarge(); });
   startBrain();
   if (cfg.bargeIn) {
-    judge = new Judge(cfg, brain.env(), log);
+    judge = new Judge(cfg, claudeEnv(), log);
     judge.onLogin = () => login?.fail('插話判斷員');
     judge.start();                         // 先暖機，第一次插話才不用等它啟動
   }
@@ -1740,7 +1766,7 @@ function startObserver(dir) {
     presence.start();
   }
   observer = new Observer({
-    cfg, env: brain.env(), dir, memory: assist.memory, log,
+    cfg, env: claudeEnv(), dir, memory: assist.memory, log,
     host: {
       capture: async () => (await captureScreens('cursor')).shots[0]?.jpeg || null,
       isFree: () => isFree() && !login?.lost,   // 登入失效時不看螢幕

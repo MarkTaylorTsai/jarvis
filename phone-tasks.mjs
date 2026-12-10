@@ -3,6 +3,8 @@
 //   GET /phone/tasks/<key>    → 單一件的完整步驟和結果（key：這台的是 t12，派給另一台的是 p3）
 // 驗證沿用 phone.mjs：這裡只會在簽章驗過之後被呼叫。
 // 有變化時用即時連線推 { type: 'tasks', ... } 給手機（最多兩秒一次），App 收到就更新。
+import { WAITING_TEXT } from './reconnect.mjs';
+
 const STATUS_TEXT = { running: '進行中', done: '完成', failed: '沒有完成', cancelled: '已取消' };
 const MAX_RESULT = 60000;
 
@@ -16,16 +18,20 @@ function localItem(t, now, full) {
     steps: full ? steps : steps.slice(-3), latest: clip(String(t.latest || '').replace(/\s+/g, ' ').trim().slice(-160), 200),
     changes: t.changes || 0, from: t.peer?.from || '',
   };
+  // 斷線自動重連：在等網路，不是失敗。App 看 waiting 顯示「等網路重連中」。
+  if (t.status === 'running' && t.net) { item.waiting = WAITING_TEXT; item.statusText = WAITING_TEXT; item.waitingSince = t.net.since; }
   if (full) Object.assign(item, { instructions: clip(t.instructions, 8000), result: clip(t.result, MAX_RESULT), error: t.error || '' });
   return item;
 }
 
-function peerItem(t, peerName, now, full) {
+function peerItem(t, peerName, now, full, online = true) {
   const item = {
     key: 'p' + t.n, id: t.n, where: 'peer', peer: peerName, title: t.title, status: t.status, statusText: STATUS_TEXT[t.status] || t.status,
     started: t.started, ended: t.ended || 0, seconds: Math.max(0, Math.round(((t.ended || now) - t.started) / 1000)), steps: [], latest: '', changes: 0, from: '',
   };
   if (full) Object.assign(item, { instructions: '', result: clip(t.result, MAX_RESULT), error: t.error || '' });
+  // 跟那台的連線斷了：工作照樣在那台跑，連線會自己接回來，結果之後補送。
+  if (t.status === 'running' && !online) { item.waiting = WAITING_TEXT; item.statusText = WAITING_TEXT; }
   return item;
 }
 
@@ -37,7 +43,7 @@ export function taskBoard({ tasks, peer = () => null, now = Date.now, name = '' 
     const at = now();
     const p = peer();
     const items = tasks.list.map((t) => localItem(t, at, false));
-    if (p) for (const t of p.state.sent.slice(-10)) items.push(peerItem(t, p.o.peerName, at, false));
+    if (p) for (const t of p.state.sent.slice(-10)) items.push(peerItem(t, p.o.peerName, at, false, p.online()));
     items.sort(order);
     return { computer: name, now: at, running: items.filter((x) => x.status === 'running').length, peer: p ? { name: p.o.peerName, online: p.online() } : null, tasks: items };
   };
@@ -48,7 +54,7 @@ export function taskBoard({ tasks, peer = () => null, now = Date.now, name = '' 
     if (m[1] === 't') { const t = tasks.get(Number(m[2])); return t ? localItem(t, at, true) : null; }
     const p = peer();
     const t = p?.sentTask(Number(m[2]));
-    return t ? peerItem(t, p.o.peerName, at, true) : null;
+    return t ? peerItem(t, p.o.peerName, at, true, p.online()) : null;
   };
   // 給 phone.mjs 的 routes 用：回傳 { code, body }，不是這裡的路徑就回 null。
   const routes = (method, p) => {
@@ -70,7 +76,7 @@ export function watchTasks({ board, phone, tasks, peer = () => null, wait = 2000
     timer = null;
     if (!phone.live?.size) return;
     const l = board.list();
-    const sig = JSON.stringify(l.tasks.map((x) => [x.key, x.status, x.steps.length && x.steps[x.steps.length - 1].at]));
+    const sig = JSON.stringify(l.tasks.map((x) => [x.key, x.status, x.waiting || '', x.steps.length && x.steps[x.steps.length - 1].at]).concat([l.peer?.online]));
     if (sig === last) return;
     last = sig;
     phone.broadcast({ type: 'tasks', ...l });
