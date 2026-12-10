@@ -93,6 +93,14 @@ export function waitingForSet(queue, now) {
   return !!set?.id && queue.filter((m) => m.imageSet?.id === set.id).length < set.total && now - last.readyAt < 4000;
 }
 
+// 從 cloudflared 設定檔找出公開網址（第一個 hostname），給通道卡住檢查用；找不到就回空字串。
+export function probeUrl(file, webhookPath = '/line/webhook') {
+  try {
+    const m = fs.readFileSync(file, 'utf8').match(/^[\s-]*hostname:\s*['"]?([^\s'"#]+)/m);
+    return m ? `https://${m[1]}${webhookPath}` : '';
+  } catch { return ''; }
+}
+
 export class Line extends EventEmitter {
   // opts：{ channelSecret, channelAccessToken, port, path, owners, cloudflaredConfig, dataFile, log, fetch, now,
   //         hear(buffer) → 文字, see(buffer) → { mediaType, data }, sleep,
@@ -137,13 +145,42 @@ export class Line extends EventEmitter {
     this.server.on('error', (e) => this.log('LINE 伺服器出錯：' + e.message));
     this.server.listen(this.o.port, '127.0.0.1', () => this.log(`LINE：在本機 ${this.o.port} 埠等訊息`));
     if (!this.owners.size) this.newCode();
-    if (this.o.cloudflaredConfig) this.runTunnel();
+    if (this.o.cloudflaredConfig) { this.runTunnel(); this.watchTunnel(); }
   }
 
   stop() {
     this.stopped = true;
+    clearInterval(this.tunnelTimer);
     try { this.server?.close(); } catch {}
     try { this.tunnel?.kill(); } catch {}
+  }
+
+  // 通道卡住檢查：換網路（例如改用手機熱點）後，cloudflared 有時沒結束、卻再也連不回 Cloudflare，
+  // 外面連進來（LINE、手機 App）都拿到 530，上面的「斷了就重接」也不會發生。
+  // 所以每分鐘從外面打一次自己的網址：連續兩次 530 就把通道關掉，讓 exit 那邊重接。
+  // 只看 530（Cloudflare 找不到通道）；本機網路不通、其他狀態碼都不算，剛接上的 90 秒內不檢查。
+  watchTunnel() {
+    const url = this.o.tunnelProbeUrl ?? probeUrl(this.o.cloudflaredConfig, this.o.path);
+    if (!url) return;
+    this.probeUrl = url;
+    this.probeBad = 0;
+    this.tunnelTimer = setInterval(() => this.checkTunnel(), this.o.tunnelProbeMs || 60000);
+    this.tunnelTimer.unref?.();
+  }
+
+  async checkTunnel() {
+    if (this.stopped || !this.tunnel || this.now() - (this.tunnelStarted || 0) < 90000) { this.probeBad = 0; return 'skip'; }
+    let status;
+    try {
+      const r = await this.fetch(`${this.probeUrl}?probe=${this.now()}`, { method: 'GET', signal: AbortSignal.timeout(15000) });
+      status = r.status;
+    } catch { return 'offline'; }
+    if (status !== 530) { this.probeBad = 0; return 'ok'; }
+    if (++this.probeBad < 2) return 'bad';
+    this.probeBad = 0;
+    this.log('LINE：外面連不到這台電腦（530），通道卡住了，重開通道');
+    try { this.tunnel.kill(); } catch {}
+    return 'restart';
   }
 
   // 公開網址：跑 cloudflared，斷了就隔一段時間再接（最多一分鐘）。
@@ -152,7 +189,7 @@ export class Line extends EventEmitter {
     const exe = this.o.cloudflared || 'cloudflared';
     const p = spawn(exe, ['--config', this.o.cloudflaredConfig, '--no-autoupdate', 'tunnel', 'run'], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
     this.tunnel = p;
-    const started = this.now();
+    const started = this.tunnelStarted = this.now();
     let said = false;
     p.stderr.on('data', (d) => {
       const s = String(d);
