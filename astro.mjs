@@ -4,6 +4,8 @@
 // 安全：
 // - 驗證：每個請求都要帶 Authorization: Bearer <密鑰>。密鑰第一次啟動時隨機產生，存在資料夾的 astro.json，程式裡沒有。
 //   比對用固定時間比較；同一個來源猜錯太多次就先擋一陣子。
+// - 位置鎖定：只有 astro.json 的 allowIps（Astro 自己的出口）可以進來，其他位置拿著對的密鑰也回 403，
+//   寫進 astro-denied.log 並跳通知（同一個來源一小時一次）。清單還沒定案時有學習期，見 learnState。
 // - 開關：astro.json 的 enabled 設成 false 就停用（每個請求都重新讀，不用重開 Jarvis）。scripts/astro.mjs on/off/status/rotate。
 // - 交辦的事都開一件背景工作來做，但那個工作者看不到使用者的記憶，也沒有記憶工具；
 //   而且用比一般背景工作更嚴的把關（astroGate）：只有讀、查、整理可以直接做，其他一律先問使用者本人，免確認模式也一樣。
@@ -11,6 +13,7 @@
 // 這個檔不引用 Electron，單元測試（test/astrotest.mjs）可以直接跑。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 
 const MAX_BODY = 64e3;
@@ -36,6 +39,56 @@ export function loadAstroConfig(file) {
 export function writeAstroConfig(file, c) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(c, null, 2), { mode: 0o600 });
+}
+
+// ── 來源位置鎖定 ─────────────────────────────────────────────────────
+// 伺服器只聽 127.0.0.1，外面的請求都經過本機的 cloudflared。真實來源只認 Cloudflare 填的 CF-Connecting-IP，
+// 而且要同時有 CF-Ray、CDN-Loop: cloudflare、連線來自本機才算數（Cloudflare 會把外人自己帶的 CF-Connecting-IP 蓋掉）。
+// X-Forwarded-For、X-Real-IP 一律不看。沒經過 Cloudflare 的（本機直接打）永遠不在允許範圍。
+// 限制：本機上的程式可以自己湊齊這些標頭，但本機程式本來就讀得到 astro.json 的密鑰，這不在防護範圍內。
+export const LEARN_DEFAULT = { hours: 24, max: 5, startedAt: null };
+const normIp = (s) => { const v = String(s || '').trim().replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/i, '').replace(/^\[|\]$/g, ''); return net.isIP(v) ? v.toLowerCase() : ''; };
+const LOOPBACK = (a) => a === '127.0.0.1' || a === '::1';
+
+export function clientIp(req) {
+  const sock = normIp(req.socket?.remoteAddress) || String(req.socket?.remoteAddress || '?');
+  const h = req.headers || {};
+  const cf = normIp(h['cf-connecting-ip']);
+  if (LOOPBACK(sock) && cf && h['cf-ray'] && /\bcloudflare\b/i.test(String(h['cdn-loop'] || ''))) return { ip: cf, via: 'cloudflare' };
+  return { ip: sock, via: 'direct' };
+}
+
+// 允許清單的一項：單一 IP 或網段（1.2.3.0/24、2402:7500::/48）。不合法回 ''。
+export function normEntry(s) {
+  const [a, bits, extra] = String(s || '').trim().split('/');
+  const ip = normIp(a);
+  if (!ip || extra !== undefined) return '';
+  if (bits === undefined) return ip;
+  const n = Number(bits), max = net.isIP(ip) === 4 ? 32 : 128;
+  return /^\d+$/.test(bits) && n >= 8 && n <= max ? `${ip}/${n}` : '';
+}
+export function ipAllowed(ip, list = []) {
+  const v = normIp(ip);
+  if (!v) return false;
+  const bl = new net.BlockList();
+  for (const e of list) {
+    const x = normEntry(e && typeof e === 'object' ? e.ip : e);
+    if (!x) continue;
+    const [a, bits] = x.split('/'), type = net.isIP(a) === 4 ? 'ipv4' : 'ipv6';
+    try { bits ? bl.addSubnet(a, Number(bits), type) : bl.addAddress(a, type); } catch {}
+  }
+  return bl.check(v, net.isIP(v) === 4 ? 'ipv4' : 'ipv6');
+}
+export const allowList = (c) => (Array.isArray(c.allowIps) ? c.allowIps : []).map((e) => (e && typeof e === 'object' ? e : { ip: String(e) }));
+// 學習期：清單還沒定案時，第一次有人用對的密鑰從 Cloudflare 連進來就開始算，期間內（最多 max 個）新位置自動加進清單並跳通知；過了就只認清單。
+export function learnState(c, now = Date.now()) {
+  const l = c.learn === undefined ? LEARN_DEFAULT : c.learn;
+  if (!l || typeof l !== 'object') return { active: false, reason: 'off' };
+  const learned = allowList(c).filter((e) => e.learned).length;
+  if (learned >= (l.max ?? 5)) return { active: false, reason: 'full', l };
+  const start = l.startedAt ? Date.parse(l.startedAt) : null;
+  if (start && now - start > (l.hours ?? 24) * 3600e3) return { active: false, reason: 'expired', l };
+  return { active: true, l, until: start ? new Date(start + (l.hours ?? 24) * 3600e3) : null };
 }
 
 const same = (a, b) => {
@@ -150,6 +203,38 @@ export class Astro {
     try { fs.writeFileSync(this.o.dataFile, JSON.stringify(list)); } catch (e) { this.log('Astro：存檔失敗：' + e.message); }
   }
 
+  // 不在允許位置的請求：寫日誌（時間、來源、路徑），同一個來源一小時只跳一次通知。
+  denied(src, req, now) {
+    const p = String(req.url || '/').split('?')[0].slice(0, 120);
+    this.log(`Astro：擋下不在允許位置的請求（${src.ip}，${src.via === 'cloudflare' ? '經 Cloudflare' : '沒經過 Cloudflare'}）${req.method} ${p}`);
+    const file = this.o.deniedFile || path.join(path.dirname(this.o.configFile), 'astro-denied.log');
+    try {
+      if (fs.existsSync(file) && fs.statSync(file).size > 2e6) fs.renameSync(file, file + '.1');
+      fs.appendFileSync(file, JSON.stringify({ at: new Date(now).toISOString(), ip: src.ip, via: src.via, method: req.method, path: p }) + '\n');
+    } catch (e) { this.log('Astro：被擋紀錄寫不進去：' + e.message); }
+    this.notified ||= new Map();
+    if (now - (this.notified.get(src.ip) || 0) >= 3600e3) {
+      this.notified.set(src.ip, now);
+      if (this.notified.size > 500) this.notified.delete(this.notified.keys().next().value);
+      this.o.notify?.('Astro 通道擋下陌生位置', `${src.ip} 想連進來（${req.method} ${p}），不在允許清單，已拒絕。是 Astro 的話用 scripts/astro.mjs allow 加進去。`);
+    }
+  }
+  // 學習期：對的密鑰從新位置進來，記進清單並通知。
+  learn(ip, now) {
+    const c = { ...this.cfg() };
+    const list = allowList(c);
+    if (ipAllowed(ip, list)) return;
+    const l = { ...LEARN_DEFAULT, ...(c.learn || {}) };
+    if (!l.startedAt) l.startedAt = new Date(now).toISOString();
+    c.learn = l;
+    c.allowIps = [...list, { ip, learned: true, addedAt: new Date(now).toISOString(), note: '學習期自動加入' }];
+    writeAstroConfig(this.o.configFile, c);
+    this.cfgCache = null;
+    const until = new Date(Date.parse(l.startedAt) + l.hours * 3600e3);
+    this.log(`Astro：學習期記下新的來源位置 ${ip}（學習到 ${until.toLocaleString('zh-TW', { hour12: false })}）`);
+    this.o.notify?.('Astro 從新位置連進來', `${ip} 用對的密鑰連進來，學習期內已加入允許清單。不是 Astro 的話用 scripts/astro.mjs remove 移掉並換密鑰。`);
+  }
+
   // 背景工作做完時主程式呼叫
   finished(t) {
     const j = [...this.jobs.values()].find((x) => x.task === t.id && x.status === 'running');
@@ -176,10 +261,14 @@ export class Astro {
 
   async handle(req, res) {
     const send = (code, body) => { if (res.headersSent) return; res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)); };
-    const ip = String(req.headers['cf-connecting-ip'] || req.socket?.remoteAddress || '?').slice(0, 60);
+    const src = clientIp(req), ip = src.ip.slice(0, 60);
     const c = this.cfg();
     if (!c.enabled) return send(503, { error: 'This channel is disabled.' });
     const now = this.now();
+    // 位置鎖定：不在清單的一律 403，不看密鑰（不透露密鑰對不對）。學習期間從 Cloudflare 來的才先放去驗密鑰。
+    const listed = src.via === 'cloudflare' && ipAllowed(ip, allowList(c));
+    const learning = !listed && src.via === 'cloudflare' && learnState(c, now).active;
+    if (!listed && !learning) { this.denied(src, req, now); return send(403, { error: 'Forbidden' }); }
     const f = (this.fails.get(ip) || []).filter((t) => now - t < FAIL_WINDOW);
     if (f.length >= FAIL_LIMIT) { this.fails.set(ip, f); return send(429, { error: 'Too many failed attempts. Try again later.' }); }
     const m = /^Bearer\s+(\S+)$/i.exec(String(req.headers.authorization || '').trim());
@@ -190,6 +279,7 @@ export class Astro {
       return send(401, { error: 'Unauthorized' });
     }
     this.fails.delete(ip);
+    if (learning) this.learn(ip, now);
     const [p, q = ''] = String(req.url || '/').split('?');
     const query = new URLSearchParams(q);
     let body = {};

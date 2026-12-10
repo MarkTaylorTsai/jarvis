@@ -6,7 +6,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { Phone } from '../phone.mjs';
 import { Tasks } from '../tasks.mjs';
-import { Astro, astroGate, shellReadOnly, redact, loadAstroConfig, writeAstroConfig } from '../astro.mjs';
+import { Astro, astroGate, shellReadOnly, redact, loadAstroConfig, writeAstroConfig, ipAllowed, normEntry, clientIp } from '../astro.mjs';
 import { gateTool } from '../brain.mjs';
 
 let passed = 0;
@@ -25,8 +25,11 @@ const phone = new Phone({ dir: root, name: 'Test', port: 0, log: () => {}, astro
 await phone.start();
 const base = `http://127.0.0.1:${phone.port}`;
 const token = JSON.parse(fs.readFileSync(configFile, 'utf8')).token;
-const call = (p, { method = 'GET', auth = token, body, ip } = {}) => fetch(base + p, { method,
-  headers: { ...(auth ? { authorization: 'Bearer ' + auth } : {}), ...(body ? { 'content-type': 'application/json' } : {}), ...(ip ? { 'cf-connecting-ip': ip } : {}) },
+// 測試裡的請求預設假裝是 Cloudflare 轉進來的（CF-Connecting-IP + CF-Ray + CDN-Loop），來源是允許清單裡的 198.51.100.7。
+writeAstroConfig(configFile, { ...JSON.parse(fs.readFileSync(configFile, 'utf8')), allowIps: ['198.51.100.7', { ip: '203.0.113.0/24', note: 'test' }], learn: false });
+const cfHeaders = (ip) => ({ 'cf-connecting-ip': ip, 'cf-ray': '8f00000000000000-TPE', 'cdn-loop': 'cloudflare' });
+const call = (p, { method = 'GET', auth = token, body, ip = '198.51.100.7', direct = false, headers = {} } = {}) => fetch(base + p, { method,
+  headers: { ...(auth ? { authorization: 'Bearer ' + auth } : {}), ...(body ? { 'content-type': 'application/json' } : {}), ...(direct ? {} : cfHeaders(ip)), ...headers },
   body: body ? JSON.stringify(body) : undefined }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => null) }));
 
 await t('第一次啟動自動產生密鑰（夠長、隨機）', () => {
@@ -87,6 +90,60 @@ await t('開關：enabled 改成 false 立刻停用，改回來又能用', async
   assert.equal((await call('/astro/message', { method: 'POST', body: { text: 'hi' } })).status, 503);
   writeAstroConfig(configFile, { ...c, enabled: true, changed: 1 });
   assert.equal((await call('/astro/health')).status, 200);
+});
+
+await t('位置鎖定：本機直接打、帶對的密鑰也拒絕（403，不透露密鑰對錯）', async () => {
+  const before = notes.length;
+  const a = await call('/astro/health', { direct: true }), b = await call('/astro/health', { direct: true, auth: 'astro_wrong' });
+  assert.equal(a.status, 403); assert.equal(b.status, 403); assert.deepEqual(a.body, b.body);
+  assert.equal(notes.length, before + 1, '同一個來源一小時只通知一次');
+  const log = fs.readFileSync(path.join(root, 'astro-denied.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.ok(log.length >= 2 && log.at(-1).path === '/astro/health' && log.at(-1).via === 'direct' && log.at(-1).at);
+});
+await t('位置鎖定：不在清單的位置經 Cloudflare 進來，對的錯的密鑰都 403', async () => {
+  const a = await call('/astro/message', { method: 'POST', ip: '192.0.2.44', body: { text: 'hi' } }), b = await call('/astro/health', { ip: '192.0.2.44', auth: 'nope' });
+  assert.equal(a.status, 403); assert.equal(b.status, 403); assert.deepEqual(a.body, b.body);
+  assert.ok(notes.some((n) => n.includes('192.0.2.44')));
+});
+await t('位置鎖定：偽造代理標頭沒用', async () => {
+  // 本機直接打，自己帶 CF-Connecting-IP（但沒有 CF-Ray / CDN-Loop）
+  assert.equal((await call('/astro/health', { direct: true, headers: { 'cf-connecting-ip': '198.51.100.7' } })).status, 403);
+  // X-Forwarded-For / X-Real-IP 冒充允許的位置
+  assert.equal((await call('/astro/health', { direct: true, headers: { 'x-forwarded-for': '198.51.100.7', 'x-real-ip': '198.51.100.7' } })).status, 403);
+  assert.equal((await call('/astro/health', { ip: '192.0.2.44', headers: { 'x-forwarded-for': '198.51.100.7' } })).status, 403);
+  // 允許的位置照常通
+  assert.equal((await call('/astro/health')).status, 200);
+  assert.equal((await call('/astro/health', { ip: '203.0.113.200' })).status, 200);
+});
+await t('位置鎖定：判斷來源和網段', () => {
+  const req = (addr, h) => ({ socket: { remoteAddress: addr }, headers: h });
+  assert.deepEqual(clientIp(req('127.0.0.1', cfHeaders('1.2.3.4'))), { ip: '1.2.3.4', via: 'cloudflare' });
+  assert.deepEqual(clientIp(req('::ffff:127.0.0.1', cfHeaders('1.2.3.4'))), { ip: '1.2.3.4', via: 'cloudflare' });
+  assert.equal(clientIp(req('10.0.0.5', cfHeaders('1.2.3.4'))).via, 'direct');           // 不是本機進來的不信
+  assert.equal(clientIp(req('127.0.0.1', { 'cf-connecting-ip': 'garbage', 'cf-ray': 'x', 'cdn-loop': 'cloudflare' })).via, 'direct');
+  assert.equal(normEntry('2402:7500:960:E17A::/64'), '2402:7500:960:e17a::/64');
+  assert.equal(normEntry('1.2.3.4/0'), ''); assert.equal(normEntry('nope'), '');
+  assert.ok(ipAllowed('2402:7500:960:e17a:382d:2d03:a2ac:1f6c', ['2402:7500:960:e17a::/64']));
+  assert.ok(!ipAllowed('2402:7500:960:e17b::1', ['2402:7500:960:e17a::/64']));
+  assert.ok(!ipAllowed('1.2.3.4', []));
+});
+await t('學習期：對的密鑰從新位置進來會記下；錯的密鑰、沒經過 Cloudflare、過期都不記', async () => {
+  const c0 = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+  writeAstroConfig(configFile, { ...c0, learn: { hours: 1, max: 2, startedAt: null } });
+  assert.equal((await call('/astro/health', { ip: '192.0.2.77', auth: 'bad' })).status, 401);
+  assert.equal((await call('/astro/health', { direct: true })).status, 403);
+  assert.equal((await call('/astro/health', { ip: '192.0.2.78' })).status, 200);
+  let c = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+  assert.ok(c.allowIps.some((e) => e.ip === '192.0.2.78' && e.learned) && c.learn.startedAt);
+  assert.ok(!c.allowIps.some((e) => e.ip === '192.0.2.77'));
+  assert.equal(c.token, token, '學習不會動到密鑰');
+  assert.ok(notes.some((n) => n.includes('192.0.2.78')));
+  assert.equal((await call('/astro/health', { ip: '192.0.2.79' })).status, 200);
+  assert.equal((await call('/astro/health', { ip: '192.0.2.80' })).status, 403, '學滿 max 個就停');
+  c = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+  writeAstroConfig(configFile, { ...c, allowIps: c0.allowIps, learn: { hours: 1, max: 5, startedAt: new Date(Date.now() - 2 * 3600e3).toISOString() } });
+  assert.equal((await call('/astro/health', { ip: '192.0.2.81' })).status, 403, '學習期過了');
+  writeAstroConfig(configFile, { ...c0, learn: false });
 });
 
 await t('把關：只讀的直接做', () => {
