@@ -1,5 +1,6 @@
 // 大腦：一個長駐的 Claude Code 工作階段（Claude Agent SDK），用你已登入的訂閱，不用 API key。
 import { EventEmitter } from 'node:events';
+import { astroGate } from './astro.mjs';
 import { isLoginError, LOGIN_WHY } from './login.mjs';
 import { query, createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
@@ -245,6 +246,16 @@ export async function gateTool(b, tool, args = {}) {
   // 使用者設定了免確認。但從 LINE 傳來的指令（b.remote），危險動作還是先在 LINE 上問過（line.confirm 設成 false 才不問）。
   // 另一台 Jarvis 派來的工作（b.fromPeer）：對方的話不等於使用者本人同意，危險動作一律先問這台電腦前的使用者，免確認模式也一樣。
   // 例外：使用者在 peer.json 設了 trust（明確說另一台派來的不用再問），就直接做。
+  // 外部 AI 助理 Astro 交辦的工作（b.fromAstro）：用更嚴的把關（astro.mjs 的 astroGate），只讀、查詢直接做，其他一律先問使用者本人；
+  // 免確認模式、LINE 免確認、peer 的 trust 都不適用。
+  if (b.fromAstro) {
+    const g = astroGate(tool, args, b.astroWorkDir || '');
+    if (!g) return null;
+    if (g.deny) return { decision: 'deny', reason: g.deny };
+    const ok = b.confirm ? await b.confirm(g.ask.speech, g.ask.detail) : false;
+    return { decision: ok ? 'allow' : 'deny',
+      reason: ok ? '使用者本人同意了' : '使用者沒有同意這個動作（或沒有回應）。不要換方法硬做，在回覆裡說這一步沒有執行、需要使用者本人處理。' };
+  }
   if (b.fromPeer === 'trusted') return null;
   if (!b.fromPeer && b.cfg.confirm === 'bypass' && !((b.remote || b.fromLine) && b.cfg.line?.confirm !== false)) return null;
   if (!needsConfirm(tool, args)) return null;

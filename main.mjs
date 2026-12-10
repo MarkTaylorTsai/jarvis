@@ -33,6 +33,7 @@ import { Presence } from './presence.mjs';
 import { LoginWatch, LOGIN_SAY, LOGIN_WHY, claudeExe, readStatus } from './login.mjs';
 import { Line, consentOf, takeTurn, waitingForSet } from './line.mjs';
 import { Phone } from './phone.mjs';
+import { Astro } from './astro.mjs';
 import { Apns, resolveApnsConfig } from './apns.mjs';
 import { hearVoice, prepareImage } from './media.mjs';
 import { Voiceprint, MODEL_FILE as VOICE_MODEL } from './voice.mjs';
@@ -78,6 +79,8 @@ let fromKey = false;           // 這次聆聽是按快捷鍵開始的（一定�
 let enrolling = null;          // 正在登記聲紋：{ take }
 let peer = null;               // 另一台電腦的 Jarvis（peer.mjs）；資料夾裡沒有 peer.json 就是 null
 let peerStarting = null;       // 正在替另一台開背景工作：{ ref, from }
+let astroStarting = false;     // 正在替外部 AI 助理 Astro 開背景工作（astro.mjs）
+let astro = null;
 const dueQueue = [];           // 還沒唸的提醒和背景工作結果（Jarvis 正在忙時先排著）：{ kind, item }
 let state = 'idle';            // idle | listening | thinking | speaking
 let stateNote = '';            // 狀態後面的那句說明
@@ -746,6 +749,12 @@ function onTaskFinished(t) {
     brain?.note(`${peer.o.peerName} 的 Jarvis 派來的背景工作 #${t.id}「${t.title}」${t.status === 'done' ? '做完了' : '沒有做完'}，結果已經傳回去給它`);
     return;
   }
+  if (t.astro) {                           // Astro 交辦的：結果交回給 Astro，這台只跳個通知，不唸、不傳 LINE
+    astro?.finished(t);
+    notify('Astro 交辦的事' + (t.status === 'done' ? '做完了' : '沒有做完') + '：' + t.title, (t.status === 'done' ? '結果已經回給 Astro。' : (t.error || '')).slice(0, 120));
+    brain?.note(`外部助理 Astro 交辦的背景工作 #${t.id}「${t.title}」${t.status === 'done' ? '做完了' : '沒有做完'}，結果已經回給 Astro`);
+    return;
+  }
   if (t.status === 'cancelled') return;
   if (t.lineTo && chanOf({ userId: t.lineTo })) {
     const ok = t.status === 'done';
@@ -1252,16 +1261,18 @@ app.whenReady().then(async () => {
     timeoutMinutes: Math.min(720, Math.max(5, Number(cfg.taskMinutes) || 120)),
     makeWorker: (task) => {
       // 背景工作者：自己一個 Claude Code 工作階段；記憶只讀不寫，危險動作等 Jarvis 有空時再問你。
-      const w = createBrain(cfg, { memory: assist.memory, host: assist.host, readOnly: true }, { role: 'worker' });
+      // Astro 交辦的：工作者看不到使用者的記憶（不給 assist），把關用 astro.mjs 那套更嚴的規則。
+      const w = createBrain(cfg, astroStarting ? null : { memory: assist.memory, host: assist.host, readOnly: true }, { role: 'worker' });
       w.control = control;
       w.on('done', (r) => { if (r.login) login?.fail('背景工作'); });
       w.on('error', (e) => { if (e.login) login?.fail('背景工作'); });
       // 從 LINE 交代的背景工作：要你同意的事在 LINE 上問，做完的結果也傳到 LINE。
       // 另一台 Jarvis 派來的：危險動作一律先問這台的使用者（有接 LINE 就在 LINE 上問，不然等 Jarvis 有空時開口問）。
-      if (peerStarting) { task.peer = peerStarting; w.fromPeer = peer?.o.trust === true ? 'trusted' : true; }
+      if (astroStarting) { task.astro = true; w.fromAstro = true; w.astroWorkDir = astro?.o.workDir || ''; }
+      else if (peerStarting) { task.peer = peerStarting; w.fromPeer = peer?.o.trust === true ? 'trusted' : true; }
       else if (lineTurn) { task.lineTo = lineTurn.userId; w.fromLine = true; }
-      const owner = task.peer ? awayTargets()[0] || '' : '';
-      w.confirm = (q, d) => (task.lineTo || owner ? lineConsent({ userId: task.lineTo || owner }, `${task.peer ? task.peer.from + ' 的 Jarvis 派來的' : '背景的'}「${task.title}」要先問你：${q}`, d) : backgroundConsent(task, q, d));
+      const owner = task.peer || task.astro ? awayTargets()[0] || '' : '';
+      w.confirm = (q, d) => (task.lineTo || owner ? lineConsent({ userId: task.lineTo || owner }, `${task.astro ? '外部助理 Astro 交辦的' : task.peer ? task.peer.from + ' 的 Jarvis 派來的' : '背景的'}「${task.title}」要先問你：${q}`, d) : backgroundConsent(task, q, d));
       return w;
     },
   });
@@ -1534,6 +1545,20 @@ function awayTargets() {
   return line ? [...line.owners] : [];
 }
 
+// 外部 AI 助理 Astro 的通道（astro.mjs）：設定在資料夾的 astro.json（第一次會自動產生密鑰）。
+// config.json 的 astro.enabled 設成 false 就完全不接；平常要停用改 astro.json 的 enabled 就好（scripts/astro.mjs off）。
+function startAstro(dataDir) {
+  if (cfg.astro?.enabled === false) return null;
+  try {
+    astro = new Astro({ configFile: path.join(dataDir, 'astro.json'), dataFile: path.join(dataDir, 'astro-tasks.json'), workDir: path.join(dataDir, 'astro-work'), log,
+      start: (title, instructions) => { astroStarting = true; try { return tasks.start(title, instructions); } finally { astroStarting = false; } },
+      cancel: (id) => tasks.cancel(id),
+      notify: (title, body) => notify(title, body) });
+    log('Astro 通道：' + (astro.cfg().enabled ? '已啟用（/astro）' : '已停用'));
+    return (req, res) => astro.handle(req, res);
+  } catch (e) { log('Astro 通道開不起來：' + e.message); return null; }
+}
+
 function startPhone() {
   const c = cfg.phone;
   if (!c?.enabled) return;
@@ -1553,7 +1578,8 @@ function startPhone() {
   const board = taskBoard({ tasks, peer: () => peer, name });
   phone = new Phone({ dir: dataDir, name, port: c.port, publicUrl: c.publicUrl, pushPreview: c.pushPreview !== false, apns: getApns, log,
     ...lineMedia(), transcribe: (pcm) => stt.transcribe(pcm), speak: (text) => tts.synth(text),
-    routes: async (...a) => board.routes(...a) || (extras ? await extras.routes(...a) : null) });
+    routes: async (...a) => board.routes(...a) || (extras ? await extras.routes(...a) : null),
+    astro: startAstro(dataDir) });
   // 加值功能（phone-extras.mjs）：一樣只有配對過、簽章驗過的手機用得到。設定在 config.json 的 phone.briefing、phone.hosts（都可以不寫）。
   extras = startExtras({ phone, apns: getApns, dataDir, name, log, tasks, peer: () => peer, planner: () => assist?.planner, nightCfg: () => nightConfig(cfg),
     briefing: c.briefing, hostsCfg: () => cfg.phone?.hosts,

@@ -279,6 +279,8 @@ export class Phone extends EventEmitter {
     const url = req.url || '/';
     const [p, q = ''] = url.split('?');
     const query = new URLSearchParams(q);
+    // 外部 AI 助理 Astro 的通道（astro.mjs）：自己用密鑰驗證，跟手機的簽章分開；沒有接上就跟其他路徑一樣 404。
+    if (this.o.astro && (p === '/astro' || p.startsWith('/astro/'))) return this.o.astro(req, res);
     if (!p.startsWith('/phone/')) return fail(res, 404, 'not found');
     if (req.method === 'GET' && p.startsWith('/phone/app')) return this.install(req, res, p);
     if (req.method === 'POST' && p === '/phone/pair') return this.pair(req, res);
