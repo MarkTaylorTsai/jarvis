@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { Brain, persona, workerPersona, gateTool, claudeEnv, turnStamp, addNote } from './brain.mjs';
 import { builtinTools } from './builtin.mjs';
 import { chatCompletion, toJsonSchema, parseArgs, ApiError } from './llm.mjs';
+import { Retry } from './reconnect.mjs';
 
 const def = (name, description, inputSchema, handler) => ({ name, description, inputSchema, handler });
 const sleep = (ms, signal) => new Promise((r) => { const t = setTimeout(r, ms); signal?.addEventListener?.('abort', () => { clearTimeout(t); r(); }, { once: true }); });
@@ -149,16 +150,28 @@ export class ApiBrain extends EventEmitter {
   }
 
   // 一次模型呼叫：遇到「這個模型不支援某功能」就關掉那個功能重試；暫時性錯誤（429、5xx、網路）等一下再試。
+  // 快速重試兩次還不行、而且是網路或伺服器暫時的問題：指數退避一直等（至少 30 分鐘），網路回來從同一步接著做。
+  // longRetry 設成 false（備援鏈裡後面還有別的模型）就照原本快速放棄，讓下一個模型接手。
   async complete(signal) {
+    const retry = this.longRetry === false ? null : new Retry(this.cfg);
+    let waiting = null;
+    const back = () => {
+      if (!waiting) return;
+      this.netWait = null;
+      this.emit('reconnected', { since: waiting.since, ms: Date.now() - waiting.since, attempts: waiting.attempt });
+      waiting = null;
+    };
     for (let attempt = 0; ; attempt++) {
       let spoke = false;
       const useTools = !this.noTools && this.apiTools.length > 0;
       const stream = !this.noStream && (this.target.streamTools || !useTools);
       try {
-        return await chatCompletion({
+        const r = await chatCompletion({
           target: this.target, messages: this.payload(), tools: useTools ? this.apiTools : undefined, stream, signal, fetchImpl: this.fetchImpl,
-          onText: (t) => { spoke = true; this.partial += t; if (this.turn) this.turn.reply += t; this.emit('text', t); },
+          onText: (t) => { spoke = true; back(); this.partial += t; if (this.turn) this.turn.reply += t; this.emit('text', t); },
         });
+        back();
+        return r;
       } catch (e) {
         if (signal.aborted || spoke) throw e;
         if (e instanceof ApiError) {
@@ -169,6 +182,15 @@ export class ApiBrain extends EventEmitter {
           if (u === 'stream' && !this.noStream) { this.noStream = true; continue; }
           if (e.retryable && attempt < 2) { await sleep(1000 * 3 ** attempt, signal); continue; }
         } else if (attempt < 1 && e?.name !== 'AbortError') { await sleep(1000, signal); continue; }   // 網路斷一下
+        const net = e instanceof ApiError ? e.retryable && !/quota|billing|insufficient|credit/i.test(e.message) : e?.name !== 'AbortError';
+        const s = net && retry ? retry.schedule() : null;
+        if (s) {
+          waiting = this.netWait = { since: s.since, attempt: s.attempt, delay: s.delay, why: String(e?.message || '').slice(0, 160) };
+          this.emit('reconnecting', { ...waiting, first: s.attempt === 1 });
+          await sleep(s.delay, signal);
+          if (!signal.aborted) continue;
+        }
+        this.netWait = null;
         throw e;
       }
     }

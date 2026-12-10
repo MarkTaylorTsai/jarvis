@@ -374,7 +374,7 @@ await t('APNs：JWT 用 ES256 簽、驗得過', () => {
   assert.ok(crypto.verify('sha256', Buffer.from(h + '.' + c), { key: publicKey, dsaEncoding: 'ieee-p1363' }, Buffer.from(s, 'base64url')));
 });
 
-await t('推播：每台有權杖的手機都推；權杖失效就丟掉', async () => {
+await t('推播：每支有權杖的手機都推；權杖失效就丟掉', async () => {
   const sent = [];
   const apns = { send: async (token, n) => { sent.push({ token, n }); return token === 'dead'.repeat(16) ? { status: 410 } : { status: 200 }; } };
   const { phone } = setup({ apns });
@@ -385,11 +385,11 @@ await t('推播：每台有權杖的手機都推；權杖失效就丟掉', async
     assert.equal((await req(phone, a, 'POST', '/phone/push-token', { token: 'ab'.repeat(32) })).status, 200);
     assert.equal((await req(phone, b, 'POST', '/phone/push-token', { token: 'dead'.repeat(16) })).status, 200);
     assert.equal((await req(phone, a, 'POST', '/phone/push-token', { token: 'not hex!' })).status, 400);
-    const { ws } = await live(phone, a);                       // A 開著 App
+    const { ws } = await live(phone, a);                       // A 的連線還掛著（App 可能剛切到背景）
     await phone.answer({ userId: 'phone:*' }, '報告寫好了，放在桌面。');
-    await until(() => sent.length);
+    await until(() => sent.length >= 2);
     await sleep(50);
-    assert.equal(sent.length, 2, '連線還沒斷的 A 也推（剛切到背景時連線常常還掛著）');
+    assert.equal(sent.length, 2, '連線還掛著的 A 也要推（前景時 App 自己藏起來）');
     assert.equal(sent[0].n.body, '報告寫好了，放在桌面。');
     assert.equal(sent[0].n.title, 'Jarvis（Windows）');
     assert.equal(phone.devices.get(b.id).apnsToken, undefined, '410 之後權杖丟掉');
@@ -416,37 +416,44 @@ await t('APNs：送出的 HTTP/2 請求格式', async () => {
   assert.deepEqual(JSON.parse(body).aps.alert, { title: 'Jarvis', body: 'hi' });
 });
 
-await t('APNs：BadDeviceToken 改試另一個環境，成功就記住', async () => {
+await t('APNs：資料夾裡的 AuthKey_XXXX.p8 自動找到；權杖環境不對就換另一邊', async () => {
+  const d = fs.mkdtempSync(path.join(root, 'k-'));
+  const base = { teamId: 'T', bundleId: 'com.example.jarvis' };
+  assert.match(resolveApnsConfig(base, [d]).missing, /AuthKey/);
   const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
-  const pem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  fs.writeFileSync(path.join(d, 'AuthKey_ABCDE12345.p8'), privateKey.export({ type: 'pkcs8', format: 'pem' }));
+  const r = resolveApnsConfig(base, [path.join(d, 'nope'), d]);
+  assert.equal(r.keyId, 'ABCDE12345');
+  assert.equal(r.keyFile, path.join(d, 'AuthKey_ABCDE12345.p8'));
+  assert.match(resolveApnsConfig({ bundleId: 'x' }, [d]).missing, /teamId/);
   const hosts = [];
   const fake = (host) => ({ on() {}, setTimeout() {}, closed: false, destroyed: false, request() {
     hosts.push(host);
     const handlers = {};
     const ok = host.includes('sandbox');
-    const r = { setTimeout() {}, on(ev, fn) { handlers[ev] = fn; return r; }, end() { handlers.response({ ':status': ok ? 200 : 400 }); if (!ok) handlers.data(JSON.stringify({ reason: 'BadDeviceToken' })); handlers.end(); }, close() {} };
-    return r;
+    const rq = { setTimeout() {}, on(ev, fn) { handlers[ev] = fn; return rq; }, end() { handlers.response({ ':status': ok ? 200 : 400 }); if (!ok) handlers.data(JSON.stringify({ reason: 'BadDeviceToken' })); handlers.end(); }, close() {} };
+    return rq;
   } });
-  const a = new Apns({ keyPem: pem, keyId: 'K', teamId: 'T', bundleId: 'b', connect: fake });
+  const a = new Apns({ ...r, connect: fake });
   assert.equal((await a.send('ab'.repeat(32), { title: 't', body: 'b' })).status, 200);
+  assert.equal(a.env, 'sandbox');
   assert.deepEqual(hosts, ['https://api.push.apple.com', 'https://api.sandbox.push.apple.com']);
-  assert.equal((await a.send('ab'.repeat(32), { title: 't', body: 'b' })).status, 200);
-  assert.equal(hosts.length, 3, '第二次直接走 sandbox');
-  assert.equal(hosts[2], 'https://api.sandbox.push.apple.com');
+  // 金鑰晚一點才出現：apns 給函式，每次推播才去拿
+  let inst = null;
+  const sent = [];
+  const { phone } = setup({ apns: () => inst });
+  await phone.start();
+  try {
+    const p = await pair(phone, 'P');
+    await req(phone, p, 'POST', '/phone/push-token', { token: 'cd'.repeat(32) });
+    await phone.answer({ userId: 'phone:*' }, '第一則');
+    inst = { send: async (token, n) => { sent.push(n.body); return { status: 200 }; } };
+    await phone.answer({ userId: 'phone:*' }, '第二則');
+    await until(() => sent.length);
+    assert.deepEqual(sent, ['第二則']);
+  } finally { phone.stop(); }
 });
 
-await t('APNs：resolveApnsConfig 自動找 phone/AuthKey_*.p8', () => {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'apnscfg-'));
-  assert.equal(resolveApnsConfig({ teamId: 'T', bundleId: 'b' }, d), null, '沒金鑰就不推');
-  fs.mkdirSync(path.join(d, 'phone'));
-  fs.writeFileSync(path.join(d, 'phone', 'AuthKey_ABC123.p8'), 'x');
-  const r = resolveApnsConfig({ teamId: 'T', bundleId: 'b', sandbox: false }, d);
-  assert.equal(r.keyId, 'ABC123');
-  assert.equal(r.keyFile, path.join(d, 'phone', 'AuthKey_ABC123.p8'));
-  assert.equal(resolveApnsConfig({ bundleId: 'b' }, d), null, '缺 teamId');
-  fs.rmSync(d, { recursive: true, force: true });
-});
-
-assert.equal(sha256(''), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+assert.equal(sha256(''),'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
 fs.rmSync(root, { recursive: true, force: true });
 console.log(`\n手機 App 伺服器：${passed} 項全部通過`);

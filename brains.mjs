@@ -54,10 +54,13 @@ export class FallbackBrain extends EventEmitter {
   get busy() { return !!this.cur || this.queue.length > 0; }
   get target() { return this.chain[this.cur?.idx ?? 0]; }
   get via() { return this.target?.provider; }
+  get netWait() { return this.cur ? this.members[this.cur.idx]?.netWait || null : null; }
 
   member(i) {
     if (this.members[i]) return this.members[i];
     const m = makeOne(this.chain[i], this.cfg, this.assist, this.opts);
+    // 斷線時原地等網路回來（reconnect.mjs）只給最後一個：前面的模型快速失敗，讓備援接手。
+    m.longRetry = i === this.chain.length - 1;
     for (const k of PASS) if (this.vals[k] !== undefined) m[k] = this.vals[k];
     const mine = () => this.cur && this.cur.idx === i && this.members[i] === m;
     m.on('text', (t) => { if (mine()) { this.cur.said = true; this.emit('text', t); } });
@@ -65,6 +68,8 @@ export class FallbackBrain extends EventEmitter {
     m.on('tool', (n, a) => { if (mine()) { this.cur.said = true; this.emit('tool', n, a); } });
     m.on('standby', () => this.emit('standby'));
     m.on('notice', (s) => this.emit('notice', s));
+    m.on('reconnecting', (w) => { if (mine()) this.emit('reconnecting', w); });
+    m.on('reconnected', (w) => { if (mine()) this.emit('reconnected', w); });
     m.on('done', (r) => { if (mine()) this.finished(i, r); });
     m.on('error', (e) => { if (mine()) this.finished(i, { ok: false, login: !!e.login, error: e.message, crashed: true }); });
     m.on('closed', () => { if (this.members[i] === m) this.members[i] = null; if (mine()) this.finished(i, { ok: false, error: '大腦工作階段結束了', crashed: true }); });

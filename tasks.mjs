@@ -1,6 +1,7 @@
 // 背景工作：比較花時間的事交給另一個 Claude Code 工作階段在背後做，Jarvis 可以繼續跟你聊天。
 // 做完會發出 'finished'，主程式等 Jarvis 有空時把結果唸出來。
 import { EventEmitter } from 'node:events';
+import { WAITING_TEXT } from './reconnect.mjs';
 
 export class Tasks extends EventEmitter {
   // makeWorker(task) → 一個像 Brain 的物件：start()、send(text)、interrupt()、stop()，會發出 text／done／error／closed。
@@ -39,18 +40,35 @@ export class Tasks extends EventEmitter {
       task.error = error ? String(error) : '';
       task.ended = Date.now();
       task.worker = null;
+      task.net = null;
       try { worker.stop(); } catch {}
       this.emit('finished', task);
       this.emit('change', this.running().length);
     };
     worker.on('text', (d) => { text += d; task.latest = text.slice(-240); });
     // 進度：記下最近做的幾步，使用者問「做到哪了」時答得出來。
-    worker.on('tool', (name, input) => { task.steps.push({ at: Date.now(), label: stepLabel(name, input) }); if (task.steps.length > 8) task.steps.shift(); });
+    // 留最近 60 步：大腦看最後 5 步就夠，手機 App 的工作詳情要看整串。
+    worker.on('tool', (name, input) => { task.steps.push({ at: Date.now(), label: stepLabel(name, input) }); if (task.steps.length > 60) task.steps.shift(); this.emit('step', task); });
     worker.on('done', (r) => {
       if (task.swallow) { task.swallow = false; return; }     // 中途改指示時被打斷的那一輪：不算做完
       finish(r.ok ? 'done' : 'failed', r.result || text, r.ok ? '' : r.error);
     });
     worker.on('error', (e) => finish('failed', text, e.message));
+    // 斷線自動重連：等網路的這段時間不算在工作時限裡，清單和手機上顯示「等網路重連中」。
+    const mark = (label) => { task.steps.push({ at: Date.now(), label }); if (task.steps.length > 60) task.steps.shift(); };
+    worker.on('reconnecting', (w) => {
+      if (task.status !== 'running') return;
+      if (!task.net) { clearTimeout(task.timer); mark(WAITING_TEXT); }
+      task.net = { since: w.since, attempt: w.attempt, next: Date.now() + (w.delay || 0) };
+      this.emit('step', task);
+    });
+    worker.on('reconnected', (w) => {
+      if (task.status !== 'running' || !task.net) return;
+      task.net = null;
+      mark(`網路恢復，接著做（等了 ${ago(w.ms || 0)}）`);
+      task.arm();
+      this.emit('step', task);
+    });
     worker.on('closed', () => finish('failed', text, '背景工作階段意外結束了'));
     task.arm = () => {
       clearTimeout(task.timer);
@@ -94,7 +112,9 @@ export class Tasks extends EventEmitter {
     if (w.busy === false) t.swallow = false;
     if (t.status !== 'running') return false;
     t.changes++;
+    t.net = null;
     t.steps.push({ at: Date.now(), label: '收到新的指示：' + message.replace(/\s+/g, ' ').slice(0, 40) });
+    this.emit('step', t);
     t.arm();
     w.send(`使用者中途有新的指示（你剛才做到一半的步驟已經先停下來了）：\n${message}\n\n前面已經做好的部分保留，照這個新的指示調整之後繼續把工作做完；新的指示跟原本的要求衝突時，以新的為準。`);
     return true;
@@ -131,6 +151,7 @@ export function describeTask(t, now = Date.now()) {
     const said = String(t.latest || '').replace(/\s+/g, ' ').trim();
     if (said) more += `\n  它最近寫的說明：…${said.slice(-160)}`;
     if (t.changes) more += `\n  中途改過 ${t.changes} 次指示`;
+    if (t.net) more += `\n  現在${WAITING_TEXT}：網路斷線或伺服器暫時出錯，已經等了 ${ago(now - t.net.since)}，恢復後會從原本的進度接著做（不是失敗）`;
   }
   return `#${t.id}「${t.title}」${STATUS[t.status]}，${time}${more}`;
 }

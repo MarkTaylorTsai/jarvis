@@ -199,7 +199,7 @@ export class Peer extends EventEmitter {
       try { await this.exchange(WAIT); fails = 0; } catch (e) {
         if (this.stopped) return;
         if (++fails === 3) this.log(`互通：連不上 ${this.o.peerName}（${e.cause?.code || e.message}），會一直重試`);
-        await new Promise((r) => setTimeout(r, Math.min(30000, 2000 * fails)));
+        await new Promise((r) => setTimeout(r, Math.min(30000, 1000 * 2 ** Math.min(fails, 5))));   // 指數退避：2、4、8、16、30 秒，之後每 30 秒一直試
       }
     }
   }
