@@ -1268,7 +1268,11 @@ app.whenReady().then(async () => {
       w.on('error', (e) => { if (e.login) login?.fail('背景工作'); });
       // 從 LINE 交代的背景工作：要你同意的事在 LINE 上問，做完的結果也傳到 LINE。
       // 另一台 Jarvis 派來的：危險動作一律先問這台的使用者（有接 LINE 就在 LINE 上問，不然等 Jarvis 有空時開口問）。
-      if (astroStarting) { task.astro = true; w.fromAstro = true; w.astroWorkDir = astro?.o.workDir || ''; }
+      if (astroStarting) {
+        task.astro = true; w.fromAstro = true; w.astroWorkDir = astro?.o.workDir || '';
+        w.astroPolicy = (cwd) => astro?.policy(cwd) || null;                       // C 槽讀寫的規則，每次照最新的 astro.json
+        w.astroAudit = (tool, args, pol, result, why) => astro?.audit(task.id, tool, args, pol, result, why);   // 每次讀寫都記進 astro-files.log
+      }
       else if (peerStarting) { task.peer = peerStarting; w.fromPeer = peer?.o.trust === true ? 'trusted' : true; }
       else if (lineTurn) { task.lineTo = lineTurn.userId; w.fromLine = true; }
       const owner = task.peer || task.astro ? awayTargets()[0] || '' : '';

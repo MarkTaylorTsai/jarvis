@@ -35,8 +35,18 @@
 
 - 每件交辦都是一件背景工作，但工作者看不到使用者的記憶，也沒有記憶工具。
 - 直接做：讀檔、搜尋、只讀的指令（ls、Get-Content、rg、git status/log/diff…）、網路搜尋、讀一般 https 網頁、寫到 `astro-work` 草稿資料夾。
-- 先問使用者本人（LINE／手機 App／開口問；沒回應當作不要）：其他所有指令（刪除、覆寫、推送、curl、ssh…）、改草稿資料夾以外的檔案、讀金鑰和設定類檔案、內網或帶長參數的網址、看螢幕和操作滑鼠鍵盤、所有 MCP 工具。免確認模式、LINE 免確認、peer trust 對 Astro 都無效。
+- 檔案權限看 `astro.json` 的 `fileAccess`：
+  - `"c-drive"`（預設）：C 槽的檔案可以直接讀、新增、修改（Read、Glob、Grep、Write、Edit）。
+  - `"off"`：只讀；寫檔只限草稿資料夾，其他寫入要先問。
+  - 兩種模式都一樣：`fileDeny` 裡的位置不准讀也不准改，直接擋、不問（預設有 .ssh、.secrets、整個 .jarvis（草稿資料夾除外）、.aws、.claude、Chrome／Edge／Brave／Firefox 的使用者資料、Windows 認證和 Vault、.env、*.key、*.pem、*.p8、AuthKey*、id_rsa* 等）。有斜線的是資料夾或檔案（含底下全部，`~` 是使用者資料夾），沒斜線的是檔名樣式。`astro.json` 本身和 Astro 的紀錄檔不管清單怎麼改都擋。
+  - `fileReadOnly` 裡的位置可以讀，改要先問（C:\Windows、Program Files、開機自動執行資料夾、PowerShell 設定檔、.gitconfig 等）。Jarvis 自己的程式資料夾一律只能讀，改要先問。
+  - Grep 不能整個搜含有排除資料夾的範圍（例如整個使用者資料夾）；整個資料夾搜內容要用 type 或「*.副檔名」限定檔案種類，免得讀到 .env。
+  - C 槽以外（D 槽、網路磁碟）讀寫都要先問。
+- 每次讀檔、搜尋、寫檔、改檔、下指令都寫進 `astro-files.log`（時間、工作編號、工具、檔案、動作 read/create/overwrite/edit/search/list/command、結果 allowed/denied/allowed-by-user/refused-by-user）。紀錄的是放行或擋下的那一刻。
+- 刪除（Remove-Item、rm、del、rd、git rm/clean、reset --hard、fs.rmSync…，不管有沒有萬用字元）：一律不准 Astro 的工作直接做，就算使用者會同意也一樣。刪除要照「清單 → 另一個模型獨立審核 → 移到隔離區」的規定，Astro 的工作不能派小幫手審核，所以它只能把完整路徑清單寫好回報，由使用者本人另外處理。
+- 先問使用者本人（LINE／手機 App／開口問；沒回應當作不要）：其他所有會改東西的指令（推送、curl、ssh、Set-Content…）、受保護位置的檔案、內網或帶長參數的網址、看螢幕和操作滑鼠鍵盤、所有 MCP 工具。免確認模式、LINE 免確認、peer trust 對 Astro 都無效。
 - 不准：派小幫手（Agent）。付款、下單、轉帳一律不做。
+- 調整：`node scripts/astro.mjs files [c-drive|off]`、`deny list|add <項目>|remove <項目>|reset`、`readonly list|add|remove|reset`、`files-log [筆數]`。改完下一次用工具就生效，不用重開。
 - 回覆送出前遮掉看起來像金鑰的字串（包含 Astro 自己的密鑰）。
 
 ## 開關

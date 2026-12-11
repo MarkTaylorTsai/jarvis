@@ -248,11 +248,16 @@ export async function gateTool(b, tool, args = {}) {
   // 例外：使用者在 peer.json 設了 trust（明確說另一台派來的不用再問），就直接做。
   // 外部 AI 助理 Astro 交辦的工作（b.fromAstro）：用更嚴的把關（astro.mjs 的 astroGate），只讀、查詢直接做，其他一律先問使用者本人；
   // 免確認模式、LINE 免確認、peer 的 trust 都不適用。
+  // 檔案規則（b.astroPolicy，astro.json 的 fileAccess / fileDeny / fileReadOnly）和稽核紀錄（b.astroAudit）由主程式接上。
   if (b.fromAstro) {
-    const g = astroGate(tool, args, b.astroWorkDir || '');
-    if (!g) return null;
-    if (g.deny) return { decision: 'deny', reason: g.deny };
+    let pol = null;
+    try { pol = b.astroPolicy ? b.astroPolicy(b.cfg?.cwd) : null; } catch {}
+    const audit = (result, why) => { try { b.astroAudit?.(tool, args, pol, result, why); } catch {} };
+    const g = astroGate(tool, args, b.astroWorkDir || '', pol);
+    if (!g) { audit('allowed'); return null; }
+    if (g.deny) { audit('denied', g.deny); return { decision: 'deny', reason: g.deny }; }
     const ok = b.confirm ? await b.confirm(g.ask.speech, g.ask.detail) : false;
+    audit(ok ? 'allowed-by-user' : 'refused-by-user', g.ask.speech);
     return { decision: ok ? 'allow' : 'deny',
       reason: ok ? '使用者本人同意了' : '使用者沒有同意這個動作（或沒有回應）。不要換方法硬做，在回覆裡說這一步沒有執行、需要使用者本人處理。' };
   }

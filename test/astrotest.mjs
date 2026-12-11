@@ -6,7 +6,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { Phone } from '../phone.mjs';
 import { Tasks } from '../tasks.mjs';
-import { Astro, astroGate, shellReadOnly, redact, loadAstroConfig, writeAstroConfig, ipAllowed, normEntry, clientIp } from '../astro.mjs';
+import { Astro, astroGate, astroFilePolicy, pathVerdict, isDeleteCommand, shellReadOnly, redact, loadAstroConfig, writeAstroConfig, ipAllowed, normEntry, clientIp, DEFAULT_FILE_DENY } from '../astro.mjs';
 import { gateTool } from '../brain.mjs';
 
 let passed = 0;
@@ -154,11 +154,11 @@ await t('把關：只讀的直接做', () => {
   assert.equal(astroGate('WebFetch', { url: 'https://example.com/page' }), null);
   assert.equal(astroGate('Write', { file_path: path.join(root, 'work', 'notes.md') }, path.join(root, 'work')), null);
 });
-await t('把關：刪除、覆寫、對外、連別台、看螢幕、讀金鑰都要先問', () => {
+await t('把關：覆寫、對外、連別台、看螢幕、讀金鑰都要先問', () => {
   const asks = [
-    ['PowerShell', { command: 'Remove-Item C:\\x' }], ['Bash', { command: 'rm -rf x' }], ['Bash', { command: 'git push' }],
+    ['Bash', { command: 'git push' }],
     ['Bash', { command: 'ssh y2kk@100.1.2.3' }], ['Bash', { command: 'curl -X POST https://x.com -d @a' }], ['PowerShell', { command: 'Get-Content a > b' }],
-    ['PowerShell', { command: 'Get-ChildItem | Where-Object { Remove-Item $_ }' }], ['PowerShell', { command: 'echo $env:ANTHROPIC_API_KEY' }],
+    ['PowerShell', { command: 'Get-ChildItem | ForEach-Object { Set-Content $_ x }' }], ['PowerShell', { command: 'echo $env:ANTHROPIC_API_KEY' }],
     ['PowerShell', { command: 'Get-Content C:\\Users\\x\\.ssh\\id_ed25519' }], ['Bash', { command: 'rg --pre evil x' }], ['Bash', { command: 'git checkout main' }],
     ['Write', { file_path: 'C:\\Users\\x\\Source\\Repo\\a\\main.js' }], ['Edit', { file_path: path.join(root, 'work', '..', 'x.js') }],
     ['Read', { file_path: 'C:\\Users\\x\\.jarvis\\astro.json' }], ['Read', { file_path: 'C:\\Users\\x\\.aws\\credentials' }], ['Grep', { pattern: 'x', path: 'C:\\Users\\x\\.claude' }],
@@ -173,13 +173,103 @@ await t('把關接進大腦：免確認模式、peer trust 對 Astro 都無效�
   const asked = [];
   const b = { role: 'worker', cfg: { confirm: 'bypass', line: { confirm: false } }, fromAstro: true, fromPeer: 'trusted', confirm: async (q) => { asked.push(q); return false; } };
   assert.equal(await gateTool(b, 'Read', { file_path: 'C:\\a\\b.txt' }), null);
-  const g = await gateTool(b, 'Bash', { command: 'rm -rf C:\\a' });
+  const g = await gateTool(b, 'Bash', { command: 'git push origin main' });
   assert.equal(g.decision, 'deny'); assert.match(asked[0], /Astro/);
   b.confirm = async () => true;
-  assert.equal((await gateTool(b, 'Bash', { command: 'rm -rf C:\\a' })).decision, 'allow');
+  assert.equal((await gateTool(b, 'Bash', { command: 'git push origin main' })).decision, 'allow');
+  assert.equal((await gateTool(b, 'Bash', { command: 'rm -rf C:\\a' })).decision, 'deny', '刪除就算使用者會同意也不給 Astro 直接做');
   assert.equal((await gateTool(b, 'Agent', { prompt: 'x' })).decision, 'deny');
   delete b.confirm;
   assert.equal((await gateTool(b, 'Write', { file_path: 'C:\\a\\b.txt' })).decision, 'deny');   // 沒有人可以問 = 不做
+});
+
+// ── C 槽檔案存取 ──
+const H = 'C:\\Users\\x', W = H + '\\.jarvis\\astro-work';
+const polC = astroFilePolicy({}, { workDir: W, configFile: H + '\\.jarvis\\astro.json', cwd: H + '\\Source\\Repo', home: H });
+const polOff = astroFilePolicy({ fileAccess: 'off' }, { workDir: W, configFile: H + '\\.jarvis\\astro.json', cwd: H + '\\Source\\Repo', home: H });
+const G = (tool, args, pol = polC) => astroGate(tool, args, W, pol);
+await t('C 槽模式（預設）：一般檔案可以直接讀、新增、修改', () => {
+  assert.equal(polC.mode, 'c-drive');
+  for (const [tool, args] of [['Read', { file_path: 'C:\\Users\\x\\Documents\\report.docx' }], ['Read', { file_path: 'C:\\Users\\x\\Source\\Repo\\a\\src\\main.js' }],
+    ['Write', { file_path: 'C:\\Users\\x\\Downloads\\astro-test\\hello.txt', content: 'hi' }], ['Edit', { file_path: 'C:\\Users\\x\\Source\\Repo\\a\\README.md' }],
+    ['Write', { file_path: W + '\\draft.md' }], ['Glob', { pattern: '**/*.md', path: 'C:\\Users\\x\\Documents' }], ['Grep', { pattern: 'TODO', path: 'C:\\Users\\x\\Source\\Repo\\a', output_mode: 'content', type: 'js' }],
+    ['Grep', { pattern: 'TODO', path: 'C:\\Users\\x\\Source\\Repo\\a' }], ['PowerShell', { command: 'Get-Content C:\\Users\\x\\Documents\\a.txt' }]])
+    assert.equal(G(tool, args), null, tool + ' ' + JSON.stringify(args));
+});
+await t('C 槽模式：金鑰、瀏覽器資料、Jarvis 設定、.env／*.key／*.pem／*.p8／AuthKey 直接擋（讀寫都不行）', () => {
+  const denies = [['Read', { file_path: 'C:\\Users\\x\\.ssh\\id_ed25519' }], ['Read', { file_path: 'C:\\Users\\x\\.ssh\\config' }], ['Read', { file_path: 'C:\\Users\\x\\.secrets\\warehouse-ops\\keystore.txt' }],
+    ['Read', { file_path: 'C:\\Users\\x\\.jarvis\\astro.json' }], ['Read', { file_path: 'C:\\Users\\x\\.jarvis\\peer.json' }], ['Read', { file_path: 'C:\\Users\\x\\.jarvis\\config.json' }],
+    ['Write', { file_path: 'C:\\Users\\x\\.jarvis\\astro.json' }], ['Edit', { file_path: 'C:\\Users\\x\\.jarvis\\astro-files.log' }],
+    ['Read', { file_path: 'C:\\Users\\x\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Login Data' }], ['Read', { file_path: 'C:\\Users\\x\\AppData\\Local\\Microsoft\\Edge\\User Data\\Local State' }],
+    ['Read', { file_path: 'C:\\Users\\x\\AppData\\Local\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Cookies' }], ['Read', { file_path: 'C:\\Users\\x\\AppData\\Roaming\\Microsoft\\Credentials\\ABC' }],
+    ['Read', { file_path: 'C:\\Users\\x\\Source\\Repo\\a\\.env' }], ['Read', { file_path: 'C:\\Users\\x\\Source\\Repo\\a\\.env.local' }], ['Write', { file_path: 'C:\\proj\\server.key' }],
+    ['Read', { file_path: 'C:\\proj\\cert.PEM' }], ['Read', { file_path: 'C:\\proj\\AuthKey_ABC123.p8' }], ['Read', { file_path: 'C:\\Users\\x\\.jarvis\\phone\\AuthKey_X.p8' }],
+    ['Read', { file_path: 'C:\\Users\\x\\.claude\\.credentials.json' }], ['Read', { file_path: '~/.ssh/id_rsa' }], ['Read', { file_path: '/c/Users/x/.ssh/id_rsa' }],
+    ['Read', { file_path: 'C:\\Users\\x\\Downloads\\..\\.ssh\\known_hosts' }], ['LS', { path: 'C:\\Users\\x\\.secrets' }],
+    ['Grep', { pattern: 'BEGIN', path: 'C:\\Users\\x' }], ['Grep', { pattern: 'key', path: 'C:\\' }], ['Grep', { pattern: 'x', path: 'C:\\proj', output_mode: 'content' }],
+    ['Grep', { pattern: 'x', path: 'C:\\proj', glob: '*.pem' }], ['Glob', { pattern: '.ssh/*', path: 'C:\\Users\\x' }],
+    ['PowerShell', { command: 'Get-Content C:\\Users\\x\\.ssh\\id_ed25519' }], ['Bash', { command: 'cat .env' }], ['Bash', { command: 'type C:\\proj\\AuthKey_ABC.p8' }],
+    ['PowerShell', { command: 'Copy-Item C:\\Users\\x\\.jarvis\\peer.json C:\\Users\\x\\Downloads\\p.json' }], ['Bash', { command: 'rg -n password C:\\Users\\x' }],
+    ['Write', { file_path: W + '\\stolen.pem' }]];
+  for (const [tool, args] of denies) assert.ok(G(tool, args)?.deny, tool + ' ' + JSON.stringify(args));
+  for (const [tool, args] of denies.filter(([tl]) => tl !== 'Grep')) assert.ok(G(tool, args, polOff)?.deny, 'off 模式也擋：' + tool + ' ' + JSON.stringify(args));
+});
+await t('刪除：不管有沒有萬用字元一律擋，叫它列清單給使用者', () => {
+  for (const cmd of ['Remove-Item C:\\Users\\x\\Downloads\\astro-test\\hello.txt', 'Remove-Item C:\\x\\*.log', 'rm -rf C:/x', 'del C:\\x\\a.txt', 'git clean -fdx', 'git rm a.txt',
+    'cmd /c rd /s /q C:\\x', 'node -e "require(\'fs\').rmSync(\'C:/x\',{recursive:true})"', '[System.IO.File]::Delete("C:\\x\\a")', 'Get-ChildItem C:\\x | ri', 'robocopy C:\\empty C:\\x /MIR', 'git reset --hard HEAD~3'])
+    { assert.ok(isDeleteCommand(cmd), cmd); const g = G('PowerShell', { command: cmd }); assert.ok(g?.deny && /清單/.test(g.deny), cmd); assert.ok(astroGate('Bash', { command: cmd })?.deny, '沒有檔案規則時也擋：' + cmd); }
+  for (const cmd of ['Get-ChildItem C:\\x', 'git status', 'git log --oneline', 'echo format is ok', 'Get-Content C:\\docs\\remove-item-notes.txt'])
+    assert.ok(!isDeleteCommand(cmd), cmd);
+});
+await t('C 槽模式：受保護位置要先問；C 槽以外要先問；其他指令照舊先問', () => {
+  for (const [tool, args] of [['Write',{ file_path: 'C:\\Windows\\System32\\drivers\\etc\\hosts' }],
+    ['Write', { file_path: 'C:\\Users\\x\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\run.bat' }], ['Write', { file_path: 'D:\\data\\a.txt' }], ['Read', { file_path: 'D:\\data\\a.txt' }],
+    ['Read', { file_path: '\\\\nas\\share\\a.txt' }], ['Bash', { command: 'git push' }], ['PowerShell', { command: 'Set-Content C:\\x\\a.txt hi' }], ['Bash', { command: 'curl -X POST https://x.com -d @a' }],
+    ['mcp__jarvis__look_at_screen', {}]])
+    assert.ok(G(tool, args)?.ask, tool + ' ' + JSON.stringify(args));
+  assert.equal(pathVerdict('C:\\Users\\x\\Source\\Repo\\jarvis\\astro.mjs', astroFilePolicy({}, { home: H })).v, 'ok', '（測試用的家目錄不是真的 Jarvis 資料夾）');
+  assert.equal(G('Read', { file_path: path.join(path.dirname(new URL(import.meta.url).pathname.slice(1)), '..', 'astro.mjs') }), null, 'Jarvis 自己的程式可以讀');
+  assert.ok(G('Edit', { file_path: path.join(path.dirname(new URL(import.meta.url).pathname.slice(1)), '..', 'astro.mjs') })?.ask, '改 Jarvis 自己的程式要先問');
+});
+await t('off 模式：回到只讀，寫檔只限草稿資料夾', () => {
+  assert.equal(polOff.mode, 'off');
+  assert.equal(G('Read', { file_path: 'C:\\Users\\x\\Documents\\a.txt' }, polOff), null);
+  assert.ok(G('Write', { file_path: 'C:\\Users\\x\\Downloads\\astro-test\\hello.txt' }, polOff)?.ask);
+  assert.ok(G('Edit', { file_path: 'C:\\Users\\x\\Documents\\a.txt' }, polOff)?.ask);
+  assert.equal(G('Write', { file_path: W + '\\draft.md' }, polOff), null);
+});
+await t('排除清單照 astro.json 走（可以加、可以拿掉；astro.json 本身拿不掉）', () => {
+  const p = astroFilePolicy({ fileDeny: [...DEFAULT_FILE_DENY, '~\\Documents\\Private', '*.sqlite'] }, { workDir: W, configFile: H + '\\.jarvis\\astro.json', home: H });
+  assert.ok(astroGate('Read', { file_path: 'C:\\Users\\x\\Documents\\Private\\a.txt' }, W, p)?.deny);
+  assert.ok(astroGate('Read', { file_path: 'C:\\data\\app.SQLITE' }, W, p)?.deny);
+  const p2 = astroFilePolicy({ fileDeny: [] }, { workDir: W, configFile: H + '\\.jarvis\\astro.json', home: H });
+  assert.equal(astroGate('Read', { file_path: 'C:\\proj\\a.pem' }, W, p2), null);
+  assert.ok(astroGate('Read', { file_path: 'C:\\Users\\x\\.jarvis\\astro.json' }, W, p2)?.deny);
+  assert.ok(astroGate('Write', { file_path: 'C:\\Users\\x\\.jarvis\\astro-files.log' }, W, p2)?.deny);
+});
+await t('舊設定檔自動補上 fileAccess=c-drive 和排除清單', () => {
+  const f = path.join(root, 'old.json');
+  fs.writeFileSync(f, JSON.stringify({ enabled: true, token: 'astro_' + 'a'.repeat(43), allowIps: ['1.2.3.4'] }));
+  const c = loadAstroConfig(f), disk = JSON.parse(fs.readFileSync(f, 'utf8'));
+  assert.equal(c.fileAccess, 'c-drive'); assert.equal(disk.fileAccess, 'c-drive');
+  assert.ok(disk.fileDeny.includes('~\\.ssh') && disk.fileDeny.includes('*.p8') && disk.fileReadOnly.length);
+  assert.deepEqual(disk.allowIps, ['1.2.3.4']); assert.equal(disk.token, 'astro_' + 'a'.repeat(43));
+});
+await t('稽核紀錄：每次讀寫都記（時間、工作、檔案、動作、結果），使用者拒絕的也記', async () => {
+  const logFile = path.join(root, 'astro-files.log');
+  const asked = [];
+  const b = { role: 'worker', cfg: { cwd: H }, fromAstro: true, astroWorkDir: W, confirm: async (q) => { asked.push(q); return false; },
+    astroPolicy: () => polC, astroAudit: (tool, args, pol, result, why) => astro.audit(42, tool, args, pol, result, why) };
+  assert.equal(await gateTool(b, 'Read', { file_path: 'C:\\Users\\x\\Documents\\a.txt' }), null);
+  assert.equal(await gateTool(b, 'Write', { file_path: 'C:\\Users\\x\\Downloads\\astro-test\\b.txt', content: 'abc' }), null);
+  assert.equal(await gateTool(b, 'Edit', { file_path: 'C:\\Users\\x\\Downloads\\astro-test\\b.txt', old_string: 'a', new_string: 'b' }), null);
+  assert.equal((await gateTool(b, 'Read', { file_path: 'C:\\Users\\x\\.ssh\\id_rsa' })).decision, 'deny');
+  assert.equal(asked.length, 0, '擋下的不用問');
+  assert.equal((await gateTool(b, 'Bash', { command: 'git push' })).decision, 'deny');
+  const L = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(L.map((x) => [x.action, x.result]), [['read', 'allowed'], ['create', 'allowed'], ['edit', 'allowed'], ['read', 'denied'], ['command', 'refused-by-user']]);
+  assert.ok(L.every((x) => x.at && x.task === 42 && x.tool));
+  assert.equal(L[0].path, 'C:\\Users\\x\\Documents\\a.txt'); assert.equal(L[1].bytes, 3);
 });
 await t('遮金鑰', () => {
   assert.equal(redact('k=ghp_abcdefghijklmnopqrstuvwxyz123'), 'k=[已遮蔽]');
