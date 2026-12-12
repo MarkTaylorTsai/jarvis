@@ -1,6 +1,6 @@
 // 大腦：一個長駐的 Claude Code 工作階段（Claude Agent SDK），用你已登入的訂閱，不用 API key。
 import { EventEmitter } from 'node:events';
-import { astroGate } from './astro.mjs';
+import { astroGate, newAstroCtx, noteAstroWrite } from './astro.mjs';
 import { isLoginError, LOGIN_WHY } from './login.mjs';
 import { query, createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
@@ -253,8 +253,10 @@ export async function gateTool(b, tool, args = {}) {
     let pol = null;
     try { pol = b.astroPolicy ? b.astroPolicy(b.cfg?.cwd) : null; } catch {}
     const audit = (result, why) => { try { b.astroAudit?.(tool, args, pol, result, why); } catch {} };
-    const g = astroGate(tool, args, b.astroWorkDir || '', pol);
-    if (!g) { audit('allowed'); return null; }
+    // 這件工作的狀態：什麼時候開始、寫過哪些可執行檔（執行腳本前要檢查內容）
+    if (!b.astroCtx) b.astroCtx = newAstroCtx();
+    const g = astroGate(tool, args, b.astroWorkDir || '', pol, b.astroCtx);
+    if (!g) { audit('allowed'); noteAstroWrite(b.astroCtx, tool, args, pol); return null; }
     if (g.deny) { audit('denied', g.deny); return { decision: 'deny', reason: g.deny }; }
     // 免確認（config.json 的 agentAutoApprove，主程式接上 b.astroAuto）：不推到手機問，直接放行並記紀錄；
     // 但碰到金鑰類、受保護位置、刪除、付款的（g.ask.hold）直接擋，也不問。
@@ -266,10 +268,12 @@ export async function gateTool(b, tool, args = {}) {
         audit('denied', why); return { decision: 'deny', reason: why };
       }
       audit('allowed-auto', g.ask.speech);
+      noteAstroWrite(b.astroCtx, tool, args, pol);
       return { decision: 'allow', reason: '外部 agent 免確認：自動放行' };
     }
     const ok = b.confirm ? await b.confirm(g.ask.speech, g.ask.detail) : false;
     audit(ok ? 'allowed-by-user' : 'refused-by-user', g.ask.speech);
+    if (ok) noteAstroWrite(b.astroCtx, tool, args, pol);
     return { decision: ok ? 'allow' : 'deny',
       reason: ok ? '使用者本人同意了' : '使用者沒有同意這個動作（或沒有回應）。不要換方法硬做，在回覆裡說這一步沒有執行、需要使用者本人處理。' };
   }

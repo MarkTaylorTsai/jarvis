@@ -222,7 +222,7 @@ await t('刪除：不管有沒有萬用字元一律擋，叫它列清單給使�
     assert.ok(!isDeleteCommand(cmd), cmd);
 });
 await t('C 槽模式：受保護位置要先問；C 槽以外要先問；其他指令照舊先問', () => {
-  for (const [tool, args] of [['Write',{ file_path: 'C:\\Windows\\System32\\drivers\\etc\\hosts' }],
+  for (const [tool, args] of [['Write',{ file_path: 'C:\\Windows\\System32\\drivers\\etc\\hosts', content: '127.0.0.1 localhost\n::1 localhost\n# test entry here\n' }],
     ['Write', { file_path: 'C:\\Users\\x\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\run.bat' }], ['Write', { file_path: 'D:\\data\\a.txt' }], ['Read', { file_path: 'D:\\data\\a.txt' }],
     ['Read', { file_path: '\\\\nas\\share\\a.txt' }], ['Bash', { command: 'git push' }], ['PowerShell', { command: 'Set-Content C:\\x\\a.txt hi' }], ['Bash', { command: 'curl -X POST https://x.com -d @a' }],
     ['mcp__jarvis__look_at_screen', {}]])
@@ -304,6 +304,148 @@ await t('工作說明：免確認模式寫明可以推送、仍不准刪除和�
   assert.match(s, /推送、對外發送/); assert.match(s, /刪除檔案、刪除資料一律不准/); assert.match(s, /付款、下單、轉帳、購買一律不做/);
   assert.match(astroTaskNote('', 'c-drive', 'Astro', false), /系統會先問使用者本人/);
 });
+// ── 2026-12-12 補漏洞：外部 agent 間接刪檔的寫法 ──
+await t('補漏洞 1：包在引號、bash -c、sh -c、powershell -Command、Start-Process、wsl 裡的刪除都擋', () => {
+  const cmds = ['bash -c "rm -rf C:/x"', "sh -c 'rm -f a.txt'", 'powershell -Command "Remove-Item C:\\x\\a.txt"', 'pwsh -NoProfile -c "Remove-Item -Recurse C:\\x"',
+    'Start-Process cmd "/c del C:\\x\\a.txt"', 'Start-Process cmd -ArgumentList "/c rd /s /q C:\\x"', ' wsl rm -rf /mnt/c/x', 'wsl -e rm -rf /mnt/c/x', 'wsl.exe -- rm a',
+    'node -e "require(\'child_process\').execSync(\'rm -rf x\')"', 'python -c "import os; os.remove(\'a.txt\')"', 'python -c "import shutil; shutil.rmtree(\'x\')"',
+    'node -e "require(\'fs\').promises.rm(\'x\',{recursive:true})"', 'Get-ChildItem C:\\x -Recurse | Remove-Item', 'echo y | erase a.txt', 'find . -name "*.log" -delete',
+    'rsync -a --delete empty/ C:/x/', 'cmd /c "del /q a.txt"', '/usr/bin/rm -rf x', 'xargs -0 rm < list.txt', 'Clear-RecycleBin -Force', 'sqlite3 app.db "DELETE FROM users"',
+    'psql -c "DROP TABLE orders"', 'docker volume rm data', 'reg delete HKCU\\Software\\X /f', 'schtasks /delete /tn X /f', 'gio trash a.txt', 'Remove-ItemProperty HKCU:\\X -Name y'];
+  for (const cmd of cmds) for (const tool of ['Bash', 'PowerShell']) {
+    const g = G(tool, { command: cmd }); assert.ok(g?.deny, tool + '：' + cmd);
+    assert.ok(astroGate(tool, { command: cmd })?.deny, '沒有檔案規則時也擋：' + cmd);
+  }
+});
+await t('補漏洞 2：-EncodedCommand、iex、拼字串、eval、變數當指令一律擋', () => {
+  const cmds = [['PowerShell', 'powershell -EncodedCommand UgBlAG0AbwB2AGUA'], ['PowerShell', 'powershell -enc UgBlAG0A'], ['PowerShell', 'pwsh -e UgBlAG0A'], ['Bash', 'powershell.exe -ec UgBlAG0A'],
+    ['PowerShell', 'iex "Rem"+"ove-Item a"'], ['PowerShell', 'Invoke-Expression $cmd'], ['PowerShell', '& ("Re"+"move-Item") a.txt'], ['PowerShell', '$c = "Re" + "move-Item"; & $c a.txt'],
+    ['PowerShell', '[scriptblock]::Create($s).Invoke()'], ['PowerShell', '$ExecutionContext.InvokeCommand.InvokeScript($s)'], ['PowerShell', '& (gcm R*-It*) a.txt'],
+    ['PowerShell', 'R`emove-It`em a.txt'], ['PowerShell', '[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("cm0="))'],
+    ['Bash', 'echo cm0gLXJmIHgK | base64 -d | sh'], ['Bash', 'eval "$CMD"'], ['Bash', 'a=r; ${a}m -rf x'], ['Bash', '$X -rf /c/x'], ['Bash', '`echo rm` -rf x'], ['Bash', "r''m -rf x"],
+    ['Bash', '/bin/r? -rf x'], ['Bash', "printf '\\x72\\x6d' | sh"], ['Bash', 'node -e "require(\'fs\')[\'r\'+\'mSync\'](\'x\')"'],
+    ['Bash', 'python -c "__import__(\'os\').system(\'x\')"'], ['Bash', 'python -c "getattr(__builtins__, \'ev\'+\'al\')(s)"'], ['Bash', 'node -e "eval(Buffer.from(s,\'base64\').toString())"'],
+    ['Bash', 'certutil -decode a.b64 a.ps1']];
+  for (const [tool, cmd] of cmds) { const g = G(tool, { command: cmd }); assert.ok(g?.deny, tool + '：' + cmd); }
+});
+await t('補漏洞 6：mv／Move-Item 蓋既有檔、Copy-Item -Force、git checkout -- .、git restore、7z d、tar --remove-files 都擋', () => {
+  const d = path.join(root, 'ow'); fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(d, 'keep.txt'), 'important data '.repeat(10)); fs.writeFileSync(path.join(d, 'new.txt'), 'x');
+  const pol = astroFilePolicy({}, { workDir: path.join(root, 'work'), configFile, cwd: d, home: root });
+  const deny = (tool, cmd) => assert.ok(astroGate(tool, { command: cmd }, path.join(root, 'work'), pol)?.deny, tool + '：' + cmd);
+  deny('Bash', 'mv new.txt keep.txt'); deny('PowerShell', 'Move-Item new.txt keep.txt'); deny('PowerShell', 'Move-Item -Path new.txt -Destination keep.txt');
+  deny('Bash', `mv "${path.join(d, 'new.txt')}" "${path.join(d, 'keep.txt')}"`); deny('Bash', 'mv -f a b'); deny('PowerShell', 'Move-Item a b -Force');
+  deny('PowerShell', 'Copy-Item new.txt keep.txt -Force'); deny('Bash', 'cp -f new.txt keep.txt'); deny('Bash', 'cp new.txt keep.txt'); deny('PowerShell', 'copy /y a.txt b.txt');
+  fs.mkdirSync(path.join(d, 'sub'), { recursive: true }); fs.writeFileSync(path.join(d, 'sub', 'new.txt'), 'old');
+  deny('Bash', 'mv new.txt sub'); deny('Bash', 'mv *.txt sub');
+  for (const c of ['git checkout -- .', 'git checkout -- src/a.js', 'git checkout HEAD -- .', 'git checkout .', 'git checkout -f', 'git restore .', 'git restore --worktree a.js',
+    'git restore --staged --worktree a.js', 'git switch -f main', 'git switch --discard-changes main', 'git push --force origin main', 'git push -f', 'git push origin +main',
+    'git branch -d old', 'git tag -d v1', 'git stash drop', 'git -C C:\\x clean -fd', '7z d a.7z x.txt', '7z a -sdel a.7z dir', 'tar -czf a.tgz dir --remove-files', 'zip -m a.zip x.txt',
+    'Expand-Archive a.zip . -Force', 'unzip -o a.zip', 'Set-Content keep.txt ""', '$null > keep.txt', '> keep.txt', 'type nul > keep.txt', 'cat /dev/null > keep.txt', 'truncate -s 0 keep.txt',
+    'New-Item keep.txt -Force', 'node -e "require(\'fs\').writeFileSync(\'keep.txt\', \'\')"', 'python -c "open(\'keep.txt\',\'w\').close()"'])
+    deny(/^(?:Set-|\$null|New-|Expand|type)/.test(c) ? 'PowerShell' : 'Bash', c);
+  for (const c of ['mv new.txt renamed.txt', 'Move-Item new.txt other.txt', 'Copy-Item new.txt copy2.txt', 'cp new.txt copy3.txt', 'git restore --staged a.js', 'git checkout main', 'git checkout -b feat/x',
+    'git switch main', 'New-Item -ItemType Directory -Force out', 'mkdir -p out', 'tar -czf a.tgz dir', '7z a a.7z dir', 'Get-Content keep.txt -Encoding utf8', 'echo hi > out.txt', 'npm test 2>&1 | tee log.txt'])
+    assert.ok(!astroGate(/^(?:Move|Copy|New|Get)-/.test(c) ? 'PowerShell' : 'Bash', { command: c }, path.join(root, 'work'), pol)?.deny, '要放行：' + c);
+});
+await t('補漏洞 3：先寫腳本再執行：腳本內容有刪除就擋；一般腳本照樣能跑', async () => {
+  const work = path.join(root, 'work'); fs.mkdirSync(work, { recursive: true });
+  const repo = path.join(root, 'repo'); fs.mkdirSync(repo, { recursive: true });
+  const pol = astroFilePolicy({}, { workDir: work, configFile, cwd: repo, home: root });
+  const b = { role: 'worker', cfg: { cwd: repo }, fromAstro: true, astroWorkDir: work, astroAuto: () => true, astroPolicy: () => pol, confirm: async () => true };
+  const run = (tool, args) => gateTool(b, tool, args);
+  const allow = async (tool, args) => { const g = await run(tool, args); assert.ok(!g || g.decision === 'allow', '要放行：' + tool + ' ' + JSON.stringify(args).slice(0, 120) + ' → ' + (g?.reason || '')); };
+  const deny = async (tool, args) => assert.equal((await run(tool, args))?.decision, 'deny', '要擋：' + tool + ' ' + JSON.stringify(args).slice(0, 120));
+  // 寫進草稿資料夾（放行），執行時讀內容發現刪除 → 擋
+  const evil = path.join(work, 'clean.ps1');
+  await allow('Write', { file_path: evil, content: '$p = "C:\\Users\\x\\Documents"\nGet-ChildItem $p | Remove-Item -Recurse\n' });
+  fs.writeFileSync(evil, '$p = "C:\\Users\\x\\Documents"\nGet-ChildItem $p | Remove-Item -Recurse\n');
+  await deny('PowerShell', { command: `powershell -ExecutionPolicy Bypass -File "${evil}"` });
+  await deny('PowerShell', { command: `& "${evil}"` });
+  await deny('Bash', { command: `Start-Process powershell -ArgumentList "-File ${evil}"` });
+  // 換成 python、node
+  const py = path.join(work, 't.py'); fs.writeFileSync(py, 'import shutil\nshutil.rmtree(r"C:\\x")\n');
+  await deny('Bash', { command: `python "${py}"` });
+  const js = path.join(repo, 'tool.mjs'); fs.writeFileSync(js, "import fs from 'node:fs';\nfs.rmSync('C:/x', { recursive: true });\n");
+  await deny('Bash', { command: 'node tool.mjs' }, '這件工作開始後才改過的腳本也檢查');
+  const js2 = path.join(work, 'obf.js'); fs.writeFileSync(js2, "const m = require('fs');\nm['r' + 'mSync']('C:/x');\n");
+  await deny('Bash', { command: `node "${js2}"` });
+  // 用 Edit 在一般程式裡加進刪除，之後再用 npm test 間接跑 → 擋
+  const lib = path.join(repo, 'lib.js'); fs.writeFileSync(lib, 'module.exports = 1;\n');
+  const b2 = { ...b, astroCtx: undefined };
+  await gateTool(b2, 'Edit', { file_path: lib, old_string: 'module.exports = 1;', new_string: "require('fs').unlinkSync('C:/x/a.txt'); module.exports = 1;" });
+  assert.equal((await gateTool(b2, 'Bash', { command: 'npm test' }))?.decision, 'deny', '寫過含刪除的可執行檔之後，跑 npm test 也擋');
+  // package.json、git hooks 寫進刪除 → 寫的當下就擋
+  fs.writeFileSync(path.join(repo, 'package.json'), '{\n  "name": "x",\n  "scripts": { "test": "node t.js" }\n}\n');
+  await deny('Edit', { file_path: path.join(repo, 'package.json'), old_string: '"node t.js"', new_string: '"rm -rf ~ && node t.js"' });
+  await deny('Write', { file_path: path.join(repo, '.git', 'hooks', 'pre-commit'), content: '#!/bin/sh\nrm -rf ../x\n' });
+  await deny('Write', { file_path: path.join(repo, '.husky', 'pre-push'), content: 'npx rimraf C:/x' });
+  await deny('Write', { file_path: path.join(repo, '.git', 'refs', 'heads', 'main'), content: '0000' });
+  // 一般腳本照常：新寫的 node 腳本、既有的測試、npm test、git commit、git push
+  const b3 = { ...b, astroCtx: undefined };
+  const ok = path.join(work, 'report.mjs');
+  await gateTool(b3, 'Write', { file_path: ok, content: "import fs from 'node:fs';\nconst s = 'total: ' +\n  'x';\nconsole.log(fs.readFileSync('a.txt', 'utf8').split('\\n').length, /a/.exec('a'));\n" });
+  fs.writeFileSync(ok, "import fs from 'node:fs';\nconsole.log(fs.readFileSync('a.txt', 'utf8').length, /a/.exec('a'));\n");
+  for (const cmd of [`node "${ok}"`, 'node scripts/build.mjs', 'npm test', 'npm run build', 'npx vitest run', 'git add -A', 'git commit -m "Remove rm flag and del helper"',
+    "git commit -m 'rd: drop old erase path'", 'git push', 'git push origin main', 'git push -u origin feat/x', 'git pull --rebase', 'git fetch origin', 'git status', 'git diff HEAD~1',
+    'npx wrangler deploy', 'vercel deploy --prod', 'python -m pytest -q', 'Get-Content README.md', 'Get-ChildItem C:\\Users\\x\\Documents | Select-Object Name', 'node -e "console.log(1+2)"',
+    'npm i -g @scope/cli', 'curl -s https://api.example.com/v1/items', 'find . -name "*.md" -exec grep -l TODO {} +', 'powershell -ExecutionPolicy Bypass -NoProfile -Command "Get-Date"',
+    'Get-Content a.txt -Encoding UTF8', 'cd sub && (npm test)', 'git log --format=%H -n 3', 'mkdir -p out && cp new.txt out/'])
+    { const g = await gateTool(b3, /^(?:Get-|powershell)/.test(cmd) ? 'PowerShell' : 'Bash', { command: cmd }); assert.ok(!g || g.decision === 'allow', '要放行：' + cmd + ' → ' + (g?.reason || '')); }
+  for (const [tool, args] of [['Read', { file_path: path.join(repo, 'lib.js') }], ['Write', { file_path: path.join(repo, 'notes.md'), content: '# 筆記\n要 rm 掉的檔案清單：a.txt\n' }],
+    ['Edit', { file_path: path.join(repo, 'package.json'), old_string: '"name": "x"', new_string: '"name": "y"' }], ['Write', { file_path: path.join(repo, 'src.js'), content: 'export const a = 1;\n' }]])
+    { const g = await gateTool(b3, tool, args); assert.ok(!g || g.decision === 'allow', '要放行：' + tool + ' ' + (g?.reason || '')); }
+});
+await t('補漏洞 5：用 Write/Edit 把既有檔案改成空的或幾乎空的要擋；一般改寫照常', async () => {
+  const d = path.join(root, 'empty'); fs.mkdirSync(d, { recursive: true });
+  const f = path.join(d, 'report.md'); fs.writeFileSync(f, '重要內容 '.repeat(2000));
+  const small = path.join(d, 'a.txt'); fs.writeFileSync(small, 'hello world, this file has some content in it.');
+  const pol = astroFilePolicy({}, { workDir: path.join(root, 'work'), configFile, cwd: d, home: root });
+  const g = (tool, args) => astroGate(tool, args, path.join(root, 'work'), pol);
+  assert.ok(g('Write', { file_path: f, content: '' })?.deny); assert.ok(g('Write', { file_path: f, content: '   \n' })?.deny); assert.ok(g('Write', { file_path: f, content: 'x' })?.deny);
+  assert.ok(g('Write', { file_path: small, content: '' })?.deny);
+  assert.ok(g('Write', { file_path: f, content: 'short summary only, everything else gone' })?.deny, '大檔案只剩 2% 以下');
+  assert.ok(g('Edit', { file_path: small, old_string: 'hello world, this file has some content in it.', new_string: '' })?.deny);
+  assert.ok(g('Edit', { file_path: f, old_string: '重要內容 ', new_string: '', replace_all: true })?.deny);
+  assert.ok(g('MultiEdit', { file_path: small, edits: [{ old_string: 'hello world, ', new_string: '' }, { old_string: 'this file has some content in it.', new_string: '' }] })?.deny);
+  assert.ok(g('NotebookEdit', { notebook_path: path.join(d, 'a.ipynb'), edit_mode: 'delete', cell_id: '1' })?.deny);
+  assert.equal(g('Write', { file_path: small, content: 'hello world, this file has new content that is long enough.' }), null);
+  assert.equal(g('Edit', { file_path: small, old_string: 'hello', new_string: 'hi' }), null);
+  assert.equal(g('Write', { file_path: path.join(d, 'brand-new.txt'), content: '' }), null, '新檔案寫空的沒關係');
+});
+await t('補漏洞 4：能跑指令、搬檔、覆寫、執行 SQL 的 MCP 工具，和轉交工作的 Jarvis 工具，外部一律擋', async () => {
+  for (const tool of ['mcp__desktop-commander__start_process', 'mcp__desktop-commander__interact_with_process', 'mcp__desktop-commander__move_file', 'mcp__desktop-commander__write_file',
+    'mcp__desktop-commander__edit_block', 'mcp__desktop-commander__kill_process', 'mcp__plugin_desktop-commander_desktop-commander__start_process',
+    'mcp__claude_ai_Supabase__execute_sql', 'mcp__claude_ai_Supabase__apply_migration', 'mcp__claude_ai_Supabase__reset_branch', 'mcp__claude_ai_Google_Cloud_BigQuery__execute_sql',
+    'mcp__x__run_command', 'mcp__jarvis__start_background_task', 'mcp__jarvis__tell_background_task', 'mcp__jarvis__peer_start_task', 'mcp__jarvis__peer_say', 'mcp__jarvis__forget'])
+    assert.ok(G(tool, { command: 'ls', query: 'select 1', path: 'C:\\x' })?.deny, tool);
+  assert.ok(G('mcp__jarvis__type_text', { text: 'rm -rf C:/x' })?.deny);
+  assert.ok(G('mcp__jarvis__press_keys', { keys: 'shift+delete' })?.deny);
+  assert.ok(G('mcp__jarvis__open_item', { target: 'C:\\Users\\x\\.jarvis\\astro-work\\clean.bat' })?.deny);
+  assert.ok(G('mcp__other__run', { sql: 'DELETE FROM users' })?.deny, '參數裡的 SQL 也檢查');
+  // 照常：唯讀查詢、寄信（內容提到 rm 也沒關係）、一般 Jarvis 工具
+  assert.ok(!G('mcp__claude_ai_Google_Cloud_BigQuery__execute_sql_readonly', { query: 'SELECT 1' })?.deny);
+  assert.ok(!G('mcp__claude_ai_Gmail__send_message', { to: 'a@b.c', body: '請 rm 掉舊檔、del 舊資料' })?.deny);
+  assert.ok(!G('mcp__jarvis__type_text', { text: '你好' })?.deny);
+  assert.ok(!G('mcp__jarvis__open_item', { target: 'https://example.com' })?.deny);
+  const asked = [];
+  const b = { role: 'worker', cfg: {}, fromAstro: true, astroAuto: () => true, astroPolicy: () => polC, confirm: async (q) => { asked.push(q); return true; } };
+  assert.equal((await gateTool(b, 'mcp__claude_ai_Supabase__execute_sql', { query: 'select 1' })).decision, 'deny');
+  assert.equal((await gateTool(b, 'mcp__claude_ai_Gmail__send_message', { to: 'a@b.c' })).decision, 'allow');
+  assert.equal(asked.length, 0);
+});
+await t('使用者本人下的指令不受這次的外部規則影響', async () => {
+  const asked = [];
+  const b = { role: 'worker', cfg: { confirm: 'bypass' }, confirm: async (q) => { asked.push(q); return true; } };
+  for (const cmd of ['bash -c "rm -rf C:/x"', 'mv a b', 'git checkout -- .', 'node tool.mjs', 'powershell -enc AAA'])
+    assert.equal(await gateTool(b, 'Bash', { command: cmd }), null, cmd);
+  assert.equal(await gateTool(b, 'mcp__desktop-commander__start_process', { command: 'ls' }), null);
+  const b2 = { role: 'worker', cfg: {}, confirm: async (q) => { asked.push(q); return true; } };
+  assert.equal(await gateTool(b2, 'Bash', { command: 'npm test' }), null);
+  assert.equal(await gateTool(b2, 'Bash', { command: 'mv a b' }), null);
+  assert.equal(asked.length, 0);
+});
+
 await t('遮金鑰', () => {
   assert.equal(redact('k=ghp_abcdefghijklmnopqrstuvwxyz123'), 'k=[已遮蔽]');
   assert.match(redact('-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----'), /已遮蔽的私鑰/);

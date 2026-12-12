@@ -33,7 +33,7 @@ import { Presence } from './presence.mjs';
 import { LoginWatch, LOGIN_SAY, LOGIN_WHY, claudeExe, readStatus } from './login.mjs';
 import { Line, consentOf, takeTurn, waitingForSet } from './line.mjs';
 import { Phone } from './phone.mjs';
-import { Astro } from './astro.mjs';
+import { Astro, newAstroCtx } from './astro.mjs';
 import { McpServer } from './mcp.mjs';
 import { Apns, resolveApnsConfig } from './apns.mjs';
 import { hearVoice, prepareImage } from './media.mjs';
@@ -1279,6 +1279,7 @@ app.whenReady().then(async () => {
         w.astroPolicy = (cwd) => C.policy(cwd) || null;                       // C 槽讀寫的規則，每次照最新的設定
         w.astroAudit = (tool, args, pol, result, why) => C.audit(task.id, tool, args, pol, result, why);   // 每次讀寫都記進這個用戶端的 files.log
         w.astroAuto = agentAutoApprove;                                      // config.json 的 agentAutoApprove：要問的動作改成自動放行（每次照最新的設定）
+        w.astroCtx = newAstroCtx();                                          // 這件工作寫過的可執行檔、開始時間（執行腳本前檢查內容用）
       }
       else if (peerStarting) { task.peer = peerStarting; w.fromPeer = peer?.o.trust === true ? 'trusted' : true; }
       else if (lineTurn) { task.lineTo = lineTurn.userId; w.fromLine = true; }
