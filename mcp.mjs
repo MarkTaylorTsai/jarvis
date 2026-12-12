@@ -8,7 +8,11 @@
 // - access token 1 小時；refresh token 每用一次就換新的，舊的作廢；舊的又被拿來用（重複使用）就整條撤銷並通知。
 // - 不支援 OAuth 的 agent 可以發一把長效、可撤銷、只能用在 /mcp 的固定權杖（mcpst_）。
 // - 權杖、secret 都只存 SHA-256 雜湊，不存明文。
-// - 不鎖來源 IP（雲端 agent 的位置會變），改成通知：新的 client 第一次連進來、同一個權杖出現在新的國家或網路、短時間大量失敗。
+// - 預設不鎖來源 IP（雲端 agent 的位置會變），改成通知：新的 client 第一次連進來、同一個權杖出現在新的國家或網路、短時間大量失敗。
+//   例外：client 設了 allowIps（例如 claude-duet 只收 Anthropic 公開的出口 IP）就只收清單裡的來源（換權杖 /oauth/token 和 /mcp；
+//   授權頁是使用者自己的瀏覽器開的，不擋）。來源只認經 Cloudflare 通道進來的 CF-Connecting-IP（astro.mjs clientIp），擋下來會記錄並推播。
+// - HTTP 訊息簽章（RFC 9421，Ed25519，httpsig.mjs）：client 登記了 sigKeys 就驗。帶了簽章就一定要對（錯、過期、重放都拒絕）；
+//   沒帶時看 requireSignature：false（第一階段）= 放行但記錄，true（第二階段）= 一律拒絕。/mcp 和 /oauth/token 都適用。
 // - 總開關：clients/mcp.json 的 enabled（scripts/mcp.mjs off）一關，所有外部 agent（MCP 和舊的 /astro）都停，還在跑的工作取消。
 // - 權限：每個 client 是一個 astro.mjs 的 Astro 實例，把關（C 槽讀寫、密鑰類檔案禁止、刪除一律拒絕、其他要使用者同意）、
 //   稽核紀錄、速率限制（一小時 30 件、同時 2 件）都跟 Astro 同一套，各自分開。
@@ -16,7 +20,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Astro, clientIp, readBody, withFileDefaults, writeAstroConfig } from './astro.mjs';
+import { Astro, clientIp, ipAllowed, readBody, withFileDefaults, writeAstroConfig } from './astro.mjs';
+import { verifyRequest, NonceStore } from './httpsig.mjs';
 
 export const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const ACCESS_TTL = 3600e3;
@@ -25,8 +30,14 @@ const CODE_TTL = 5 * 60e3;
 const REQUEST_TTL = 10 * 60e3;
 const FAIL_WINDOW = 10 * 60e3;
 const FAIL_NOTIFY = 10;               // 10 分鐘內失敗幾次就通知（不擋）
-const MAX_PENDING = 3;                // 同一個 client 同時最多幾個等同意的授權請求
-const CODE_TRIES = 5;                 // 同意碼最多輸錯幾次
+const MAX_PENDING = 1;                // 同一個 client 同時只能有一個等同意的授權請求
+const CODE_TRIES = 5;                 // 同一個請求的同意碼最多輸錯幾次
+const CODE_FAIL_MAX = 10;             // 同一個 client 一小時內累計輸錯幾次就鎖
+const CODE_FAIL_WINDOW = 3600e3;
+const CODE_LOCK = 3600e3;             // 鎖多久（存在 mcp.json 的 approvalLockUntil，重開也記得）
+// Anthropic 官方公開的出口 IP（https://platform.claude.com/docs/en/api/ip-addresses「Outbound IP addresses」，2026-12-12 查；沒有 IPv6 出口）。
+// claude.ai 的連接器（Claude Duet）換權杖、呼叫 /mcp 都從這裡出來。清單本身存在各 client 的 allowIps，這裡只用來在同意通知上標示。
+export const ANTHROPIC_EGRESS = ['160.79.104.0/21', '153.61.208.0/20'];
 const MAX_BODY = 256e3;
 export const CLAUDE_CALLBACKS = ['https://claude.ai/api/mcp/auth_callback', 'https://claude.com/api/mcp/auth_callback'];
 
@@ -36,6 +47,8 @@ const eqHash = (a, b) => { try { return a.length === b.length && crypto.timingSa
 const b64sha = (s) => crypto.createHash('sha256').update(String(s)).digest('base64url');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const netOf = (ip) => { const v = String(ip || ''); if (v.includes(':')) return v.split(':').slice(0, 2).join(':') + '::/32'; const p = v.split('.'); return p.length === 4 ? `${p[0]}.${p[1]}.0.0/16` : v; };
+// 檔案版本：修改時間 + 大小（同一毫秒內被寫兩次時只看時間會讀到舊的）
+const stamp = (f) => { try { const st = fs.statSync(f); return st.mtimeMs + ':' + st.size; } catch { return '0'; } };
 const CLIENT_ID_RE = /^[a-z0-9][a-z0-9-]{1,40}$/;
 
 // ── 設定檔：clients/mcp.json（總開關 + client 清單，只有雜湊）──────────────────
@@ -65,11 +78,24 @@ export function rotateSecret(c, id) {
   const secret = rand('mcpcs'); e.secretHash = sha(secret); e.secretSetAt = new Date().toISOString();
   return secret;
 }
-export function addStaticToken(c, id, note = '') {
+export function addStaticToken(c, id, note = '', { days = 0 } = {}) {
   const e = c.clients[id]; if (!e) throw new Error('沒有 ' + id);
   const token = rand('mcpst');
-  e.staticTokens = [...(e.staticTokens || []), { id: crypto.randomBytes(4).toString('hex'), hash: sha(token), createdAt: new Date().toISOString(), note }];
+  e.staticTokens = [...(e.staticTokens || []), { id: crypto.randomBytes(4).toString('hex'), hash: sha(token), createdAt: new Date().toISOString(), note,
+    ...(days > 0 ? { expiresAt: new Date(Date.now() + days * 86400e3).toISOString() } : {}) }];
   return token;
+}
+
+// 登記簽章公鑰（Ed25519，SPKI PEM）。同一個 keyid 不能重複。
+export function addSigKey(c, id, keyid, pem) {
+  const e = c.clients[id]; if (!e) throw new Error('沒有 ' + id);
+  if (!/^[A-Za-z0-9._:-]{1,64}$/.test(keyid)) throw new Error('keyid 只能用英數和 . _ : -');
+  const k = crypto.createPublicKey(String(pem));
+  if (k.asymmetricKeyType !== 'ed25519') throw new Error('只收 Ed25519 公鑰');
+  if ((e.sigKeys || []).some((x) => x.keyid === keyid)) throw new Error('已經有 ' + keyid);
+  const publicKey = k.export({ type: 'spki', format: 'pem' }).toString().trim();
+  e.sigKeys = [...(e.sigKeys || []), { keyid, alg: 'ed25519', publicKey, addedAt: new Date().toISOString() }];
+  return e.sigKeys.at(-1);
 }
 
 // ── 權杖：clients/mcp-tokens.json（只有雜湊）──────────────────────────
@@ -77,12 +103,12 @@ export class TokenStore {
   constructor(file, now = Date.now) { this.file = file; this.now = now; this.d = { families: {} }; this.at = -1; this.fresh(); }
   // 檔案被別人（scripts/mcp.mjs revoke）改過就重新讀，免得舊的記憶體內容把撤銷蓋回去
   fresh() {
-    let m = 0; try { m = fs.statSync(this.file).mtimeMs; } catch {}
+    const m = stamp(this.file);
     if (m === this.at) return;
     try { this.d = JSON.parse(fs.readFileSync(this.file, 'utf8')); this.d.families ||= {}; } catch { this.d = { families: {} }; }
     this.at = m;
   }
-  save() { try { fs.mkdirSync(path.dirname(this.file), { recursive: true }); fs.writeFileSync(this.file, JSON.stringify(this.d), { mode: 0o600 }); this.at = fs.statSync(this.file).mtimeMs; } catch {} }
+  save() { try { fs.mkdirSync(path.dirname(this.file), { recursive: true }); fs.writeFileSync(this.file, JSON.stringify(this.d), { mode: 0o600 }); this.at = stamp(this.file); } catch {} }
   prune() {
     const now = this.now();
     for (const [k, f] of Object.entries(this.d.families)) {
@@ -139,6 +165,7 @@ export class McpServer {
     this.file = path.join(o.dir, 'mcp.json');
     this.events = path.join(o.dir, 'mcp-events.log');
     this.tokens = new TokenStore(path.join(o.dir, 'mcp-tokens.json'), this.now);
+    this.nonces = new NonceStore(path.join(o.dir, 'mcp-nonces.json'), this.now);
     this.base = String(o.publicUrl || 'https://jarvis.marktsai.uk').replace(/\/+$/, '');
     this.resource = this.base + '/mcp';
     this.cfgAt = -1; this.cfgCache = null;
@@ -148,19 +175,23 @@ export class McpServer {
     this.usedCodes = new Map();   // 用過的授權碼雜湊 → famId（被重複使用就撤銷）
     this.fails = [];              // { at, client, ip }
     this.notified = new Map();
+    this.codeFails = new Map();   // client → [輸錯同意碼的時間]
     this.cfg();
     if (!o.noTimer) { this.timer = setInterval(() => this.tick(), 15000); this.timer.unref?.(); }
   }
   cfg() {
-    let m = 0;
-    try { m = fs.statSync(this.file).mtimeMs; } catch {}
-    if (!this.cfgCache || m !== this.cfgAt) { this.cfgCache = loadMcpConfig(this.file); try { this.cfgAt = fs.statSync(this.file).mtimeMs; } catch {} }
+    const m = stamp(this.file);
+    if (!this.cfgCache || m !== this.cfgAt) { this.cfgCache = loadMcpConfig(this.file); this.cfgAt = stamp(this.file); }
     return this.cfgCache;
   }
   saveCfg(c) { saveMcpConfig(this.file, c); this.cfgCache = null; }
   masterOff() { return this.cfg().enabled === false ? '總開關關閉' : ''; }
   // 總開關一關：取消所有外部 agent 還在跑的工作（舊的 /astro 由主程式另外接）
-  tick() { if (this.masterOff()) for (const i of this.insts.values()) if (i.running().length) i.cancelAll('總開關'); this.o.onTick?.(this.masterOff()); }
+  tick() {
+    if (this.masterOff()) for (const i of this.insts.values()) if (i.running().length) i.cancelAll('總開關');
+    for (const i of this.insts.values()) i.sweep().catch(() => {});      // 等回覆超過 24 小時的工作取消
+    this.o.onTick?.(this.masterOff());
+  }
 
   inst(name) {
     const e = this.cfg().clients[name];
@@ -171,7 +202,7 @@ export class McpServer {
         workDir: path.join(this.o.workRoot || path.join(this.o.dir, '..', 'agent-work'), name), auditFile: path.join(this.o.dir, `mcp-${name}-files.log`),
         log: this.log, now: this.now, home: this.o.home, protect: this.o.protect, secrets: this.o.secrets,
         load: () => { const c = this.cfg(), x = c.clients[name] || {}; return { ...x, enabled: c.enabled !== false && x.enabled !== false }; },
-        start: (title, ins) => this.o.start(i, title, ins), cancel: (id) => this.o.cancel(id), notify: (t, b) => this.o.notify?.(t, b, { quiet: true }) });
+        start: (title, ins, opts) => this.o.start(i, title, ins, opts), cancel: (id) => this.o.cancel(id), reply: (id, msg) => this.o.reply?.(id, msg), event: (e) => this.event(e), notify: (t, b) => this.o.notify?.(t, b, { quiet: true }) });
       i.client = name;
       this.insts.set(name, i);
     }
@@ -202,6 +233,35 @@ export class McpServer {
     if (n >= FAIL_NOTIFY) this.alert('fail:' + (client || '?'), 'Jarvis 外部連線失敗很多次', `${client ? '「' + this.label(client) + '」' : '不明的用戶端'} 10 分鐘內驗證失敗 ${n} 次（最近一次來自 ${ip}，${why}）。沒有擋，只是通知你；不是你在設定的話，用 scripts/mcp.mjs 撤銷或換 secret。`);
   }
   label(client) { return this.cfg().clients[client]?.label || client; }
+  // 來源限制：client 有 allowIps 就只收清單裡、而且確實經 Cloudflare 通道進來的來源。擋下來記錄 + 推播（同一個來源一小時一次）。
+  ipOk(client, req, where) {
+    const e = this.cfg().clients[client];
+    const list = Array.isArray(e?.allowIps) ? e.allowIps : [];
+    if (!list.length) return true;
+    const src = clientIp(req);
+    if (src.via === 'cloudflare' && ipAllowed(src.ip, list)) return true;
+    this.fail(client, src.ip, where + ': source not allowed', { via: src.via, country: String(req.headers['cf-ipcountry'] || '').slice(0, 4) });
+    this.event({ type: 'ip-blocked', client, ip: src.ip, via: src.via, where });
+    this.alert(`ipblock:${client}:${src.ip}`, 'Jarvis 擋下不明來源', `有人拿「${this.label(client)}」的身分從 ${src.ip}（${src.via === 'cloudflare' ? String(req.headers['cf-ipcountry'] || '??') : '沒經過 Cloudflare'}）連 ${where}，不在允許的來源清單裡，已經擋下。不是你在測試的話，權杖或 secret 可能外流了，可以用 scripts/mcp.mjs revoke ${client} 撤銷。`);
+    return false;
+  }
+  // 簽章：回傳 null = 放行，否則是拒絕的原因
+  sigCheck(client, req, body, where) {
+    const e = this.cfg().clients[client] || {};
+    const keys = (Array.isArray(e.sigKeys) ? e.sigKeys : []).filter((k) => !k.revoked);
+    const v = verifyRequest(req, body, { keys, base: this.base, nonces: this.nonces, now: this.now });
+    if (v.ok) return null;
+    if (v.absent) {
+      if (e.requireSignature === true) { this.fail(client, clientIp(req).ip, where + ': signature required'); return '這個帳號一定要帶 HTTP 訊息簽章（RFC 9421）'; }
+      if (keys.length) {
+        const now = this.now(), k = 'unsigned:' + client;
+        if (now - (this.notified.get(k) || 0) > 60e3) { this.notified.set(k, now); this.event({ type: 'unsigned', client, ip: clientIp(req).ip, where }); }
+      }
+      return null;
+    }
+    this.fail(client, clientIp(req).ip, where + ': bad signature', { detail: v.why });
+    return v.why;
+  }
   // 驗過權杖之後：第一次連進來、新國家、新網路 → 通知（不擋）
   seen(client, holder, req, ip) {
     const now = new Date(this.now()).toISOString();
@@ -287,6 +347,8 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
     const ip = clientIp(req).ip;
     if (off) return this.html(res, 503, '暫停中', '<h1>Jarvis 的外部連線目前關閉</h1>');
     if (!found || found.e.enabled === false) { this.fail(found?.name, ip, 'authorize: unknown client', { clientId: String(q.get('client_id') ?? '(none)').replace(/[^\w.:-]/g, '?').slice(0, 64) }); return this.html(res, 400, '無法授權', '<h1>無法授權</h1><p>不認得這個 client_id，或它已經停用。</p>'); }
+    const lockUntil = Date.parse(found.e.approvalLockUntil || 0) || 0;
+    if (lockUntil > this.now()) { this.fail(found.name, ip, 'authorize: locked'); return this.html(res, 429, '暫時鎖住', `<h1>這個用戶端的授權暫時鎖住</h1><p>同意碼輸錯太多次，${esc(new Date(lockUntil).toLocaleTimeString('zh-TW', { hour12: false }))} 之後才能再試。</p>`); }
     const redirect = q.get('redirect_uri') || '';
     if (!this.redirectOk(found.e, redirect)) { this.fail(found.name, ip, 'authorize: bad redirect_uri'); return this.html(res, 400, '無法授權', '<h1>無法授權</h1><p>redirect_uri 不在這個 client 允許的清單裡。</p>'); }
     const back = (err, desc) => { const u = new URL(redirect); u.searchParams.set('error', err); if (desc) u.searchParams.set('error_description', desc); if (q.get('state')) u.searchParams.set('state', q.get('state')); u.searchParams.set('iss', this.base); res.writeHead(302, { location: u.toString(), 'cache-control': 'no-store' }); res.end(); };
@@ -301,12 +363,15 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
     const rid = crypto.randomBytes(24).toString('base64url');
     const code = String(crypto.randomInt(0, 1e8)).padStart(8, '0');
     let host = ''; try { host = new URL(redirect).host; } catch {}
+    const src = clientIp(req);
+    const country = src.via === 'cloudflare' ? String(req.headers['cf-ipcountry'] || '').toUpperCase().slice(0, 4) || '??' : '（沒經過 Cloudflare）';
+    const anthropic = src.via === 'cloudflare' && ipAllowed(src.ip, ANTHROPIC_EGRESS);
     const r = { rid, client: found.name, label: found.e.label, redirect, state: q.get('state') || '', challenge, resource: resource || this.resource, scope: q.get('scope') || 'jarvis',
-      codeHash: sha(code), tries: 0, approved: null, at: now, ip, host };
+      codeHash: sha(code), tries: 0, approved: null, at: now, ip, host, country, anthropic };
     this.pending.set(rid, r);
-    this.event({ type: 'authorize-request', client: found.name, ip, host });
+    this.event({ type: 'authorize-request', client: found.name, ip, host, country, anthropic });
     this.log(`MCP：「${found.e.label}」要求授權（跳回 ${host}），等使用者同意`);
-    const ap = this.o.approve?.({ client: found.name, label: found.e.label, redirectHost: host, code, ip });
+    const ap = this.o.approve?.({ client: found.name, label: found.e.label, redirectHost: host, code, ip, country, anthropic });
     r.close = typeof ap?.close === 'function' ? ap.close : null;
     Promise.resolve(ap?.promise ?? ap)
       .then((yes) => { if (r.approved == null && yes === true) { r.approved = true; r.by = 'phone'; this.event({ type: 'authorize-approved', client: r.client, by: 'phone' }); } })
@@ -326,7 +391,7 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
       else if (form.get('code')) {
         const typed = String(form.get('code')).replace(/\D/g, '');
         if (eqHash(sha(typed), r.codeHash)) { r.approved = true; r.by = 'code'; this.event({ type: 'authorize-approved', client: r.client, by: 'code' }); }
-        else { r.tries++; this.fail(r.client, clientIp(req).ip, 'wrong approval code'); if (r.tries >= CODE_TRIES) { r.approved = false; r.by = 'too-many-tries'; } }
+        else { r.tries++; this.fail(r.client, clientIp(req).ip, 'wrong approval code'); if (r.tries >= CODE_TRIES) { r.approved = false; r.by = 'too-many-tries'; } this.codeFail(r.client, clientIp(req).ip); }
       }
     }
     if (r.approved != null) { try { r.close?.(r.approved ? '已經同意了' : '已經拒絕了'); } catch {} r.close = null; }
@@ -348,6 +413,21 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
 <form method="get" action="/oauth/authorize/wait"><input type="hidden" name="rid" value="${esc(rid)}"><button type="submit">我已在手機按了同意，繼續</button></form>
 <p class="muted">這個頁面 10 分鐘內有效。不是你本人要連的話，按拒絕。</p>`);
   }
+  // 同意碼輸錯的總量限制：同一個 client 一小時內累計 CODE_FAIL_MAX 次 → 鎖一小時（存檔），等待中的請求全部作廢，推播通知
+  codeFail(client, ip) {
+    const now = this.now();
+    const list = (this.codeFails.get(client) || []).filter((t) => now - t < CODE_FAIL_WINDOW);
+    list.push(now); this.codeFails.set(client, list);
+    if (list.length < CODE_FAIL_MAX) return;
+    const c = this.cfg(), e = c.clients[client];
+    if (!e) return;
+    const until = new Date(now + CODE_LOCK).toISOString();
+    e.approvalLockUntil = until; this.saveCfg(c);
+    this.codeFails.set(client, []);
+    for (const [k, r] of this.pending) if (r.client === client) { if (r.approved == null) { r.approved = false; r.by = 'locked'; } try { r.close?.('同意碼輸錯太多次，已鎖住'); } catch {} r.close = null; if (k) this.pending.delete(k); }
+    this.event({ type: 'approval-locked', client, ip, until });
+    this.alert('codelock:' + client + ':' + until, 'Jarvis 授權同意碼被猜太多次', `「${this.label(client)}」的授權頁一小時內同意碼輸錯 ${CODE_FAIL_MAX} 次（最近一次來自 ${ip}），已經把它的授權鎖一小時（到 ${new Date(now + CODE_LOCK).toLocaleTimeString('zh-TW', { hour12: false })}）。不是你本人在輸入的話，可能有人在猜同意碼。`, 0);
+  }
   finishAuthorize(res, r) {
     this.pending.delete(r.rid);
     const code = rand('mcpac', 24);
@@ -362,7 +442,7 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
     const ip = clientIp(req).ip;
     const bad = (code, error, desc, client) => { this.fail(client, ip, 'token: ' + error); return this.send(res, code, { error, ...(desc ? { error_description: desc } : {}) }, code === 401 ? { 'www-authenticate': 'Basic realm="jarvis"' } : {}); };
     if (this.masterOff()) return this.send(res, 503, { error: 'temporarily_unavailable' });
-    let raw; try { raw = (await readBody(req, 16e3)).toString('utf8'); } catch { return this.send(res, 400, { error: 'invalid_request' }); }
+    let raw, rawBuf; try { rawBuf = await readBody(req, 16e3); raw = rawBuf.toString('utf8'); } catch { return this.send(res, 400, { error: 'invalid_request' }); }
     let f;
     if (/json/i.test(String(req.headers['content-type'] || ''))) { try { f = new URLSearchParams(Object.entries(JSON.parse(raw || '{}')).map(([k, v]) => [k, String(v)])); } catch { return this.send(res, 400, { error: 'invalid_request' }); } }
     else f = new URLSearchParams(raw);
@@ -370,8 +450,11 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
     const basic = /^Basic\s+(\S+)$/i.exec(String(req.headers.authorization || ''));
     if (basic) { const d = Buffer.from(basic[1], 'base64').toString('utf8'); const i = d.indexOf(':'); if (i > 0) { id = decodeURIComponent(d.slice(0, i)); secret = decodeURIComponent(d.slice(i + 1)); } }
     const found = this.clientById(id);
+    if (found && !this.ipOk(found.name, req, '/oauth/token')) return this.send(res, 403, { error: 'access_denied', error_description: 'source address not allowed' });
     if (!found || found.e.enabled === false || !secret || !eqHash(sha(secret), found.e.secretHash || '')) return bad(401, 'invalid_client', undefined, found?.name);
     const client = found.name, grant = f.get('grant_type');
+    const sigBad = this.sigCheck(client, req, rawBuf, '/oauth/token');
+    if (sigBad) return this.send(res, 401, { error: 'invalid_client', error_description: 'signature: ' + sigBad });
     if (grant === 'authorization_code') {
       const ch = sha(f.get('code') || '');
       const reused = this.usedCodes.get(ch);
@@ -410,7 +493,7 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
     if (token.startsWith('mcpst_')) {
       const h = sha(token), c = this.cfg();
       for (const [name, e] of Object.entries(c.clients)) {
-        const st = (e.staticTokens || []).find((s) => !s.revoked && eqHash(s.hash, h));
+        const st = (e.staticTokens || []).find((s) => !s.revoked && (!s.expiresAt || Date.parse(s.expiresAt) > this.now()) && eqHash(s.hash, h));
         if (st) {
           st.countries ||= []; st.nets ||= [];
           return { client: name, kind: 'static', holder: { key: 'st:' + st.id, get countries() { return st.countries; }, set countries(v) { st.countries = v; }, get nets() { return st.nets; }, set nets(v) { st.nets = v; }, get lastSeenAt() { return st.lastSeenAt; }, set lastSeenAt(v) { st.lastSeenAt = v; }, save: () => this.saveCfg(c) } };
@@ -436,11 +519,17 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
       if (m) this.fail(w?.client, ip, 'mcp: invalid token');
       return this.send(res, 401, { error: m ? 'invalid_token' : 'unauthorized' }, challenge(m ? 'invalid_token' : ''));
     }
+    if (!this.ipOk(w.client, req, '/mcp')) return this.send(res, 403, { error: 'forbidden', error_description: 'source address not allowed' });
     if (req.method !== 'POST') return this.send(res, 405, { error: 'Use POST (this server does not open SSE streams).' }, { allow: 'POST' });
+    let raw;
+    try { raw = await readBody(req, MAX_BODY); }
+    catch (er) { return this.send(res, er.code === 413 ? 413 : 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); }
+    const sigBad = this.sigCheck(w.client, req, raw, '/mcp');
+    if (sigBad) return this.send(res, 401, { error: 'invalid_signature', error_description: sigBad }, challenge('invalid_token'));
     this.seen(w.client, w.holder, req, ip);
     let msg;
-    try { msg = JSON.parse((await readBody(req, MAX_BODY)).toString('utf8')); }
-    catch (er) { return this.send(res, er.code === 413 ? 413 : 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); }
+    try { msg = JSON.parse(raw.toString('utf8')); }
+    catch { return this.send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); }
     const inst = this.inst(w.client);
     const list = Array.isArray(msg) ? msg : [msg];
     const out = [];
@@ -459,7 +548,7 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
         const v = PROTOCOL_VERSIONS.includes(P.protocolVersion) ? P.protocolVersion : PROTOCOL_VERSIONS[0];
         this.event({ type: 'initialize', client: w.client, version: P.protocolVersion, agent: String(P.clientInfo?.name || '').slice(0, 60) });
         return ok({ protocolVersion: v, capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'jarvis', title: 'Jarvis', version: '1.0.0' },
-          instructions: 'Jarvis is a personal assistant on the owner\'s Windows PC. Hand it work with jarvis_message (plain language), then poll jarvis_task_status with the returned id until status is done/failed/cancelled. Deleting files is always refused; pushing, publishing or sending anything outside needs the owner\'s approval on their phone, so some tasks wait or come back refused. Limits: 30 new tasks per hour, 2 running at once.' });
+          instructions: 'Jarvis is a personal assistant on the owner\'s Windows PC. Hand it work with jarvis_message (plain language), then poll jarvis_task_status with the returned id until status is done/failed/cancelled. If status is needs_input, Jarvis is asking you something: read "question" and answer with jarvis_reply (same id); the task then continues from where it stopped. You can also use jarvis_reply to add information to a task that is still running. A task left in needs_input for 24 hours is cancelled. Deleting files is always refused; pushing, publishing or sending anything outside needs the owner\'s approval on their phone, so some tasks wait or come back refused. Limits: 30 new tasks per hour, 2 running at once.' });
       }
       case 'ping': return ok({});
       case 'tools/list': return ok({ tools: TOOLS });
@@ -478,6 +567,7 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
       case 'jarvis_message': return res(await inst.submit({ text: a.text, title: a.title, wait: wait(a.wait, 20) }, 20));
       case 'jarvis_task_status': return res(await inst.status(a.id, wait(a.wait, 0)));
       case 'jarvis_cancel_task': return res(await inst.cancelJob(a.id));
+      case 'jarvis_reply': return res(await inst.reply(a.id, a.text));
       case 'jarvis_health': return res({ code: 200, body: { ok: true, service: 'Jarvis', client: inst.label, running: inst.running().length, limits: { perHour: 30, concurrent: 2, maxTextChars: 8000 } } });
       default: return { content: [{ type: 'text', text: 'Unknown tool: ' + name }], isError: true };
     }
@@ -490,9 +580,13 @@ export const TOOLS = [
     inputSchema: { type: 'object', properties: { text: { type: 'string', description: 'What Jarvis should do (max 8000 characters).' }, title: { type: 'string', description: 'Optional short title (shown to the owner).' }, wait: { type: 'integer', minimum: 0, maximum: 50, description: 'Seconds to wait for the result (default 20).' } }, required: ['text'] },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true } },
   { name: 'jarvis_task_status', title: 'Check a Jarvis task',
-    description: 'Get the status and result of a task started with jarvis_message. status: running | done | failed | cancelled | lost (Jarvis restarted before it finished). Optional `wait` (0-50 s) long-polls until it finishes.',
+    description: 'Get the status and result of a task started with jarvis_message. status: running | needs_input | done | failed | cancelled | lost (Jarvis restarted before it finished). needs_input means Jarvis paused to ask you something: the question is in "question" — answer it with jarvis_reply and the task continues from where it stopped (no reply within 24 hours cancels it). Optional `wait` (0-50 s) long-polls until it finishes or asks a question.',
     inputSchema: { type: 'object', properties: { id: { type: 'string', description: 'Task id from jarvis_message.' }, wait: { type: 'integer', minimum: 0, maximum: 50 } }, required: ['id'] },
     annotations: { readOnlyHint: true, openWorldHint: false } },
+  { name: 'jarvis_reply', title: 'Answer or add to a Jarvis task',
+    description: 'Send text to one of your own tasks. If the task is needs_input, this answers its question and the task continues from where it paused (status goes back to running). If the task is still running, the text is added as extra information and the task carries on with it. Only works on tasks you created; finished tasks cannot take replies. Then keep polling jarvis_task_status.',
+    inputSchema: { type: 'object', properties: { id: { type: 'string', description: 'Task id from jarvis_message.' }, text: { type: 'string', description: 'Your answer or the extra information (max 8000 characters).' } }, required: ['id', 'text'] },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true } },
   { name: 'jarvis_cancel_task', title: 'Cancel a Jarvis task', description: 'Cancel a running task you started.',
     inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },

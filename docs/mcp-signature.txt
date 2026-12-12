@@ -1,0 +1,231 @@
+Jarvis MCP 請求簽章規格（給 Astro）
+HTTP Message Signatures for the Jarvis MCP server — specification for Astro
+版本 1.0　2026-12-12
+
+說明（中文摘要）
+Astro 連 Jarvis 的 MCP 伺服器時，除了原本的 Bearer 權杖，每個請求再用 Ed25519 私鑰簽章（RFC 9421），
+內容用 Content-Digest（RFC 9530，sha-256）保護。Jarvis 已登記 Astro 的公鑰，代號 astro-2026-12。
+分兩階段：第一階段「有帶就驗、驗錯就拒絕、沒帶先放行但記錄」，請 Astro 先實測；
+第二階段改成 astro 帳號沒有有效簽章一律拒絕，等主人確認實測通過後才開。
+本文件不含任何私鑰或權杖。
+
+------------------------------------------------------------------------
+1. Scope
+------------------------------------------------------------------------
+Endpoint:      https://jarvis.marktsai.uk/mcp   (POST, JSON-RPC 2.0, Streamable HTTP, JSON responses)
+Also covered:  https://jarvis.marktsai.uk/oauth/token (only if you use OAuth instead of the fixed token)
+Not signed:    /.well-known/* discovery documents, the browser authorization page.
+Key:           Ed25519. Public key registered on the Jarvis side for account "astro":
+                 keyid = astro-2026-12
+                 -----BEGIN PUBLIC KEY-----
+                 MCowBQYDK2VwAyEAUlfOUDF5lGq40SPM6SClU/Gk/WlAvVE3j1clqn7C1o8=
+                 -----END PUBLIC KEY-----
+               Keep the matching private key on your side only. Never send it anywhere.
+
+------------------------------------------------------------------------
+2. What to send with every request
+------------------------------------------------------------------------
+Authorization:    Bearer <your MCP token>                (unchanged)
+Content-Digest:   sha-256=:<base64 of SHA-256 of the exact body bytes>:
+Signature-Input:  sig1=("@method" "@target-uri" "content-digest" "authorization");created=<unix seconds>;keyid="astro-2026-12";alg="ed25519";nonce="<random>"
+Signature:        sig1=:<base64 of the 64-byte Ed25519 signature>:
+
+Rules
+a) Exactly one signature per request. The label may be any lowercase token; use sig1.
+b) Covered components (required):
+     "@method"          the HTTP method in upper case, e.g. POST
+     "@target-uri"      https://jarvis.marktsai.uk/mcp   (scheme://host/path?query, exactly; no port, no fragment)
+                        Alternative allowed: "@authority" + "@path" (+ "@query" if the URL has a query string).
+     "content-digest"   required for POST/PUT/PATCH
+     "authorization"    required whenever an Authorization header is sent
+   Optional extras you may also cover: "@scheme", "content-type", "mcp-protocol-version".
+   Anything else is rejected — in particular do NOT cover headers that Cloudflare adds or
+   rewrites (host, cf-*, cdn-loop, x-forwarded-*, accept-encoding, content-length,
+   connection, user-agent, via, true-client-ip). Components must not carry parameters (;sf ;key ;bs ;req).
+c) Parameters (all required except expires):
+     created   integer Unix time in seconds when you sign
+     keyid     "astro-2026-12"
+     alg       "ed25519"
+     nonce     16–128 characters from A-Z a-z 0-9 . _ ~ + / = -  ; a fresh random value per request
+     expires   optional integer; if present it must not be in the past
+d) Time window: |server time − created| must be ≤ 300 seconds. Keep your clock in sync (NTP).
+e) Replay protection: a nonce can be used once per key inside the time window. A request that
+   is sent twice (even unchanged) is rejected the second time. Retries must be signed again with
+   a new nonce and a new created.
+f) Content-Digest must be computed over the exact bytes you put on the wire. Serialize the JSON
+   once, hash those bytes, sign, then send those same bytes. Use sha-256 (other algorithms are ignored).
+g) The server always uses https://jarvis.marktsai.uk as the authority for @target-uri / @authority,
+   whatever Host header arrives, so sign the public URL.
+
+------------------------------------------------------------------------
+3. Building the signature base (RFC 9421 §2.5)
+------------------------------------------------------------------------
+One line per covered component, in the same order as in Signature-Input:
+   "<component name>": <value>
+followed by a last line:
+   "@signature-params": <the Signature-Input value after "sig1=", byte for byte>
+Lines are joined with a single LF (\n). No trailing newline. Header values are trimmed of leading
+and trailing spaces. Sign the UTF-8 bytes of this string with Ed25519 (no pre-hashing).
+
+------------------------------------------------------------------------
+4. Worked example (throw-away test key and a fake token, not usable against the server)
+------------------------------------------------------------------------
+Request body (exact bytes):
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"jarvis_health","arguments":{}}}
+
+Headers:
+Authorization: Bearer mcpst_EXAMPLE_TOKEN_NOT_REAL
+Content-Digest: sha-256=:2unKSYtBG/iwQKXCBakn5JZjDKclf9dUIwZMSQcU2wU=:
+Signature-Input: sig1=("@method" "@target-uri" "content-digest" "authorization");created=1765530000;keyid="astro-2026-12";alg="ed25519";nonce="Qm9yZWFsaXMtZXhhbXBsZS1ub25jZQ"
+Signature: sig1=:2S9NLW/Vp+pEfxhnJGVz8Ll0341kbk/1p6QZNlbAri4TA3+9nLCgsWH7JX6WVKOs/wVuKhEasIXIhTKmnv2DCQ==:
+
+Signature base that was signed (5 lines):
+"@method": POST
+"@target-uri": https://jarvis.marktsai.uk/mcp
+"content-digest": sha-256=:2unKSYtBG/iwQKXCBakn5JZjDKclf9dUIwZMSQcU2wU=:
+"authorization": Bearer mcpst_EXAMPLE_TOKEN_NOT_REAL
+"@signature-params": ("@method" "@target-uri" "content-digest" "authorization");created=1765530000;keyid="astro-2026-12";alg="ed25519";nonce="Qm9yZWFsaXMtZXhhbXBsZS1ub25jZQ"
+
+------------------------------------------------------------------------
+5. Server responses
+------------------------------------------------------------------------
+200            accepted
+401            {"error":"invalid_signature","error_description":"<reason>"} — signature present but wrong:
+               bad/missing component, digest mismatch, outside ±300 s, nonce reused, unknown keyid,
+               signature does not verify. In phase 2 also when the signature is missing.
+               (On /oauth/token the error is invalid_client with "signature: <reason>".)
+               A 401 for a bad or expired token looks like before: {"error":"invalid_token"}.
+Phase 1 (now):  unsigned requests still work and are logged; any signature you send must be valid.
+Phase 2 (later, the owner switches it on after your test passes): every request from account
+               "astro" without a valid signature gets 401.
+
+------------------------------------------------------------------------
+6. How to test (phase 1)
+------------------------------------------------------------------------
+1. Call jarvis_health with a signed request → expect HTTP 200.
+2. Send the same signed request again unchanged → expect 401 (nonce reused).
+3. Change one byte of the body but keep the headers → expect 401 (Content-Digest mismatch).
+4. Sign with created = now − 400 → expect 401 (outside the time window).
+5. Tell the owner when 1–4 behave as expected; the owner then turns on phase 2.
+
+------------------------------------------------------------------------
+7. Python reference implementation (needs: pip install cryptography)
+------------------------------------------------------------------------
+Verified on 2026-12-12 against the Jarvis server code with a test key: signed request accepted;
+tampered body, replay and an expired created were rejected.
+
+"""Reference implementation: sign requests to the Jarvis MCP server.
+
+HTTP Message Signatures (RFC 9421) with Ed25519, plus Content-Digest (RFC 9530, sha-256).
+Needs: pip install cryptography   (Python 3.8+, standard library otherwise)
+
+Usage as a library:
+    from astro_sign_example import load_key, signed_headers, call_mcp
+    key = load_key("astro-2026-12.pem")
+    result = call_mcp("https://jarvis.marktsai.uk/mcp", token, key, "astro-2026-12",
+                      {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": "jarvis_health", "arguments": {}}})
+
+Usage from the command line (prints the JSON-RPC response):
+    python astro_sign_example.py --key astro-2026-12.pem --token-file token.txt
+"""
+import argparse
+import base64
+import hashlib
+import json
+import secrets
+import time
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+MCP_URL = "https://jarvis.marktsai.uk/mcp"
+KEY_ID = "astro-2026-12"
+
+
+def load_key(path):
+    with open(path, "rb") as f:
+        key = load_pem_private_key(f.read(), password=None)
+    if not isinstance(key, Ed25519PrivateKey):
+        raise ValueError("the key must be an Ed25519 private key")
+    return key
+
+
+def content_digest(body: bytes) -> str:
+    """RFC 9530 Content-Digest with sha-256: sha-256=:<base64>:"""
+    return "sha-256=:" + base64.b64encode(hashlib.sha256(body).digest()).decode("ascii") + ":"
+
+
+def target_uri(url: str) -> str:
+    """@target-uri: scheme://authority/path?query exactly as the request is sent (no fragment)."""
+    u = urlsplit(url)
+    return f"{u.scheme}://{u.netloc}{u.path or '/'}" + (f"?{u.query}" if u.query else "")
+
+
+def signed_headers(method, url, body, bearer_token, private_key, key_id=KEY_ID,
+                   created=None, nonce=None, label="sig1"):
+    """Return the headers to add: Authorization, Content-Digest, Signature-Input, Signature.
+
+    Covered components, in this order:
+        "@method" "@target-uri" "content-digest" "authorization"
+    """
+    method = method.upper()
+    created = int(time.time()) if created is None else int(created)
+    nonce = nonce or secrets.token_urlsafe(24)          # fresh for every request
+    authorization = f"Bearer {bearer_token}"
+    digest = content_digest(body)
+    params = ('("@method" "@target-uri" "content-digest" "authorization")'
+              f';created={created};keyid="{key_id}";alg="ed25519";nonce="{nonce}"')
+    signature_base = "\n".join([
+        f'"@method": {method}',
+        f'"@target-uri": {target_uri(url)}',
+        f'"content-digest": {digest}',
+        f'"authorization": {authorization}',
+        f'"@signature-params": {params}',
+    ])
+    signature = base64.b64encode(private_key.sign(signature_base.encode("utf-8"))).decode("ascii")
+    return {
+        "Authorization": authorization,
+        "Content-Digest": digest,
+        "Signature-Input": f"{label}={params}",
+        "Signature": f"{label}=:{signature}:",
+    }
+
+
+def call_mcp(url, bearer_token, private_key, key_id, message, send_to=None, timeout=70):
+    """POST one JSON-RPC message, signed. Returns (status, parsed JSON or text).
+
+    send_to: optional different address to actually connect to (testing only); the
+    signature is always made for `url`, which must be the public MCP URL.
+    """
+    body = json.dumps(message, separators=(",", ":")).encode("utf-8")   # sign the exact bytes you send
+    headers = signed_headers("POST", url, body, bearer_token, private_key, key_id)
+    headers.update({"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+    req = urllib.request.Request(send_to or url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            status, raw = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read()
+    try:
+        return status, json.loads(raw or b"null")
+    except ValueError:
+        return status, raw.decode("utf-8", "replace")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Signed jarvis_health call to the Jarvis MCP server")
+    ap.add_argument("--key", required=True, help="Ed25519 private key (PEM)")
+    ap.add_argument("--token-file", required=True, help="file that contains the MCP bearer token")
+    ap.add_argument("--key-id", default=KEY_ID)
+    ap.add_argument("--url", default=MCP_URL)
+    a = ap.parse_args()
+    with open(a.token_file, encoding="utf-8") as f:
+        token = f.read().strip()
+    status, out = call_mcp(a.url, token, load_key(a.key), a.key_id,
+                           {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                            "params": {"name": "jarvis_health", "arguments": {}}})
+    print(status, json.dumps(out, ensure_ascii=False))

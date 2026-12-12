@@ -17,12 +17,16 @@ export class Tasks extends EventEmitter {
 
   running() { return this.list.filter((t) => t.status === 'running'); }
 
-  start(title, instructions) {
+  // 正在等外部 agent 回覆（needs_input）的工作不佔「同時幾件」的名額
+  active() { return this.list.filter((t) => t.status === 'running' && !t.waiting); }
+
+  // opts.canAsk：外部 agent 交辦的工作可以停下來問對方（最後回覆第一行是 ASK_MARK），不算做完，等 resume() 接著做
+  start(title, instructions, opts = {}) {
     title = String(title || '').replace(/\s+/g, ' ').trim().slice(0, 40) || '背景工作';
     instructions = String(instructions || '').trim();
     if (!instructions) throw new Error('沒有寫要做什麼。');
-    if (this.running().length >= this.max) throw new Error(`背景已經有 ${this.max} 件工作在跑，等其中一件做完，或先取消一件。`);
-    const task = { id: this.nextId++, title, instructions, status: 'running', started: Date.now(), ended: 0, result: '', error: '', steps: [], latest: '', changes: 0 };
+    if (this.active().length >= this.max) throw new Error(`背景已經有 ${this.max} 件工作在跑，等其中一件做完，或先取消一件。`);
+    const task = { id: this.nextId++, title, instructions, canAsk: !!opts.canAsk, waiting: null, status: 'running', started: Date.now(), ended: 0, result: '', error: '', steps: [], latest: '', changes: 0 };
     this.list.push(task);
     while (this.list.length > this.keep) {
       const i = this.list.findIndex((t) => t.status !== 'running');
@@ -51,6 +55,16 @@ export class Tasks extends EventEmitter {
     worker.on('tool', (name, input) => { task.steps.push({ at: Date.now(), label: stepLabel(name, input) }); if (task.steps.length > 60) task.steps.shift(); this.emit('step', task); });
     worker.on('done', (r) => {
       if (task.swallow) { task.swallow = false; return; }     // 中途改指示時被打斷的那一輪：不算做完
+      const ask = task.canAsk && r.ok ? askOf(r.result || text) : '';
+      if (ask) {                                                // 要問對方：工作階段留著，等回覆再接著做
+        clearTimeout(task.timer);
+        task.waiting = { question: ask, since: Date.now() };
+        text = '';
+        task.steps.push({ at: Date.now(), label: '等對方回覆：' + ask.replace(/\s+/g, ' ').slice(0, 40) }); if (task.steps.length > 60) task.steps.shift();
+        this.emit('waiting', task);
+        this.emit('step', task);
+        return;
+      }
       finish(r.ok ? 'done' : 'failed', r.result || text, r.ok ? '' : r.error);
     });
     worker.on('error', (e) => finish('failed', text, e.message));
@@ -101,7 +115,24 @@ export class Tasks extends EventEmitter {
   }
 
   // 中途補充或更改：背景那邊先停下手邊的步驟，照新的指示接著做（同一個工作階段，前面做過的它都記得）。
-  async tell(id, message) {
+  // 外部 agent 回覆問題（工作在等回覆）或主動補充資料（工作正在跑）：同一個工作階段接著做，不重頭來。
+  // message 是整段要送給工作者的文字（呼叫的人負責標明來源），回傳 'answered' / 'added' / false
+  async resume(id, message) {
+    const t = this.get(id);
+    message = String(message || '').trim();
+    if (!t || t.status !== 'running' || !t.worker || !message) return false;
+    if (t.waiting) {
+      t.waiting = null;
+      t.steps.push({ at: Date.now(), label: '收到對方回覆，接著做' });
+      this.emit('step', t);
+      t.arm();
+      t.worker.send(message);
+      return 'answered';
+    }
+    return (await this.tell(id, message, { raw: true })) ? 'added' : false;
+  }
+
+  async tell(id, message, { raw = false } = {}) {
     const t = this.get(id);
     message = String(message || '').trim();
     if (!t || t.status !== 'running' || !t.worker || !message) return false;
@@ -116,7 +147,7 @@ export class Tasks extends EventEmitter {
     t.steps.push({ at: Date.now(), label: '收到新的指示：' + message.replace(/\s+/g, ' ').slice(0, 40) });
     this.emit('step', t);
     t.arm();
-    w.send(`使用者中途有新的指示（你剛才做到一半的步驟已經先停下來了）：\n${message}\n\n前面已經做好的部分保留，照這個新的指示調整之後繼續把工作做完；新的指示跟原本的要求衝突時，以新的為準。`);
+    w.send(raw ? message : `使用者中途有新的指示（你剛才做到一半的步驟已經先停下來了）：\n${message}\n\n前面已經做好的部分保留，照這個新的指示調整之後繼續把工作做完；新的指示跟原本的要求衝突時，以新的為準。`);
     return true;
   }
 
@@ -188,4 +219,11 @@ export function taskTools({ tool, z, tasks }) {
     tool('cancel_background_task', '取消一件還在進行的背景工作。', { id: z.number().int() },
       async (a) => text((await tasks.cancel(a.id)) ? `已取消 #${a.id}。` : `#${a.id} 不在進行中。`), opts),
   ];
+}
+
+// 外部 agent 交辦的工作要問對方時，最後回覆的第一行寫這個記號，後面接問題
+export const ASK_MARK = '〔需要回覆〕';
+export function askOf(text) {
+  const m = /^\s*〔需要回覆〕[ \t:：]*([\s\S]*\S)\s*$/.exec(String(text || ''));
+  return m ? m[1].trim().slice(0, 4000) : '';
 }

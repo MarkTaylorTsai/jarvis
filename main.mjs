@@ -1286,6 +1286,8 @@ app.whenReady().then(async () => {
     },
   });
   tasks.on('finished', onTaskFinished);
+  // 外部 agent 交辦的工作停下來問對方（needs_input）：交給那個用戶端，等對方用 jarvis_reply 回答
+  tasks.on('waiting', (t) => { if (!t.astro) return; t.client?.waiting(t); log(`背景工作 #${t.id}「${t.title}」在等 ${t.client?.label || '外部 agent'} 回覆`); });
   if (!TESTING) startPeer();
   if (!TESTING) startPhone();          // 要在大腦之前：大腦的工具清單裡有「傳檔案到手機」
   if (!TESTING) startPatrol();
@@ -1579,17 +1581,20 @@ function startMcp(dataDir) {
     const away = (text) => { const to = awayTargets(); for (const id of to) lineSend({ userId: id }, text); return to.length > 0; };
     mcpServer = new McpServer({ dir: path.join(dataDir, 'clients'), workRoot: path.join(dataDir, 'agent-work'), publicUrl: cfg.mcp?.publicUrl || 'https://jarvis.marktsai.uk',
       log, protect: agentProtect(dataDir), secrets: () => [astro?.cfg().token].filter(Boolean),
-      start: (inst, title, instructions) => { astroStarting = inst; try { return tasks.start(title, instructions); } finally { astroStarting = null; } },
+      start: (inst, title, instructions, opts) => { astroStarting = inst; try { return tasks.start(title, instructions, opts); } finally { astroStarting = null; } },
+      reply: (id, message) => tasks.resume(id, message),                // 外部 agent 回覆問題或補充資料：同一個工作階段接著做
       cancel: (id) => tasks.cancel(id),
       // 通知：電腦跳通知；安全相關的（quiet 以外）也推到手機
       notify: (title, body, o = {}) => { notify(title, body); if (!o.quiet) away(title + '\n' + body); },
       // 授權一定要你本人同意：一次性同意碼推到手機（沒有手機才跳在電腦上），「待你決定」也放一件可以直接按同意
       approve: (r) => {
-        const text = `「${r.label}」要求連到你的 Jarvis（MCP 授權，授權後回到 ${r.redirectHost}）。\n一次性同意碼：${r.code}\n在授權頁輸入同意碼，或在「待你決定」按同意。不是你本人要連的話不用理它，10 分鐘後失效。`;
+        // 來源 = 打開授權頁的瀏覽器（通常是你自己的手機或電腦），讓你分辨是不是本人
+        const from = `來源：${r.ip}（${r.country || '??'}），${r.anthropic ? '在 Anthropic 官方 IP 範圍內（是 Anthropic 的伺服器，不是一般瀏覽器）' : '不在 Anthropic 官方 IP 範圍內'}`;
+        const text = `「${r.label}」（${r.client}）要求連到你的 Jarvis（MCP 授權，授權後回到 ${r.redirectHost}）。\n${from}\n一次性同意碼：${r.code}\n在授權頁輸入同意碼，或在「待你決定」按同意。不是你本人要連的話不用理它，10 分鐘後失效。`;
         if (!away(text)) notify('外部 agent 要求授權', text);
         let done = null;
         const promise = new Promise((resolve) => {
-          done = extras?.consent({ question: `讓「${r.label}」連到 Jarvis？`, detail: `MCP 授權，授權後回到 ${r.redirectHost}`, source: 'chat' }, ({ yes }) => resolve(!!yes)) || null;
+          done = extras?.consent({ question: `讓「${r.label}」連到 Jarvis？`, detail: `MCP 授權（${r.client}），授權後回到 ${r.redirectHost}。來源 ${r.ip}（${r.country || '??'}），${r.anthropic ? '在' : '不在'} Anthropic 官方 IP 範圍內`, source: 'chat' }, ({ yes }) => resolve(!!yes)) || null;
           if (!done) resolve(false);
         });
         return { promise, close: (why) => { try { done?.(why); } catch {} } };

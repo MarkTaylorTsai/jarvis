@@ -105,3 +105,12 @@ Windows 和 Mac 兩台照同一份規格做，設定檔格式相同（各自產�
 ## 10. 和 claude.ai 自訂連接器的對應
 
 claude.ai 支援 OAuth（動態註冊、Client ID Metadata Document、自己的 client id/secret）、固定 header、免驗證。這裡用「自己的 client id/secret」：Settings → Connectors → Add custom connector → URL 填 `https://jarvis.marktsai.uk/mcp` → Advanced settings 填 Client ID / Client Secret → Connect → 在授權頁輸入同意碼。回呼網址 `https://claude.ai/api/mcp/auth_callback`。Claude Duet 沿用帳號裡的連接器。
+
+## 11. 加強防護（2026-12-12）
+
+- **HTTP 訊息簽章**（RFC 9421 + Content-Digest RFC 9530，Ed25519，`httpsig.mjs`）：client 的 `sigKeys`（`[{ keyid, alg: "ed25519", publicKey: PEM }]`）有登記就驗。帶了簽章就一定要對（錯、超出 ±300 秒、nonce 重複都 401）；沒帶時看 `requireSignature`：`false` 第一階段＝放行並在 `mcp-events.log` 記 `unsigned`（同一 client 一分鐘一筆），`true` 第二階段＝一律 401。`/mcp` 和 `/oauth/token` 都適用。nonce 存在 `clients/mcp-nonces.json`，重開也記得。完整規格（給 agent 的）在 `docs/mcp-signature.txt`，Python 參考實作 `docs/astro_sign_example.py`，測試 `node test/sigpytest.mjs <python>`。
+- **來源限制**：client 的 `allowIps`（網段清單）有設就只收經 Cloudflare 通道進來（loopback + CF-Ray + CDN-Loop）的 CF-Connecting-IP 在清單裡的請求；`/oauth/token`、`/mcp` 擋，`/.well-known`、授權頁不擋。擋下 → 403、`ip-blocked` 事件、推播（同一來源一小時一次）。claude-duet 設成 Anthropic 官方出口 IP（`160.79.104.0/21`、`153.61.208.0/20`，https://platform.claude.com/docs/en/api/ip-addresses）。
+- **同意碼總量上限**：同一個 client 同時只能有一個待同意的請求；一小時累計輸錯 10 次 → `approvalLockUntil` 鎖一小時（存檔），等待中的請求作廢，推播通知。同意通知（手機、「待你決定」）會寫 client、來源 IP、國家、是否在 Anthropic 官方 IP 範圍。
+- **固定權杖期限**：`static … --days N` 發有期限的固定權杖（`expiresAt`）；`expiry` 列出不會過期的憑證。
+- **待回覆**：外部 agent 交辦的工作可以停下來問對方（工作者最後回覆第一行寫 `〔需要回覆〕`，tasks.mjs `canAsk`），狀態變 `needs_input`、附 `question`，工作階段留著、不佔同時件數。`jarvis_reply {id, text}` 回答後同一個工作階段接著做；工作還在跑時就是主動補充資料（打斷當下步驟後接著做）。只看得到自己 client 的工作。等回覆超過 24 小時自動取消並記 `needs-input-expired`。
+- 管理指令：`key <名稱> [list|add <keyid> <pem>|revoke <keyid>]`、`require-sig <名稱> on|off`、`allow-ip <名稱> [list|set <網段>…|off]`、`expiry`。

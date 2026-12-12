@@ -9,7 +9,8 @@ import { EventEmitter } from 'node:events';
 import { Phone } from '../phone.mjs';
 import { Tasks } from '../tasks.mjs';
 import { Astro, writeAstroConfig } from '../astro.mjs';
-import { McpServer, loadMcpConfig, saveMcpConfig, addClient, addStaticToken, sha } from '../mcp.mjs';
+import { McpServer, loadMcpConfig, saveMcpConfig, addClient, addStaticToken, addSigKey, sha } from '../mcp.mjs';
+import { signRequest, verifyRequest, contentDigest } from '../httpsig.mjs';
 
 let passed = 0;
 const t = async (name, fn) => { await fn(); passed++; console.log('通過  ' + name); };
@@ -28,15 +29,16 @@ class FakeWorker extends EventEmitter { start() {} send() {} stop() {} async int
 const workers = [];
 const tasks = new Tasks({ makeWorker: () => { const w = new FakeWorker(); workers.push(w); return w; } });
 const notes = [];
-let lastCode = '', approveResolve = null, closed = [];
+let lastReq = null, lastCode = '', approveResolve = null, closed = [];
 const byTask = new Map();
 const mcp = new McpServer({ dir, workRoot: path.join(root, 'work'), publicUrl: 'https://jarvis.example.test', log: () => {}, noTimer: true, home: root, protect: [dir],
-  start: (inst, title, ins) => { const x = tasks.start(title, ins); byTask.set(x.id, inst); return x; }, cancel: (id) => tasks.cancel(id),
+  start: (inst, title, ins, opts) => { const x = tasks.start(title, ins, opts); byTask.set(x.id, inst); return x; }, cancel: (id) => tasks.cancel(id), reply: (id, m) => tasks.resume(id, m),
   notify: (a, b, o = {}) => notes.push((o.quiet ? '[q]' : '') + a + '｜' + b),
-  approve: (r) => { lastCode = r.code; return { promise: new Promise((res) => { approveResolve = res; }), close: (why) => closed.push(why) }; } });
+  approve: (r) => { lastReq = r; lastCode = r.code; return { promise: new Promise((res) => { approveResolve = res; }), close: (why) => closed.push(why) }; } });
 const oldAstro = new Astro({ configFile: path.join(root, 'astro.json'), dataFile: path.join(root, 'astro-tasks.json'), workDir: path.join(root, 'astro-work'), log: () => {},
   start: (title, ins) => tasks.start(title, ins), cancel: (id) => tasks.cancel(id), masterOff: () => mcp.masterOff() });
 tasks.on('finished', (task) => byTask.get(task.id)?.finished(task));
+tasks.on('waiting', (task) => byTask.get(task.id)?.waiting(task));
 const phone = new Phone({ dir: root, name: 'Test', port: 0, log: () => {}, astro: (req, res) => oldAstro.handle(req, res), mcp });
 await phone.start();
 const base = `http://127.0.0.1:${phone.port}`;
@@ -149,7 +151,7 @@ await t('MCP：initialize、tools/list、通知回 202', async () => {
   const n = await req('/mcp', { method: 'POST', headers: { authorization: 'Bearer ' + duetTokens.access_token }, body: { jsonrpc: '2.0', method: 'notifications/initialized' } });
   assert.equal(n.status, 202);
   const l = await rpc(duetTokens.access_token, 'tools/list', {});
-  assert.deepEqual(l.body.result.tools.map((x) => x.name), ['jarvis_message', 'jarvis_task_status', 'jarvis_cancel_task', 'jarvis_health']);
+  assert.deepEqual(l.body.result.tools.map((x) => x.name), ['jarvis_message', 'jarvis_task_status', 'jarvis_reply', 'jarvis_cancel_task', 'jarvis_health']);
   assert.equal((await rpc(duetTokens.access_token, 'nope/nope', {})).body.error.code, -32601);
   assert.equal((await req('/mcp', { headers: { authorization: 'Bearer ' + duetTokens.access_token } })).status, 405);
 });
@@ -249,6 +251,242 @@ await t('把關沿用 Astro 那套：標明 agent 名稱、刪除一律擋、設
   inst.audit(1, 'Read', { file_path: 'C:\\a.txt' }, pol, 'allowed');
   assert.ok(fs.readFileSync(path.join(dir, 'mcp-claude-duet-files.log'), 'utf8').includes('"client":"mcp-claude-duet"'));
 });
+
+// ── 來源限制（claude-duet 只收 Anthropic 出口 IP）─────────────────────────
+const ANTHROPIC = ['160.79.104.0/21', '153.61.208.0/20'];
+{
+  const c = loadMcpConfig(cfgFile);
+  const sec = addClient(c, 'duet2', { label: 'Duet 2' });
+  c.clients.duet2.allowIps = ANTHROPIC; c.clients.duet2.firstSeenAt = new Date().toISOString();
+  saveMcpConfig(cfgFile, c);
+  const id2 = c.clients.duet2.clientId;
+  const tok = mcp.tokens.issue('duet2');
+  await t('來源限制：Anthropic 的出口 IP 照常能用 /mcp', async () => {
+    assert.equal((await rpc(tok.access, 'ping', {}, 1, { ip: '160.79.106.21' })).status, 200);
+    assert.equal((await rpc(tok.access, 'ping', {}, 1, { ip: '153.61.215.1' })).status, 200);
+  });
+  await t('來源限制：別的 IP 拿同一把權杖 → 403，記錄並推播', async () => {
+    const before = notes.length;
+    assert.equal((await rpc(tok.access, 'ping', {}, 1, { ip: '1.2.3.4', country: 'TW' })).status, 403);
+    assert.equal((await rpc(tok.access, 'ping', {}, 1, { ip: '2001:db8::1' })).status, 403);
+    assert.ok(notes.slice(before).some((n) => n.includes('擋下') && n.includes('1.2.3.4') && !n.startsWith('[q]')), '要推播');
+    assert.ok(fs.readFileSync(path.join(dir, 'mcp-events.log'), 'utf8').includes('"type":"ip-blocked","client":"duet2","ip":"1.2.3.4"'));
+  });
+  await t('來源限制：沒經過 Cloudflare 的（CF 標頭不齊）不信任 CF-Connecting-IP → 403', async () => {
+    const r = await fetch(base + '/mcp', { method: 'POST', headers: { authorization: 'Bearer ' + tok.access, 'content-type': 'application/json', 'cf-connecting-ip': '160.79.104.10' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) });
+    assert.equal(r.status, 403);
+  });
+  await t('來源限制：/oauth/token 從別的 IP → 403（不管 secret 對不對）；Anthropic IP 正常驗 secret', async () => {
+    const form = { grant_type: 'refresh_token', refresh_token: tok.refresh, client_id: id2, client_secret: sec };
+    assert.equal((await req('/oauth/token', { method: 'POST', form, ip: '1.2.3.4' })).status, 403);
+    const ok = await req('/oauth/token', { method: 'POST', form, ip: '160.79.104.10' });
+    assert.equal(ok.status, 200);
+  });
+  await t('來源限制：公開的 /.well-known 和授權頁（使用者瀏覽器）不擋', async () => {
+    assert.equal((await req('/.well-known/oauth-protected-resource/mcp', { ip: '1.2.3.4' })).status, 200);
+    assert.equal((await req('/.well-known/oauth-authorization-server', { ip: '1.2.3.4' })).status, 200);
+    const p = pkce();
+    const q = new URLSearchParams({ response_type: 'code', client_id: id2, redirect_uri: CB, state: 's', code_challenge: p.c, code_challenge_method: 'S256' });
+    assert.equal((await req('/oauth/authorize?' + q, { ip: '1.2.3.4' })).status, 302);
+  });
+}
+
+// ── HTTP 訊息簽章（RFC 9421，Ed25519）─────────────────────────────────
+{
+  const BASE = 'https://jarvis.example.test';
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const other = crypto.generateKeyPairSync('ed25519');
+  const c = loadMcpConfig(cfgFile);
+  addClient(c, 'signer', { label: 'Signer' });
+  c.clients.signer.firstSeenAt = new Date().toISOString();
+  const st = addStaticToken(c, 'signer', 'sig test');
+  addSigKey(c, 'signer', 'test-key', publicKey.export({ type: 'spki', format: 'pem' }));
+  assert.throws(() => addSigKey(c, 'signer', 'rsa', crypto.generateKeyPairSync('rsa', { modulusLength: 1024 }).publicKey.export({ type: 'spki', format: 'pem' })));
+  saveMcpConfig(cfgFile, c);
+  const body = (id = 1) => JSON.stringify({ jsonrpc: '2.0', id, method: 'ping' });
+  const send = (headers, b, ip = '198.51.100.7') => fetch(base + '/mcp', { method: 'POST', headers: { ...cf(ip), 'content-type': 'application/json', ...headers }, body: b });
+  const signed = (b, o = {}) => signRequest({ method: 'POST', url: '/mcp', headers: { authorization: 'Bearer ' + st, 'content-type': 'application/json' }, body: b }, { privateKey, keyid: 'test-key', base: BASE, ...o });
+  await t('簽章第一階段：沒帶簽章 → 放行，記一筆 unsigned', async () => {
+    assert.equal((await send({ authorization: 'Bearer ' + st }, body())).status, 200);
+    assert.ok(fs.readFileSync(path.join(dir, 'mcp-events.log'), 'utf8').includes('"type":"unsigned","client":"signer"'));
+  });
+  await t('簽章：正確的簽章 → 200', async () => {
+    const b = body(2); assert.equal((await send(signed(b), b)).status, 200);
+  });
+  await t('簽章：內容被改（Content-Digest 對不上）→ 401', async () => {
+    const b = body(3), h = signed(b);
+    const r = await send(h, body(4)); assert.equal(r.status, 401); assert.match((await r.json()).error_description, /Content-Digest/);
+  });
+  await t('簽章：連 Content-Digest 一起改（簽章對不上）→ 401', async () => {
+    const b = body(5), h = signed(b), b2 = body(6);
+    const r = await send({ ...h, 'content-digest': contentDigest(b2) }, b2); assert.equal(r.status, 401); assert.match((await r.json()).error_description, /簽章驗不過/);
+  });
+  await t('簽章：同一個請求再送一次（重放）→ 401', async () => {
+    const b = body(7), h = signed(b);
+    assert.equal((await send(h, b)).status, 200);
+    const r = await send(h, b); assert.equal(r.status, 401); assert.match((await r.json()).error_description, /重放/);
+  });
+  await t('簽章：created 超過 ±300 秒（過期、未來）→ 401', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    for (const created of [now - 301, now + 301]) { const b = body(8); const r = await send(signed(b, { created }), b); assert.equal(r.status, 401); assert.match((await r.json()).error_description, /超出/); }
+    const b = body(9); assert.equal((await send(signed(b, { created: now - 250 }), b)).status, 200);
+  });
+  await t('簽章：別把鑰匙簽的、不認得的 keyid、換了權杖 → 401', async () => {
+    let b = body(10); assert.equal((await send(signed(b, { privateKey: other.privateKey }), b)).status, 401);
+    b = body(11); assert.equal((await send(signed(b, { keyid: 'nobody' }), b)).status, 401);
+    b = body(12); const h = signed(b); assert.equal((await send({ ...h, authorization: 'Bearer ' + astroStatic }, b)).status, 401);
+  });
+  await t('簽章：沒簽 authorization / content-digest、簽了 Cloudflare 會改的標頭 → 401', async () => {
+    let b = body(13); let r = await send(signed(b, { components: ['@method', '@target-uri', 'content-digest'] }), b); assert.equal(r.status, 401); assert.match((await r.json()).error_description, /authorization/);
+    b = body(14); r = await send(signed(b, { components: ['@method', '@target-uri', 'authorization'] }), b); assert.equal(r.status, 401);
+    b = body(15); r = await send(signRequest({ method: 'POST', url: '/mcp', headers: { authorization: 'Bearer ' + st, 'cf-ray': '8f00000000000000-TPE' }, body: b }, { privateKey, keyid: 'test-key', base: BASE, components: ['@method', '@target-uri', 'content-digest', 'authorization', 'cf-ray'] }), b); assert.equal(r.status, 401); assert.match((await r.json()).error_description, /cf-ray/);
+    b = body(16); assert.equal((await send(signed(b, { components: ['@method', '@authority', '@path', 'content-digest', 'authorization'] }), b)).status, 200);
+  });
+  await t('簽章：alg 不是 ed25519、缺 nonce → 401；只帶 Signature 不帶 Signature-Input → 401', async () => {
+    const b = body(17), h = signed(b);
+    let r = await send({ ...h, 'signature-input': h['signature-input'].replace('alg="ed25519"', 'alg="rsa-pss-sha512"') }, b); assert.equal(r.status, 401);
+    r = await send({ ...h, 'signature-input': h['signature-input'].replace(/;nonce="[^"]+"/, '') }, b); assert.equal(r.status, 401);
+    const { ['signature-input']: _, ...noInput } = signed(body(18)); r = await send(noInput, body(18)); assert.equal(r.status, 401);
+  });
+  await t('簽章第二階段：requireSignature=true → 沒簽章 401、有效簽章 200', async () => {
+    const c2 = loadMcpConfig(cfgFile); c2.clients.signer.requireSignature = true; saveMcpConfig(cfgFile, c2);
+    assert.equal((await send({ authorization: 'Bearer ' + st }, body(19))).status, 401);
+    const b = body(20); assert.equal((await send(signed(b), b)).status, 200);
+    const c3 = loadMcpConfig(cfgFile); c3.clients.signer.requireSignature = false; saveMcpConfig(cfgFile, c3);
+  });
+  await t('簽章：nonce 存檔，重開（新的伺服器實例）後重放還是擋', () => {
+    const b = body(21), h = signed(b);
+    const reqObj = { method: 'POST', url: '/mcp', headers: { ...h } };
+    const keys = loadMcpConfig(cfgFile).clients.signer.sigKeys;
+    assert.equal(mcp.sigCheck('signer', reqObj, Buffer.from(b), '/mcp'), null);
+    const mcp2 = new McpServer({ dir, publicUrl: BASE, noTimer: true, log: () => {} });
+    assert.match(mcp2.sigCheck('signer', reqObj, Buffer.from(b), '/mcp'), /重放/);
+    assert.equal(verifyRequest(reqObj, Buffer.from(b), { keys, base: BASE }).ok, true);   // 不給 nonce 紀錄時只驗簽章本身
+  });
+  await t('固定權杖可以設期限，到期就不能用', async () => {
+    const c4 = loadMcpConfig(cfgFile); const tk = addStaticToken(c4, 'signer', 'short', { days: 1 }); c4.clients.signer.staticTokens.at(-1).expiresAt = new Date(Date.now() - 1000).toISOString(); saveMcpConfig(cfgFile, c4);
+    assert.equal((await send({ authorization: 'Bearer ' + tk }, body(22))).status, 401);
+  });
+}
+
+// ── 同意碼：總量限制、同時只能一個待同意請求、通知上標來源 ─────────────────────
+{
+  const c = loadMcpConfig(cfgFile);
+  addClient(c, 'lockme', { label: 'Lock Me' }); addClient(c, 'srcme', { label: 'Src Me' });
+  saveMcpConfig(cfgFile, c);
+  const lid = c.clients.lockme.clientId, sid = c.clients.srcme.clientId;
+  const auth = (id, ip, country) => { const p = pkce(); const q = new URLSearchParams({ response_type: 'code', client_id: id, redirect_uri: CB, state: 's', code_challenge: p.c, code_challenge_method: 'S256' }); return req('/oauth/authorize?' + q, { ip, country }); };
+  const wrongCode = () => (lastCode === '00000000' ? '11111111' : '00000000');
+  await t('同意通知標出 client、來源 IP、國家、是否在 Anthropic 官方 IP 範圍', async () => {
+    let r = await auth(sid, '1.2.3.4', 'TW');
+    assert.equal(r.status, 302);
+    assert.equal(lastReq.client, 'srcme'); assert.equal(lastReq.ip, '1.2.3.4'); assert.equal(lastReq.country, 'TW'); assert.equal(lastReq.anthropic, false);
+    await req('/oauth/authorize/wait', { method: 'POST', form: { rid: ridOf(r.headers.get('location')), deny: '1' } });
+    r = await auth(sid, '160.79.106.21', 'US');
+    assert.equal(lastReq.anthropic, true);
+    await req('/oauth/authorize/wait', { method: 'POST', form: { rid: ridOf(r.headers.get('location')), deny: '1' } });
+  });
+  await t('同一個 client 同時只能有一個待同意的請求', async () => {
+    const r1 = await auth(lid, '1.2.3.4', 'TW'); assert.equal(r1.status, 302);
+    const r2 = await auth(lid, '1.2.3.4', 'TW'); assert.equal(r2.status, 429);
+    await req('/oauth/authorize/wait', { method: 'POST', form: { rid: ridOf(r1.headers.get('location')), deny: '1' } });
+    assert.equal((await auth(lid, '1.2.3.4', 'TW')).status, 302, '拒絕之後可以再開');
+  });
+  await t('同意碼一小時累計錯 10 次 → 鎖這個 client 一小時、推播；別的 client 不受影響；重開後還鎖著', async () => {
+    // 上一個測試留下一個待同意的請求：錯 5 次作廢，再開一個錯 5 次 → 累計 10
+    const before = notes.length;
+    let pendingRid = [...mcp.pending.values()].find((r) => r.client === 'lockme').rid;
+    for (let i = 0; i < 5; i++) await req('/oauth/authorize/wait', { method: 'POST', form: { rid: pendingRid, code: wrongCode() } });
+    assert.ok(![...mcp.pending.values()].some((r) => r.client === 'lockme'), '錯 5 次這個請求作廢');
+    const r = await auth(lid, '1.2.3.4', 'TW'); assert.equal(r.status, 302, '9 次以前還能開新的');
+    pendingRid = ridOf(r.headers.get('location'));
+    for (let i = 0; i < 5; i++) await req('/oauth/authorize/wait', { method: 'POST', form: { rid: pendingRid, code: wrongCode() } });
+    assert.ok(Date.parse(loadMcpConfig(cfgFile).clients.lockme.approvalLockUntil) > Date.now() + 3500e3, '鎖一小時並存檔');
+    assert.ok(notes.slice(before).some((n) => n.includes('同意碼被猜太多次') && !n.startsWith('[q]')), '要推播');
+    const locked = await auth(lid, '1.2.3.4', 'TW'); assert.equal(locked.status, 429); assert.match(await locked.text(), /鎖住/);
+    const other = await auth(sid, '1.2.3.4', 'TW'); assert.equal(other.status, 302);
+    await req('/oauth/authorize/wait', { method: 'POST', form: { rid: ridOf(other.headers.get('location')), deny: '1' } });
+    const m2 = new McpServer({ dir, publicUrl: 'https://jarvis.example.test', noTimer: true, log: () => {} });
+    assert.ok(Date.parse(m2.cfg().clients.lockme.approvalLockUntil) > Date.now());
+    // 時間過了就解鎖
+    const c5 = loadMcpConfig(cfgFile); c5.clients.lockme.approvalLockUntil = new Date(Date.now() - 1000).toISOString(); saveMcpConfig(cfgFile, c5);
+    assert.equal((await auth(lid, '1.2.3.4', 'TW')).status, 302);
+  });
+}
+
+// ── 待回覆（needs_input）：工作停下來問交辦的 agent，對方用 jarvis_reply 回答後接著做 ─────────
+{
+  const c = loadMcpConfig(cfgFile);
+  addClient(c, 'asker', { label: 'Asker' }); addClient(c, 'nosy', { label: 'Nosy' });
+  c.clients.asker.firstSeenAt = c.clients.nosy.firstSeenAt = new Date().toISOString();
+  const ask = addStaticToken(c, 'asker', 't'), nosy = addStaticToken(c, 'nosy', 't');
+  saveMcpConfig(cfgFile, c);
+  const call = async (tok, name, args, id = 1) => (await rpc(tok, 'tools/call', { name, arguments: args }, id)).body?.result;
+  for (const x of tasks.running()) await tasks.cancel(x.id);      // 前面的測試留下的工作先清掉，免得佔名額
+  let jobId, w;
+  await t('tools/list 有 jarvis_reply；說明文字提到 needs_input', async () => {
+    const r = await rpc(ask, 'tools/list', {}); assert.ok(r.body.result.tools.some((x) => x.name === 'jarvis_reply'));
+    const i = await rpc(ask, 'initialize', { protocolVersion: '2025-06-18' }); assert.match(i.body.result.instructions, /needs_input[\s\S]*jarvis_reply/);
+  });
+  await t('待回覆：工作發問 → 狀態 needs_input 附問題；長輪詢立刻回；不佔同時件數', async () => {
+    const n = workers.length;
+    const r = await call(ask, 'jarvis_message', { text: 'Rename the report', wait: 0 });
+    jobId = r.structuredContent.id; w = workers[n]; w.busy = false;
+    const sent = []; w.send = (m) => sent.push(m); w.sent = sent;
+    assert.match(tasks.list.at(-1).instructions, /〔需要回覆〕/, '工作者知道可以怎麼問');
+    const poll = call(ask, 'jarvis_task_status', { id: jobId, wait: 30 });
+    const t0 = Date.now();
+    w.emit('done', { ok: true, result: '〔需要回覆〕\nWhich folder is the report in?' });
+    const st = (await poll).structuredContent;
+    assert.ok(Date.now() - t0 < 5000);
+    assert.equal(st.status, 'needs_input'); assert.equal(st.question, 'Which folder is the report in?'); assert.equal(st.reply, undefined);
+    assert.equal(tasks.get(tasks.list.at(-1).id).status, 'running', '工作階段還留著');
+    assert.equal(tasks.active().length, 0, '等回覆的不算在跑的件數');
+  });
+  await t('待回覆：別的帳號回覆不了（查不到這件工作）', async () => {
+    const r = await call(nosy, 'jarvis_reply', { id: jobId, text: 'C:/evil' }); assert.equal(r.isError, true); assert.match(r.structuredContent.error, /No such task/);
+    assert.equal((await call(nosy, 'jarvis_task_status', { id: jobId })).structuredContent.error, 'No such task.');
+  });
+  await t('待回覆：jarvis_reply 回答 → 同一個工作階段接著做（不重開工作者）→ 做完拿到結果', async () => {
+    const n = workers.length;
+    const r = await call(ask, 'jarvis_reply', { id: jobId, text: 'It is in D:/reports' });
+    assert.equal(r.structuredContent.status, 'running'); assert.equal(r.structuredContent.accepted, 'answer');
+    assert.equal(workers.length, n, '沒有開新的工作者');
+    assert.match(w.sent.at(-1), /D:\/reports/); assert.match(w.sent.at(-1), /接著做/); assert.match(w.sent.at(-1), /不是使用者本人的指示/);
+    w.emit('done', { ok: true, result: 'Renamed D:/reports/a.txt' });
+    const st = (await call(ask, 'jarvis_task_status', { id: jobId })).structuredContent;
+    assert.equal(st.status, 'done'); assert.equal(st.reply, 'Renamed D:/reports/a.txt');
+  });
+  await t('jarvis_reply：做完的工作不能再回覆；正在跑的工作可以主動補充資料', async () => {
+    assert.equal((await call(ask, 'jarvis_reply', { id: jobId, text: 'more' })).isError, true);
+    const n = workers.length;
+    const r = await call(ask, 'jarvis_message', { text: 'Write a summary', wait: 0 });
+    const w2 = workers[n]; w2.busy = false; const sent = []; w2.send = (m) => sent.push(m);
+    const rr = await call(ask, 'jarvis_reply', { id: r.structuredContent.id, text: 'Use English please' });
+    assert.equal(rr.structuredContent.accepted, 'supplement'); assert.match(sent.at(-1), /主動補充/); assert.match(sent.at(-1), /Use English please/);
+    w2.emit('done', { ok: true, result: 'Summary done' });
+    assert.equal((await call(ask, 'jarvis_task_status', { id: r.structuredContent.id })).structuredContent.status, 'done');
+  });
+  await t('待回覆超過 24 小時：自動取消並記錄', async () => {
+    const n = workers.length;
+    const r = await call(ask, 'jarvis_message', { text: 'Another job', wait: 0 });
+    workers[n].emit('done', { ok: true, result: '〔需要回覆〕 Which one?' });
+    const inst = mcp.inst('asker'), j = inst.jobs.get(r.structuredContent.id);
+    assert.equal(j.status, 'needs_input');
+    await inst.sweep(); assert.equal(j.status, 'needs_input', '還沒到 24 小時');
+    j.askedAt = Date.now() - 24 * 3600e3 - 1000;
+    await inst.sweep();
+    const st = (await call(ask, 'jarvis_task_status', { id: j.id })).structuredContent;
+    assert.equal(st.status, 'cancelled'); assert.match(st.error, /24 hours/);
+    assert.ok(fs.readFileSync(path.join(dir, 'mcp-events.log'), 'utf8').includes('"type":"needs-input-expired","client":"asker"'));
+    assert.equal(tasks.running().filter((x) => x.title.includes('Another')).length, 0, '背後的工作也取消了');
+  });
+  await t('一般（非外部）背景工作最後回覆就算寫了記號也照常算做完', async () => {
+    const n = workers.length; const x = tasks.start('local', 'do it');
+    workers[n].emit('done', { ok: true, result: '〔需要回覆〕 hmm' });
+    assert.equal(x.status, 'done');
+  });
+}
 
 await phone.stop?.();
 console.log(`\nMCP 伺服器：${passed} 項全部通過`);
