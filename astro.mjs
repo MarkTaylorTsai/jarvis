@@ -16,6 +16,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -159,13 +160,14 @@ const READ_CMDS = new Set(['get-childitem', 'gci', 'ls', 'dir', 'get-content', '
   'measure-object', 'measure', 'select-object', 'select', 'sort-object', 'sort', 'format-table', 'ft', 'format-list', 'fl', 'get-date', 'get-location', 'pwd',
   'rg', 'grep', 'head', 'tail', 'wc', 'echo', 'write-output', 'get-filehash', 'get-psdrive', 'get-volume', 'resolve-path', 'split-path', 'join-path',
   'out-string', 'convertfrom-json', 'convertto-json', 'cut', 'tr', 'file', 'stat', 'du', 'df', 'whoami', 'git']);
-const GIT_READ = /^git\s+(?:-C\s+\S+\s+)?(?:status|log|diff|show|rev-parse|ls-files|blame|shortlog|describe|branch(?:\s+(?:-a|-r|--list|-v|-vv))*\s*$)/i;
+const GIT_READ = /^git\s+(?:-C\s+\S+\s+)?(?:status|log|diff|show|rev-parse|ls-files|blame|shortlog|describe|grep|branch(?:\s+(?:-a|-r|--list|-v|-vv))*\s*$)/i;
 
 export function shellReadOnly(cmd) {
   const c = String(cmd || '').trim();
   if (!c || c.length > 400) return false;
   if (/[>;&`{}$\n\r]|@\(|\|\|/.test(c)) return false;       // 轉向寫檔、串指令、子指令、腳本區塊、變數（環境變數裡可能有金鑰）都不算只讀
   if (/\s-(?:exec|delete|ok|o)\b|\s--(?:output|exec|pre|pre-glob)\b|\benv:/i.test(c)) return false;
+  if (/\s-c(?:\s|=)|--config-env|--exec-path|--git-dir|--work-tree|--ext-diff|--textconv/.test(c)) return false;   // git -c 設定、會叫外部程式的參數
   for (const seg of c.split('|')) {
     const s = seg.trim();
     const w = (s.split(/\s+/)[0] || '').toLowerCase().replace(/\.exe$/, '');
@@ -214,11 +216,30 @@ export const DEFAULT_FILE_READONLY = [
 ];
 const JARVIS_DIR = path.win32.dirname(fileURLToPath(import.meta.url));
 
+// 同一個位置的其他寫法都換成 C:\… 再比：\\?\C:\、\\.\C:\、\\localhost\C$\、\\本機名稱\c$\、$HOME、$env:USERPROFILE、
+// 結尾多的點和空白（Windows 開檔時會自動拿掉）。換不掉的網路路徑留原樣（不在 C 槽，算 outside）。
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1', '0:0:0:0:0:0:0:1', String(os.hostname() || '').toLowerCase()].filter(Boolean));
 const winAbs = (p, base, home) => {
   let s = String(p || '').trim().replace(/^["']|["']$/g, '');
   if (!s) return '';
-  s = s.replace(/^~(?=$|[\\/])/, home).replace(/^%USERPROFILE%/i, home).replace(/^\/([a-zA-Z])(?=\/|$)/, '$1:');   // ~、%USERPROFILE%、Git Bash 的 /c/...
-  return path.win32.resolve(base || home, s);
+  s = s.replace(/^\$\{?(?:env:)?(?:HOME|USERPROFILE)\}?(?=$|[\\/])/i, home).replace(/^%(?:USERPROFILE|HOME)%/i, home).replace(/^%HOMEDRIVE%%HOMEPATH%/i, home)
+    .replace(/^~(?=$|[\\/])/, home).replace(/^\/([a-zA-Z])(?=\/|$)/, '$1:');   // ~、%USERPROFILE%、$HOME、Git Bash 的 /c/...
+  s = s.replace(/\//g, '\\');
+  s = s.replace(/^\\\\[?.]\\UNC\\/i, '\\\\').replace(/^\\\\[?.]\\(?=[a-z]:)/i, '').replace(/^\\\\\?\\GLOBALROOT\\/i, '\\\\');
+  const unc = s.match(/^\\\\([^\\]+)\\([a-z])\$(?=\\|$)/i);
+  if (unc && LOCAL_HOSTS.has(unc[1].toLowerCase())) s = unc[2] + ':' + s.slice(unc[0].length);
+  const r = path.win32.resolve(base || home, s);
+  return r.split('\\').map((seg, i) => (i === 0 ? seg : seg.replace(/[. ]+$/, '') || seg)).join('\\');
+};
+// 實際的位置：短檔名（PROGRA~1）、junction、符號連結都解開（存在的最長前段用 realpath）
+const realAbs = (abs) => {
+  let cur = abs, rest = '';
+  for (let i = 0; i < 64 && cur; i++) {
+    try { const r = fs.realpathSync.native(cur); return rest ? path.win32.join(r, rest) : r; } catch {}
+    const up = path.win32.dirname(cur); if (up === cur) break;
+    rest = rest ? path.win32.join(path.win32.basename(cur), rest) : path.win32.basename(cur); cur = up;
+  }
+  return abs;
 };
 const globRe = (g) => new RegExp('^' + g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i');
 function compileList(list, home) {
@@ -251,6 +272,16 @@ export function astroFilePolicy(c = {}, { workDir = '', configFile = '', cwd = '
 export function pathVerdict(p, pol, base) {
   const abs = winAbs(p, base || pol.cwd, pol.home);
   if (!abs) return { abs, v: 'ok' };
+  // 寫的路徑和實際位置（解開短檔名、junction、連結之後）都判一次，取比較嚴的
+  let real = abs; try { real = realAbs(abs); } catch {}
+  if (real && real.toLowerCase() !== abs.toLowerCase()) {
+    const rank = { deny: 3, readonly: 2, outside: 1, ok: 0 };
+    const a = pathVerdict1(abs, pol), b = pathVerdict1(real, pol);
+    return rank[b.v] > rank[a.v] ? { ...b, abs } : a;
+  }
+  return pathVerdict1(abs, pol);
+}
+function pathVerdict1(abs, pol) {
   const inWork = pol.workDir && under(abs.toLowerCase(), pol.workDir.toLowerCase());
   if (listHit(abs, pol.hardDeny)) return { abs, v: 'deny', why: '外部用戶端的設定和紀錄' };
   if (inWork) {   // 自己的草稿資料夾（在 .jarvis 裡面）：只看檔名樣式
@@ -274,25 +305,24 @@ function rootCoversDenied(abs, pol) {
 // 刪除類的指令（不管有沒有萬用字元）：Astro 的工作一律不准直接刪。
 const DELETE_CMD = new RegExp([
   // 指令開頭（行首、管線、分號、cmd /c、xargs、ForEach 區塊之後）的刪除指令
-  String.raw`(?:^|[;&|({` + '`' + String.raw`]\s*|\bcmd(?:\.exe)?\s+\/[ck]\s+|\bxargs\s+(?:-\S+\s+)*|-exec\s+|\bsudo\s+)(?:remove-item|ri|rm|rmdir|rd|del|erase|unlink|shred|clear-content|clc|clear-item|cli|clear-recyclebin|format-volume|format|cipher)(?:\.exe)?(?=$|[\s;&|)"'` + '`' + ']|/)',
+  String.raw`(?:^|[;&|({\n` + '`' + String.raw`]\s*|\bcmd(?:\.exe)?\s+\/[ck]\s+|\bxargs\s+(?:-\S+\s+)*|-exec\s+|\bsudo\s+)(?:remove-item|ri|rm|rmdir|rd|del|erase|unlink|shred|clear-content|clc|clear-item|cli|clear-recyclebin|format-volume|format|cipher)(?:\.exe)?(?=$|[\s;&|)"'` + '`' + ']|/)',
   String.raw`\bgit\s+(?:-C\s+\S+\s+)?(?:rm|clean|reset\s+--hard|stash\s+(?:drop|clear)|branch\s+-[dD]|push\s+[^|;&]*(?:--delete|\s:\S))\b`,
   String.raw`\b(?:rmSync|unlinkSync|rmdirSync|rimraf|shutil\.rmtree|os\.(?:remove|unlink|rmdir|removedirs)|fs\.(?:promises\.)?(?:rm|unlink|rmdir)\w*|Path\([^)]*\)\.unlink|Remove-ItemProperty)\b`,
-  String.raw`\brobocopy\b[^|;&]*\/(?:mir|purge)\b`, String.raw`(?:\.|::)Delete\s*\(`, String.raw`\b(?:DeleteFile|SHFileOperation)\b`,
+  String.raw`\brobocopy\b[^|;&]*\/(?:mir|purge)\b`, String.raw`(?:\.|::)Delete\w*\s*\(`, String.raw`\b(?:DeleteFile|SHFileOperation)\b`,
 ].join('|'), 'i');
 // 外部 agent 專用的加強比對（這整段只在外部 agent 的把關裡用，使用者本人下的指令不走這裡）：
 // 1. 刪除指令出現在任何「指令的位置」都算：包在引號裡的 bash -c "rm …"、powershell -Command "Remove-Item …"、
 //    Start-Process cmd "/c del …"、wsl rm -rf …、陣列裡的 'rm'。
-const sp = String.raw`(?:^|[\s;&|({\[,="'/\\` + '`' + String.raw`])`, ep = String.raw`(?:\.exe)?(?=$|[\s;&|)\],"'` + '`' + String.raw`])`;
+const sp = String.raw`(?:^|[\s;&|({\[,="'/\\!` + '`' + String.raw`])`, ep = String.raw`(?:\.exe)?(?=$|[\s;&|)\],"'` + '`' + String.raw`])`;
 const DELETE_WORD = new RegExp(sp + String.raw`(?:rm|rmdir|rd|del|erase|ri|unlink|shred|srm|deltree|trash|trash-put|remove-item|clear-content|clear-item|clear-recyclebin)` + ep, 'i');
 // 2. 刪除、清空、覆寫的其他寫法（指令和腳本內容共用）
 const DELETE_MORE = new RegExp([
-  sp + String.raw`(?:Remove-|Uninstall-|Clear-(?!Host\b))\w+(?![\w.-])`, String.raw`\bformat(?:\.com)?\s+[a-z]:`, String.raw`\bdiskpart\b`, String.raw`\bgio\s+(?:trash|remove)\b`,
+  String.raw`(?:^|[\s;&|({\[,="'!` + '`' + String.raw`])(?:Remove-|Uninstall-|Clear-(?!Host\b))\w+(?![\w.-])`, String.raw`\bformat(?:\.com)?\s+[a-z]:`, String.raw`\bdiskpart\b`, String.raw`\bgio\s+(?:trash|remove)\b`,
   String.raw`\bfind\b[^|;&\n]*\s-delete\b`, String.raw`\brsync\b[^|;&\n]*--(?:delete\S*|remove-source-files)\b`,
   String.raw`\b(?:vssadmin|wmic|bcdedit|reg|schtasks|sc|net|wsl)(?:\.exe)?\b[^|;&\n]*\s[/-]{0,2}(?:delete|unregister)\b`,
   // 清空檔案
   String.raw`(?:^|[;|\n]\s*|&&\s*)>\s*\S`, String.raw`\$null\s*>`, String.raw`\btype\s+nul\s*>`, String.raw`/dev/null\s*>`, String.raw`\bcp\s+/dev/null\b`, String.raw`\btruncate\s+-s`,
   String.raw`\bfsutil\s+file\s+setzerodata\b`, String.raw`\bSet-Content\b[^|;&\n]*?(?:-Value\s*)?(?:''|""|\$null)\s*(?:$|[;&|)\n])`,
-  String.raw`\bNew-Item\b(?![^|;&\n]*-ItemType\s+['"]?(?:Directory|d)\b)[^|;&\n]*-Force\b`,
   String.raw`\b(?:truncateSync|ftruncateSync|ftruncate|truncate)\s*\(`, String.raw`\bWriteAll(?:Text|Bytes|Lines)\s*\([^,()]+,\s*(?:''|""|\$null|\[string\]::Empty|\@\(\))\s*\)`,
   String.raw`\bwrite(?:FileSync|File|_text|_bytes)\s*\([^,()]*,?\s*(?:''|""|` + '``' + String.raw`|b''|b"")\s*[,)]`, String.raw`open\([^)]*['"]w\+?b?['"]\s*\)\s*\.close\(`,
   // 覆寫既有檔
@@ -308,7 +338,35 @@ const DELETE_MORE = new RegExp([
   String.raw`\bDROP\s+(?:TABLE|DATABASE|SCHEMA|VIEW|INDEX|COLUMN|USER|ROLE)\b`, String.raw`\bTRUNCATE\s+(?:TABLE\b|\w+\s*;)`, String.raw`\bDELETE\s+FROM\b`, String.raw`\bALTER\s+TABLE\b[^;\n]*\bDROP\b`,
   String.raw`\bdocker\s+(?:rm|rmi|(?:volume|image|container|network|system|builder)\s+(?:rm|prune))\b`, String.raw`\bnpm\s+cache\s+clean\b`,
   // 程式語言的刪除 API（含方法呼叫的寫法）
-  String.raw`\b(?:rmtree|removedirs|RemoveAll|remove_dir_all|remove_file|send2trash|DeleteFolder|DeleteFile|SHFileOperation)\b`, String.raw`\.(?:unlink|rmdir|rm|rmSync|unlinkSync|rmdirSync)\s*\(`,
+  String.raw`\b(?:rmtree|removedirs|RemoveAll|remove_dir_all|remove_file|send2trash|DeleteFolder|DeleteFile|SHFileOperation|emptyDirSync|emptyDir|removeSync)\b`, String.raw`\.(?:unlink|rmdir|rm|rmSync|unlinkSync|rmdirSync)\s*\(`,
+  // 先拿出來再呼叫：from os import remove、const { rm } = require('fs')、import { unlink } from 'fs/promises'、fs['rm'](…)、單獨呼叫 rm(…)
+  String.raw`\bfrom\s+(?:os|shutil|pathlib|send2trash|subprocess)\s+import\b[^\n]*\b(?:remove|unlink|rmdir|removedirs|rmtree|send2trash)\b`,
+  String.raw`\{[^}]*\b(?:rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync|truncate|truncateSync|ftruncate\w*|remove|removeSync)\b[^}]*\}\s*=\s*(?:require\b|await\s+import\b|import\b|process\.binding\b|\w+\b)`,
+  String.raw`\bimport\s*\{[^}]*\b(?:rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync|truncate\w*|remove\w*|emptyDir\w*)\b[^}]*\}\s*from\b`,
+  String.raw`\[\s*['"` + '`' + String.raw`](?:rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync|remove|removeSync|rmtree|truncate\w*|emptyDir\w*|Delete)['"` + '`' + String.raw`]\s*\]`,
+  String.raw`(?<![.\w$-])(?:rm|unlink|rmdir|rmSync|unlinkSync|rmdirSync)\s*\(`,
+  // 解除安裝程式（整個程式資料夾會被刪掉）
+  // PowerShell 方法呼叫、殼層物件（資源回收筒）、其他語言
+  String.raw`(?:%|\bForEach-Object|\bforeach)\s+(?:-MemberName\s+)?['"]?Delete\b`, String.raw`\bInvokeVerb(?:Ex)?\s*\(\s*['"]?delete`, String.raw`\bShell\.Application\b|\bMoveHere\b|\bNamespace\s*\(\s*(?:10|0x0?a)\s*\)`,
+  String.raw`\bimport\s+(?:os|shutil|pathlib|send2trash)\s+as\b`, String.raw`\bos\s*\.\s*(?:remove|unlink|rmdir|removedirs)\b`, String.raw`\bshutil\s*\.\s*rmtree\b`,
+  String.raw`\.(?:rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync)\s*\.\s*(?:call|apply|bind)\b`, String.raw`\.(?:unlink|rmdir|unlinkSync|rmdirSync|rmSync)\b(?![\w-])`, String.raw`\.rm\b(?=\s*(?:[;,)\].(]|$))`,
+  String.raw`\bFileUtils\s*\.\s*(?:rm\w*|remove\w*)`, String.raw`\b(?:File|Dir|FileUtils)\.(?:delete|unlink|rmdir)\b`, String.raw`\bremove_tree\b`,
+  String.raw`\bnpx(?:\.cmd)?\b[^|;&\n]*\s(?:del-cli|del|trash-cli|trash|rimraf|shx|fse)(?=\s|$)`,
+  String.raw`\$\{[a-z]:[^}]*\}\s*=`, String.raw`\[(?:System\.)?IO\.(?:File|FileInfo|Directory)\]::(?:Create|Copy|Move|Replace|OpenWrite|Open|WriteAll\w*|Encrypt)\s*\(`,
+  // 清空、截斷
+  String.raw`\bsed\b[^|;&\n]*\s-i\S*\s+(?:-e\s+)?['"]?(?:\d+,)?(?:\d+|\$)?d['"]?(?=\s)`, String.raw`\btruncate\s+(?:-s|--size|-r|--reference)\b`, String.raw`\btruncate\s+(?:q\W|['"$]|\w+\s*,\s*0)`,
+  String.raw`\bfsutil(?:\.exe)?\s+(?:file\s+(?:seteof|setvaliddata|createnew)|hardlink)\b`,
+  // 連結（junction、符號連結）：之後經由連結寫檔就看不出真正的位置
+  String.raw`\bmklink\b`, String.raw`\bln\b[^|;&\n]*\s-\w*[sfn]`, String.raw`\bNew-Item\b[^|;&\n]*-(?:ItemType|Type|it)\s+['"]?(?:Junction|SymbolicLink|HardLink)\b`,
+  // 封存檔解開時蓋掉既有檔
+  String.raw`\b7z[ar]?(?:\.exe)?\b[^|;&\n]*\s-ao[as]\b`,
+  // git 其他會丟掉內容或改寫歷史的
+  String.raw`\bgit\b[^|;&\n]*\s(?:rm|clean)(?=\s|$)`, String.raw`\bgit\b[^|;&\n]*\s(?:checkout-index|read-tree|lfs\s+prune|maintenance\s+run)\b`, String.raw`\bgit\b[^|;&\n]*\ssubmodule\s+deinit\b`,
+  String.raw`\bgit\b[^|;&\n]*\sgc(?=\s|$)`,
+  String.raw`\bgit\b[^|;&\n]*\sremote\s+(?:remove|rm|prune)\b`, String.raw`\bGIT_[A-Z_]+\s*=|\$env:GIT_[A-Z_]+`,
+  // 遠端的刪除（API 用 DELETE 方法、資料庫重設、清掉 volume）
+  String.raw`(?:-X|--request|--method|-Method)\s*['"]?DELETE\b`, String.raw`\b(?:migrate|db)\s+reset\b`, String.raw`\bdown\b[^|;&\n]*\s(?:-v|--volumes|--rmi)\b`, String.raw`\b(?:FLUSHALL|FLUSHDB)\b`,
+  String.raw`\bwinget(?:\.exe)?\s+(?:uninstall|remove|rm)\b`, String.raw`\bmsiexec(?:\.exe)?\b[^|;&\n]*\s[/-](?:x|uninstall)\b`, String.raw`\b(?:choco|scoop)(?:\.exe)?\s+(?:uninstall|remove)\b`,
 ].join('|'), 'i');
 // 3. 看不出實際內容的寫法（編碼、拼字串、eval/iex）：外部來的一律擋
 const OBFUSCATED = new RegExp([
@@ -318,9 +376,17 @@ const OBFUSCATED = new RegExp([
   String.raw`String\.fromCharCode|\[char\]\s*\d|\[char\[\]\]|\bchr\s*\(|__import__|\bimportlib\b|\bgetattr\s*\(`, String.raw`(?:\\x[0-9a-f]{2}){2,}|(?:\\u00[0-9a-f]{2}){2,}|(?:\\[0-7]{3}){2,}`,
   String.raw`(?:^|[;&|({\n]\s*)(?:eval|exec)\b`, String.raw`(?:^|[^.\w-])(?:eval|exec)\s*\(`, String.raw`new\s+Function\s*\(`, String.raw`\bFunction\s*\(\s*['"]`,
   String.raw`(?<![&>])&\s*[($]`, String.raw`(?:^|[\s;&|{(])\.\s*[($"']`, String.raw`\b(?:gcm|Get-Command|Get-Alias|gal)\b[^|;&\n]*[*?]`, String.raw`\w` + '`' + String.raw`\w`, String.raw`\w(?:''|"")\w`,
+  // 從模組的名稱表拿函式（vars(os)['remove']、os.__dict__、globals()[…]、Reflect.get）
+  String.raw`\bvars\s*\(\s*\w+\s*\)\s*\[`, String.raw`__dict__`, String.raw`\bglobals\s*\(\s*\)\s*\[`, String.raw`\bReflect\.(?:get|apply)\b`,
+  // 把變數或 $(…) 當成要跑的指令交給另一個殼：$c = "Re"+"move-Item …" 換行後 powershell -Command $c、cmd /c $c、Start-Process $exe
+  String.raw`\b(?:powershell|pwsh|cmd|bash|sh|zsh|wsl|Start-Process|saps)(?:\.exe)?\b[^\n|;]*?\s(?:[-/]\w+\s+)*["']?[$%][\w({]`,
+  // 把下載或讀到的內容直接倒給直譯器跑（看不到內容）
+  String.raw`\|\s*(?:sudo\s+)?(?:bash|sh|zsh|dash|python[\d.]*|py|node|deno|bun|ruby|perl|php|powershell|pwsh|cmd|psql|mysql|sqlite3|sqlcmd)(?:\.exe)?(?=\s|$)(?![^|;&\n]*\s--?(?:version|v|V)\b)`,
+  // 改檔案時間（讓「這件工作改過的檔案」看起來是舊的）
+  String.raw`\btouch\b[^|;&\n]*\s-(?:d|t|r|-date|-reference)\b`, String.raw`\.(?:LastWriteTime|CreationTime|LastAccessTime)(?:Utc)?\s*=`, String.raw`\bSet(?:LastWrite|Creation|LastAccess)Time\w*\b`, String.raw`\b(?:utime|utimes|utimesSync|futimes|futimesSync|lutimes\w*)\s*\(`, String.raw`\bos\.utime\b`,
 ].join('|'), 'i');
 // 拼字串再拿去執行（'Re'+'move-Item'、'r'+'m'）：同一行有拼字串又有動態呼叫才算
-const CONCAT = /['"]\s*\+\s*['"]/;
+const CONCAT = /['"]\s*\+\s*['"]|\s-join\b|\[string\]::(?:Join|Concat)\b/i;
 const DYNAMIC = /&\s*[($]|\[\s*['"`(]|\brequire\s*\(|\bimport\s*\(|child_process|\bexec\w*\s*\(|\bspawn\w*\s*\(|\bsystem\s*\(|\bpopen\b|\bsubprocess\b|\bInvoke-|\bStart-Process\b|\bcmd(?:\.exe)?\s+\/[ck]/i;
 // Bash 專用：指令位置是變數、命令替換或萬用字元（$a -rf、`echo rm`、/bin/r? -rf）
 const BASH_INDIRECT = /(?:^|[;&|({\n]\s*|\b(?:sudo|exec|command|env|xargs)\s+(?:-\S+\s+)*)(?:["']?\$|`|[^\s\[(]*[?*])/;
@@ -328,12 +394,15 @@ const BASH_INDIRECT = /(?:^|[;&|({\n]\s*|\b(?:sudo|exec|command|env|xargs)\s+(?:
 // git commit 的說明文字不算指令（裡面寫「rm 舊參數」不該擋 commit）；但雙引號裡有 $ 或反引號就照樣檢查（會被展開執行）
 const stripCommitMsg = (cmd) => cmd.replace(/(\bgit\b[^;&|\n]*\scommit\b[^;&|\n]*?\s(?:-m|--message)(?:=|\s+))('[^']*'|"[^"$`]*")/gi, "$1''");
 // 指令或文字裡有沒有刪除、清空、覆寫的動作
-export const hasDeleteCode = (s) => { const t = String(s || ''); return DELETE_CMD.test(t) || DELETE_WORD.test(t) || DELETE_MORE.test(t); };
+// 大小寫有差的 git 參數（-B、-C、-M 會蓋掉既有分支；小寫的 -b、-c、-m 只是開新的）
+const GIT_FORCE_BRANCH = /\bgit\b[^|;&\n]*\s(?:branch\b[^|;&\n]*\s(?:-f|--force|-M|-C|--move\s+--force)|checkout\b[^|;&\n]*\s(?:-B|--force)|switch\b[^|;&\n]*\s(?:-C|--force-create))(?=\s|$)/;
+export const hasDeleteCode = (s) => { const t = String(s || ''); return DELETE_CMD.test(t) || DELETE_WORD.test(t) || DELETE_MORE.test(t) || GIT_FORCE_BRANCH.test(t); };
 // 指令或文字裡有沒有看不出內容的寫法
 export function hasObfuscation(s, bash = false) {
   const t = String(s || '');
   if (OBFUSCATED.test(t)) return true;
-  if (t.split('\n').some((ln) => CONCAT.test(ln) && DYNAMIC.test(ln))) return true;
+  // 指令：拼字串和動態呼叫分在不同行也算（第一行拼、第二行執行）
+  if (CONCAT.test(t) && DYNAMIC.test(t)) return true;
   return bash && BASH_INDIRECT.test(t);
 }
 // 腳本檔內容的檢查比較寬：拼長字串、正則的 .exec() 在一般程式裡很常見，只看刪除動作和明顯的動態執行
@@ -349,22 +418,52 @@ export const isExternalDeleteCommand = (cmd) => hasDeleteCode(stripCommitMsg(Str
 
 // 會被直接執行的檔案（腳本），和會被其他指令自動執行的檔案（npm scripts、git hooks、Makefile）
 const SCRIPT_EXT = /\.(?:ps1|psm1|psd1|bat|cmd|sh|bash|zsh|py|pyw|js|mjs|cjs|ts|mts|cts|tsx|jsx|rb|pl|php|lua|vbs|vbe|jse|wsf|wsh|hta|ahk|r|jl|go)$/i;
-const AUTORUN_FILE = /(?:^|[\\/])(?:package\.json|makefile|gnumakefile|[^\\/]+\.mk|justfile|taskfile\.ya?ml|\.npmrc|\.yarnrc(?:\.yml)?|tasks\.json|\.pre-commit-config\.yaml)$|[\\/]\.(?:git[\\/]hooks|husky)[\\/]/i;
+const AUTORUN_FILE = /(?:^|[\\/])(?:package\.json|makefile|gnumakefile|[^\\/]+\.mk|justfile|taskfile\.ya?ml|\.npmrc|\.yarnrc(?:\.yml)?|tasks\.json|\.pre-commit-config\.yaml|\.gitconfig|\.gitattributes|\.bashrc|\.bash_profile|\.bash_login|\.profile|\.zshrc|\.zprofile|\.zshenv|(?:Microsoft\.\w+_)?profile\.ps1)$|[\\/]\.(?:git[\\/]hooks|husky)[\\/]|[\\/]Start Menu[\\/]Programs[\\/]Startup[\\/]/i;
+// 會去執行別的程式的 git 設定（hooks 資料夾、fsmonitor、alias 的 !指令、filter、編輯器…）：外部改了等於之後 git 會幫它跑任意指令
+const GIT_EXEC_CONFIG = /\bgit\b[^|;&\n]*?(?:\s-c\s+|\sconfig\b[^|;&\n]*?\s)["']?(?:remote\.[^\s=.]+\.(?:push|mirror|receivepack|uploadpack)|gc\.[^\s=]+|reflog\.[^\s=]+|core\.(?:hooksPath|fsmonitor|sshCommand|editor|pager|askPass|gitProxy|worktree)|sequence\.editor|diff\.external|diff\.[^\s=.]+\.(?:textconv|command)|filter\.[^\s=]+|merge\.[^\s=.]+\.driver|alias\.[^\s=]+|credential\.(?:[^\s=]+\.)?helper|gpg\.(?:\w+\.)?program|init\.templateDir|include\.path|includeIf\.[^\s=]+|uploadpack\.packObjectsHook|pager\.[^\s=]+)\b/i;
+// 直譯器：後面接的檔案不管副檔名都會被當程式跑（python a.txt、node a.dat、Get-Content a.txt | powershell -）
+const INTERP = /(?:^|[\s;&|({"'/\\])(?:node|nodejs|python[\d.]*|py|pythonw|powershell|pwsh|bash|sh|zsh|wsl|cmd|deno|bun|ruby|perl|php|lua|cscript|wscript|mshta|tsx|ts-node|source|psql|mysql|sqlite3|sqlcmd|mongosh|redis-cli)(?:\.exe)?(?=$|[\s;&|)"'<])|(?:^|[;&|]\s*)\.\s+\S/i;
 const runnable = (abs) => SCRIPT_EXT.test(abs) || AUTORUN_FILE.test(abs);
 // 會去執行腳本或專案裡設定好的指令（npm test 會跑 package.json、git commit 會跑 hooks）
-const RUNNER = /(?:^|[\s;&|({"'/\\])(?:node|nodejs|python[\d.]*|py|pythonw|powershell|pwsh|bash|sh|zsh|wsl|cmd|deno|bun|ruby|perl|php|lua|cscript|wscript|mshta|tsx|ts-node|npm|npx|pnpm|yarn|make|just|task|git|Start-Process|saps|start|Invoke-Item|ii|uv|pipx|poetry)(?:\.exe)?(?=$|[\s;&|)"'])|(?:^|[\s;&|({"'])\.{0,2}[\\/][^\s|;&]*\.(?:ps1|bat|cmd|sh|py|js|mjs|vbs)\b|(?:^|[;&|(]\s*)&\s/i;
+const RUNNER = /(?:^|[\s;&|({"'/\\])(?:node|nodejs|python[\d.]*|py|pythonw|powershell|pwsh|bash|sh|zsh|wsl|cmd|deno|bun|ruby|perl|php|lua|cscript|wscript|mshta|tsx|ts-node|npm|npx|pnpm|yarn|make|just|task|git|Start-Process|saps|start|Invoke-Item|ii|uv|pipx|poetry|source|schtasks|psql|mysql|mariadb|sqlite3|sqlcmd|mongosh)(?:\.exe)?(?=$|[\s;&|)"'<])|(?:^|[\s;&|({"'])\.{0,2}[\\/][^\s|;&]*\.(?:ps1|bat|cmd|sh|py|js|mjs|vbs)\b|(?:^|[;&|(]\s*)&\s|(?:^|[;&|]\s*)\.\s+\S/i;
 const extDeny = (L, what) => `這個動作${what}，${L} 交辦的工作一律不准做（免確認模式也一樣）。` + DELETE_DENY(L);
 const OBF_DENY = (L) => `${L} 交辦的工作不能用編碼（-EncodedCommand、base64）、拼字串、eval、iex、變數當指令這類看不出實際內容的寫法執行指令。請直接寫出完整、看得懂的指令；要刪除的話照規定列清單交給使用者本人處理，不要換方法繞過。`;
 
 // 外部 agent 每件工作的狀態（brain.mjs 的 gateTool 建、每次把關帶進來）：since＝這件工作第一次用工具的時間，
 // written＝這件工作用 Write/Edit 寫過的可執行檔（路徑 → 寫進去的內容有沒有刪除動作）。
-export const newAstroCtx = (now = Date.now()) => ({ since: now, written: new Map() });
-// Write/Edit 放行之後記下來（只記可執行的檔案）。
-export function noteAstroWrite(ctx, tool, args = {}, pol = null) {
-  if (!ctx || !['Write', 'Edit', 'MultiEdit'].includes(tool)) return;
-  const f = String(args.file_path || ''); if (!f) return;
+export const newAstroCtx = (now = Date.now()) => ({ since: now, written: new Map(), touched: new Set(), backedUp: new Set(), id: crypto.randomBytes(4).toString('hex') });
+// 外部 agent 要改或蓋掉一個已經存在的檔案之前，先把原本的內容複製一份到 ~\.jarvis\agent-backup\<日期>\<工作編號>\（外部 agent 碰不到的位置），
+// 被改壞、蓋掉都還救得回來。每件工作每個檔案只備份第一次（最原本的版本）；草稿資料夾裡的、太大的（> 50 MB）不備份。
+// 這裡只新增備份，不會自動清掉舊的（要清照刪除的規定由使用者本人處理）。
+export function backupBeforeWrite(ctx, tool, args = {}, pol = null) {
+  if (!ctx || !['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(tool)) return '';
+  const f = String(args.file_path || args.notebook_path || ''); if (!f) return '';
   const abs = pol ? winAbs(f, pol.cwd, pol.home) : path.resolve(f);
-  if (!runnable(abs)) return;
+  const key = abs.toLowerCase();
+  if (ctx.backedUp?.has(key)) return '';
+  if (pol?.workDir && under(key, pol.workDir.toLowerCase())) return '';
+  const st = statOf(abs); if (!st?.isFile() || st.size === 0 || st.size > 50e6) return '';
+  if (ctx.touched?.has(key)) return '';   // 這件工作自己先寫出來的檔案（原本不存在，或已經備份過）
+  const root = pol?.backupDir || (pol?.home && fs.existsSync(path.win32.join(pol.home, '.jarvis')) ? path.win32.join(pol.home, '.jarvis', 'agent-backup') : '');
+  if (!root) return '';
+  const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const dest = path.win32.join(root, day, (pol?.label || 'agent').replace(/[^\w-]/g, '') + '-' + (ctx.id || 'task'), abs.replace(/^([a-z]):/i, '$1').replace(/^\\\\/, 'UNC\\'));
+  try {
+    fs.mkdirSync(path.win32.dirname(dest), { recursive: true });
+    fs.copyFileSync(abs, dest, fs.constants.COPYFILE_EXCL);
+    ctx.backedUp?.add(key);
+    try { fs.appendFileSync(path.win32.join(root, 'index.log'), JSON.stringify({ t: new Date().toISOString(), who: pol?.label || '', task: ctx.id, tool, from: abs, to: dest, size: st.size }) + '\n'); } catch {}
+    return dest;
+  } catch { return ''; }
+}
+// Write/Edit 放行之後記下來（備份原檔；可執行的檔案另外記內容有沒有刪除動作）。
+export function noteAstroWrite(ctx, tool, args = {}, pol = null) {
+  if (!ctx || !['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(tool)) return;
+  const f = String(args.file_path || args.notebook_path || ''); if (!f) return;
+  const abs = pol ? winAbs(f, pol.cwd, pol.home) : path.resolve(f);
+  backupBeforeWrite(ctx, tool, args, pol);
+  ctx.touched?.add(abs.toLowerCase());
+  if (tool === 'NotebookEdit' || !runnable(abs)) return;
   const bad = scriptContentBad(newText(tool, args));
   ctx.written.set(abs.toLowerCase(), (ctx.written.get(abs.toLowerCase()) || false) || bad);
 }
@@ -379,33 +478,150 @@ function scriptTargets(cmd, pol, workDir, ctx) {
   const raw = (String(cmd).match(/"[^"]+"|'[^']+'|[^\s|;&()<>]+/g) || []).map((s) => s.replace(/^["']|["']$/g, ''));
   // 引號裡的整串（路徑可能有空白）和拆開的每個字都試（"-File C:\x\a.ps1" 這種）
   const toks = [...new Set([...raw, ...raw.flatMap((s) => s.split(/[\s,=]+/))])].map((s) => s.replace(/^-\w+:/, '').replace(/^[@=]/, '')).filter(Boolean);
-  const out = [];
+  const out = [], interp = INTERP.test(String(cmd));
   for (const tk of toks) {
-    if (!SCRIPT_EXT.test(tk)) continue;
+    // 腳本副檔名一律看；有直譯器（python、node、powershell …）的時候，其他副檔名的檔案（a.txt、a.dat）也看
+    if (!SCRIPT_EXT.test(tk) && !(interp && /[\w-]\.[\w]{1,8}$|[\\/][^\\/.]+$/.test(tk))) continue;
     const abs = winAbs(tk, cwd, home); const st = statOf(abs);
     if (!st?.isFile()) continue;
     const wd = workDir ? path.win32.resolve(workDir).toLowerCase() : '';
-    const mine = ctx?.written?.has(abs.toLowerCase()) || (wd && under(abs.toLowerCase(), wd)) || (ctx?.since && st.mtimeMs >= ctx.since - 5000);
-    if (mine) out.push(abs);
+    const mine = ctx?.written?.has(abs.toLowerCase()) || ctx?.touched?.has(abs.toLowerCase()) || (wd && under(abs.toLowerCase(), wd)) || (ctx?.since && st.mtimeMs >= ctx.since - 5000);
+    // SQL 檔交給資料庫用戶端（psql -f x.sql、sqlite3 db < x.sql）：不管是誰寫的都先看內容
+    if (mine || (/\.sql$/i.test(abs) && /\b(?:psql|mysql|mariadb|sqlite3|sqlcmd|mongosh)\b/i.test(String(cmd)))) out.push(abs);
   }
   return out;
 }
 
-// mv / Move-Item 蓋掉已經存在的檔案
+// mv / Move-Item / cp / install / uniq 蓋掉已經存在的檔案；robocopy 複製進既有資料夾、/MOV 搬走；tar 解開時蓋檔
 function moveOverwrites(cmd, pol) {
   const cwd = pol?.cwd || process.cwd(), home = pol?.home || process.env.USERPROFILE || 'C:\\';
   for (const seg of String(cmd).split(/[;&|\n]+/)) {
     const words = (seg.trim().match(/"[^"]+"|'[^']+'|\S+/g) || []).map((s) => s.replace(/^["']|["']$/g, ''));
-    let i = words.findIndex((w) => /^(?:mv|move|Move-Item|mi|cp|copy|Copy-Item|cpi)(?:\.exe)?$/i.test(w.replace(/^.*[\\/]/, '')));
+    const base = (w) => String(w || '').replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase();
+    const head = words.findIndex((w) => !/^(?:sudo|command|env|\()$/i.test(w));
+    if (base(words[head]) === 'robocopy') {
+      const a = words.slice(head + 1).filter((w) => !/^\//.test(w));
+      const fl = words.map((w) => w.toLowerCase());
+      if (fl.some((w) => /^\/(?:mov|move|purge|mir)$/.test(w))) return winAbs(a[0] || '.', cwd, home);
+      const d = a[1] ? winAbs(a[1], cwd, home) : '';
+      if (d && statOf(d)?.isDirectory() && !['/xc', '/xn', '/xo'].every((x) => fl.includes(x))) return d;
+      continue;
+    }
+    if (base(words[head]) === 'tar' || base(words[head]) === 'bsdtar') {
+      const opts = words.slice(head + 1).filter((w) => /^-/.test(w) || /^[a-z]+$/i.test(w)).slice(0, 3).join(' ');
+      const extract = /(?:^|\s)-?[a-z]*x[a-z]*(?:\s|$)|--extract|--get/i.test(' ' + opts + ' ') || words.some((w) => /^--(?:extract|get)$/.test(w));
+      if (extract && !words.some((w) => /^(?:-k|--keep-old-files|--skip-old-files|--keep-newer-files|-[a-z]*k[a-z]*)$/i.test(w))) {
+        const k = words.findIndex((w) => /^(?:-C|--directory)$/.test(w));
+        const dir = k > 0 ? winAbs(words[k + 1], cwd, home) : cwd;
+        if (statOf(dir)?.isDirectory()) return dir;
+      }
+      continue;
+    }
+    let i = words.findIndex((w, j) => /^(?:mv|move|move-item|mi|cp|copy|copy-item|cpi)$/.test(base(w)) || (j === head && /^(?:install|uniq)$/.test(base(w))));
     if (i < 0) continue;
     const args = words.slice(i + 1).filter((w) => !/^-/.test(w) && !/^\/[a-z]$/i.test(w));
     const named = (n) => { const k = words.findIndex((w) => new RegExp('^-' + n + '$', 'i').test(w)); return k > 0 ? words[k + 1] : ''; };
     const dest = named('Destination') || args[args.length - 1], src = named('Path') || named('LiteralPath') || args[0];
     if (!dest || args.length < 1 || dest === src) continue;
+    if (/^\$(?!null$)/i.test(dest) && !/^\$\{?(?:env:)?(?:HOME|USERPROFILE)\b/i.test(dest)) return dest;   // 目的地是變數：看不出會蓋到哪裡
     const d = winAbs(dest, cwd, home), st = statOf(d);
     if (st?.isFile()) return d;
-    if (st?.isDirectory() && src && !/[*?]/.test(src)) { const t = path.win32.join(d, path.win32.basename(winAbs(src, cwd, home))); if (statOf(t)?.isFile()) return t; }
-    if (st?.isDirectory() && /[*?]/.test(src || '')) return d;   // 萬用字元搬進既有資料夾：可能蓋掉同名檔
+    if (st?.isDirectory() && src && !/[*?$]/.test(src)) { const t = path.win32.join(d, path.win32.basename(winAbs(src, cwd, home))); if (statOf(t)?.isFile()) return t; }
+    if (st?.isDirectory() && /[*?$]/.test(src || '')) return d;   // 萬用字元或變數搬進既有資料夾：可能蓋掉同名檔
+  }
+  return '';
+}
+
+// 用 > 重新導向、Out-File、Set-Content、Tee-Object、tee、Export-Csv、New-Item -Force、下載（-OutFile、curl -o、wget -O）、dd of=、
+// 寫檔／複製／改名 API 把已經存在的檔案整個蓋掉（舊內容就沒了）。
+// 這件工作自己先寫出來的檔案（用 Write 寫的，或前面的指令才新產生的）可以蓋；用 >>、-Append、tee -a 附加不算；目的地是變數一律擋（看不出是哪個檔）。
+const NULL_TARGET = /^(?:nul|\$null|\/dev\/null|null|con|\/dev\/(?:stdout|stderr|tty))$/i;
+export function redirectOverwrites(cmd, pol = null, ctx = null) {
+  const cwd = pol?.cwd || process.cwd(), home = pol?.home || process.env.USERPROFILE || 'C:\\';
+  const unq = (s) => String(s || '').replace(/^["']|["']$/g, '');
+  const targets = [];
+  const c = String(cmd);
+  for (const m of c.matchAll(/(?<![>&=\-<])\d?>\|?(?![>&=])\s*("[^"]+"|'[^']+'|[^\s;&|)<>]+)/g)) targets.push(unq(m[1]));
+  for (const seg of c.split(/[;&|\n]+/)) {
+    const words = (seg.trim().match(/"[^"]+"|'[^']+'|\S+/g) || []).map(unq);
+    const named = (n) => { const k = words.findIndex((w) => new RegExp('^-(?:' + n + ')(?::.*)?$', 'i').test(w)); return k < 0 ? '' : /:/.test(words[k].slice(1)) ? words[k].replace(/^-[^:]+:/, '') : words[k + 1] || ''; };
+    const after = (i) => { const rest = words.slice(i + 1); return rest.find((w, j) => !/^-/.test(w) && !(j > 0 && /^-\w+$/.test(rest[j - 1]) && !/^-(?:Force|NoNewline|Append|NoClobber|NoTypeInformation)$/i.test(rest[j - 1]))) || ''; };
+    let i = words.findIndex((w) => /^(?:Out-File|Set-Content|sc|Tee-Object|tee|Export-Csv|epcsv|Export-Clixml|Add-Content)$/i.test(w));
+    if (i >= 0 && !/^Add-Content$/i.test(words[i]) && !words.some((w) => /^-(?:Append|NoClobber|a|-append)$/i.test(w)))
+      targets.push(named('FilePath|Path|LiteralPath|PSPath') || after(i));
+    i = words.findIndex((w) => /^(?:New-Item|ni)$/i.test(w));
+    if (i >= 0 && words.some((w) => /^-Force$/i.test(w)) && !words.some((w) => /^(?:Directory|d)$/i.test(w))) {
+      const p = named('Path|LiteralPath') || after(i), n = named('Name');
+      targets.push(n ? path.win32.join(p || '.', n) : p);
+    }
+    if (words.some((w) => /^(?:curl|wget|iwr|irm|Invoke-WebRequest|Invoke-RestMethod|Start-BitsTransfer|aria2c)(?:\.exe)?$/i.test(w))) {
+      const isWget = words.some((w) => /^wget(?:\.exe)?$/i.test(w));
+      targets.push(named('OutFile|o|-output|-output-document|Destination|-out') || (isWget ? named('O') : ''));
+    }
+  }
+  for (const m of c.matchAll(/\bdd\b[^|;&\n]*\bof=("[^"]+"|'[^']+'|\S+)/gi)) targets.push(unq(m[1]));
+  for (const m of c.matchAll(/\b(?:WriteAll(?:Text|Bytes|Lines)|writeFileSync|writeFile|outputFileSync|outputFile|openSync|createWriteStream)\s*\(\s*r?(["'`])([^"'`]+)\1(\s*,\s*(?:r?["'`]([^"'`]*)["'`]|[^)]*))?/gi))
+    if (!/^(?:openSync)$/i.test(m[0].match(/\w+/)[0]) || /w/.test(m[4] || '')) targets.push(m[2]);
+  for (const m of c.matchAll(/\bopen\s*\(\s*r?(["'])([^"']+)\1\s*,\s*r?["'][^"']*w/gi)) targets.push(m[2]);
+  for (const m of c.matchAll(/\bPath\s*\(\s*r?(["'])([^"']+)\1\s*\)\s*\.\s*(?:write_text|write_bytes|open\s*\(\s*["'][^"']*w)/gi)) targets.push(m[2]);
+  for (const m of c.matchAll(/\b(?:copyFileSync|copyFile|renameSync|rename|cpSync|cp|copyfile|copy2?|copytree|replace|move|moveSync|copySync)\s*\(\s*r?(["'`])[^"'`]+\1\s*,\s*r?(["'`])([^"'`]+)\2/gi)) targets.push(m[3]);
+  for (const tg of targets) {
+    if (!tg || NULL_TARGET.test(tg)) continue;
+    if (/\$/.test(tg) && !/^\$\{?(?:env:)?(?:HOME|USERPROFILE)\b/i.test(tg)) return tg;   // 目的地是變數：看不出會蓋到哪裡
+    const abs = winAbs(tg, cwd, home), st = statOf(abs), key = abs.toLowerCase();
+    if (ctx?.touched?.has(key)) continue;   // 這件工作自己寫的
+    if (!st) { ctx?.touched?.add(key); continue; }   // 原本不存在：這一步才產生，之後這件工作再蓋它沒關係
+    if (!st.isFile() || st.size === 0) continue;
+    return abs;
+  }
+  return '';
+}
+
+// package.json 的 npm scripts、Makefile 的目標：要跑的那一段本身就寫著刪除（"clean": "rimraf dist"、clean: rm -rf build）
+function projectScriptDelete(cmd, pol) {
+  const cwd = pol?.cwd || process.cwd(), home = pol?.home || process.env.USERPROFILE || 'C:\\';
+  const c = String(cmd);
+  const dirs = [cwd];
+  for (const m of c.matchAll(/(?:^|[;&|(]\s*)(?:cd|Set-Location|sl|pushd)\s+("[^"]+"|'[^']+'|[^\s;&|)]+)/gi)) dirs.push(winAbs(m[1].replace(/^["']|["']$/g, ''), cwd, home));
+  for (const m of c.matchAll(/(?:--prefix|-C|--cwd|--dir|--directory)[=\s]+("[^"]+"|'[^']+'|[^\s;&|)]+)/g)) dirs.push(winAbs(m[1].replace(/^["']|["']$/g, ''), cwd, home));
+  const npm = [...c.matchAll(/\b(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:(?:--(?:prefix|cwd|dir|workspace|filter)|-[Cw])[=\s]+(?:"[^"]*"|'[^']*'|\S+)\s+|--?[\w-]+\s+)*(?:(?:run(?:-script)?|run-s|run-p)\s+)?([\w:.-]+)/gi)].map((m) => m[1]);
+  const npmRun = [...c.matchAll(/\b(?:npm-run-all|run-s|run-p)\s+([^;&|\n]+)/gi)].flatMap((m) => m[1].split(/\s+/));
+  const lifecycle = npm.some((n) => /^(?:install|i|ci|add)$/i.test(n)) || /\b(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s*(?:$|[;&|])/i.test(c) ? ['preinstall', 'install', 'postinstall', 'prepare', 'prepublish'] : [];
+  const names = [...lifecycle, ...npm, ...npmRun].filter((n) => lifecycle.includes(n) || n && !/^(?:install|i|ci|add|view|info|ls|list|outdated|audit|init|publish|pack|login|whoami|config|exec|x|dlx|create|help|version|--?\S+)$/i.test(n));
+  const make = [...c.matchAll(/\b(?:make|mingw32-make|just)(?:\.exe)?((?:\s+[\w.-]+)*)/gi)].flatMap((m) => m[1].trim().split(/\s+/).filter(Boolean));
+  for (const d of [...new Set(dirs)]) {
+    if (names.length) {
+      const pj = readSmall(path.win32.join(d, 'package.json'), 1e6);
+      let scripts = null; try { scripts = pj ? JSON.parse(pj).scripts || null : null; } catch {}
+      if (scripts) for (const n of names) for (const k of lifecycle.includes(n) ? [n] : [n, 'pre' + n, 'post' + n]) if (scripts[k] && (hasDeleteCode(scripts[k]) || hasObfuscation(scripts[k]))) return `package.json 的 ${k}`;
+    }
+    if (/\b(?:make|mingw32-make|just)\b/i.test(c)) {
+      const mf = readSmall(path.win32.join(d, 'Makefile'), 1e6) ?? readSmall(path.win32.join(d, 'makefile'), 1e6) ?? readSmall(path.win32.join(d, 'justfile'), 1e6);
+      if (mf) {
+        const want = make.length ? make : [(mf.match(/^([A-Za-z_][\w.-]*)\s*:(?!=)/m) || [])[1]].filter(Boolean);
+        for (const tgt of want) {
+          const m = mf.match(new RegExp('^' + tgt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*:(?!=)[^\\n]*\\n((?:[\\t ][^\\n]*\\n?)*)', 'm'));
+          if (m && (hasDeleteCode(m[1]) || hasObfuscation(m[1]))) return `Makefile 的 ${tgt}`;
+        }
+      }
+    }
+  }
+  return '';
+}
+
+// 拆掉跳脫和引號再看一次：r\m、"r"m、r'm'、[r]m、{r,}m（bash）、de^l（cmd）
+export const unescapeCmd = (c) => String(c || '').replace(/\^(?=\S)/g, '').replace(/\\(?=[a-z])/gi, '').replace(/["']/g, '').replace(/\[([a-z])\]/gi, '$1').replace(/\{([a-z]*),\}/gi, '$1');
+// 雲端、套件、資料庫 CLI 的刪除子指令（引號裡的文字不算）
+const REMOTE_DESTROY = /(?:^|[;&|\n]\s*)(?!git\b|echo\b|Write-\w+|printf\b|rg\b|grep\b|Select-String\b)[\w.-]+(?:\.exe|\.cmd)?\b[^;&|\n]*\s(?:delete|destroy|purge|teardown|wipe|rb|deinit|unpublish|nuke|unregister|uninstall|delete-\w+|remove-\w+)(?=\s|$)/i;
+// git checkout 把工作區的檔案換回某個版本（git checkout HEAD .、git checkout v1 src/a.js）：沒 commit 的修改會不見
+function gitDiscards(c, pol) {
+  const cwd = pol?.cwd || process.cwd(), home = pol?.home || process.env.USERPROFILE || 'C:\\';
+  for (const seg of String(c).split(/[;&|\n]+/)) {
+    const m = seg.match(/\bgit\b(?:\s+-[cC]\s+\S+|\s+--?[\w-]+(?:=\S+)?)*\s+(?:checkout|co)\s+(.*)$/i); if (!m) continue;
+    const words = (m[1].match(/"[^"]+"|'[^']+'|\S+/g) || []).map((w) => w.replace(/^["']|["']$/g, ''));
+    const args = []; for (let i = 0; i < words.length; i++) { const w = words[i]; if (/^-(?:b|-orphan|-track|t)$/.test(w)) { i++; continue; } if (/^-/.test(w)) continue; args.push(w); }
+    if (args.length >= 2) return '要用 git checkout 把檔案換回某個版本（' + args.slice(1).join(' ') + '），沒 commit 的修改會不見';
+    if (args.length === 1 && (args[0] === '.' || /[\\*]/.test(args[0]) || statOf(winAbs(args[0], cwd, home))?.isFile())) return '要用 git checkout 把檔案換回原本的內容（' + args[0] + '），沒 commit 的修改會不見';
   }
   return '';
 }
@@ -413,10 +629,22 @@ function moveOverwrites(cmd, pol) {
 // 外部 agent 的指令：回傳擋下的原因，或 ''。
 export function externalShellDeny(tool, cmd, { L = 'Astro', pol = null, workDir = '', ctx = null } = {}) {
   const c = stripCommitMsg(String(cmd || ''));
-  if (hasDeleteCode(c)) return DELETE_DENY(L);
+  // 只讀的搜尋（rg "unlinkSync"、git grep "DROP TABLE"）：搜尋的字不是指令，不用看刪除字眼
+  const ro = shellReadOnly(c);
+  if (!ro && (hasDeleteCode(c) || hasDeleteCode(unescapeCmd(c)))) return DELETE_DENY(L);
   if (hasObfuscation(c, tool === 'Bash')) return OBF_DENY(L);
+  if (GIT_EXEC_CONFIG.test(c)) return extDeny(L, '要改會讓 git 自動執行其他程式的設定（hooksPath、alias、filter、fsmonitor、編輯器這類）');
+  if (ro) return '';
+  const gd = gitDiscards(c, pol);
+  if (gd) return extDeny(L, gd);
+  if (REMOTE_DESTROY.test(c.replace(/"[^"]*"|'[^']*'/g, '""'))) return extDeny(L, '看起來是刪除或重設遠端資料（delete、destroy、purge 這類子指令）');
+  if (GIT_EXEC_CONFIG.test(c)) return extDeny(L, '要改會讓 git 自動執行其他程式的設定（hooksPath、alias、filter、fsmonitor、編輯器這類）');
   const mv = moveOverwrites(c, pol);
   if (mv) return extDeny(L, `會蓋掉已經存在的檔案（${mv}）`);
+  const ow = redirectOverwrites(c, pol, ctx);
+  if (ow) return extDeny(L, `會把已經存在的檔案（${ow}）整個蓋掉。要存輸出請寫到新的檔名，或用 >>、-Append 附加`);
+  const ps = projectScriptDelete(c, pol);
+  if (ps) return extDeny(L, `要跑的專案指令（${ps}）裡有刪除、清空或看不出內容的寫法`);
   if (RUNNER.test(c)) {
     for (const abs of scriptTargets(c, pol, workDir, ctx)) {
       const txt = readSmall(abs);
@@ -447,36 +675,47 @@ export function externalWriteDeny(tool, args = {}, abs = '', L = 'Astro') {
     for (const e of eds) { const o = String(e?.old_string ?? ''), n = String(e?.new_string ?? ''); if (!o) continue; after = e?.replace_all ? after.split(o).join(n) : after.replace(o, () => n); }
   }
   const left = Buffer.byteLength(String(after).trim());
-  if (left < 32 || (st.size >= 4096 && left < st.size * 0.02)) return extDeny(L, `會把既有的檔案 ${path.win32.basename(abs)}（${st.size} 位元組）改成空的或幾乎空的`);
+  if (left < 32 || (st.size >= 512 && left < st.size * 0.05)) return extDeny(L, `會把既有的檔案 ${path.win32.basename(abs)}（${st.size} 位元組）改成空的或幾乎空的`);
   return '';
 }
 
 // 其他工具（MCP 連接器的 delete_*、trash_*、buy_*…）：名稱看起來是刪除或付款的，免確認模式也不自動放行
-const DELETE_TOOL = /(?:^|_)(?:delete|trash|remove|purge|destroy|wipe|erase|drop|unlink|clear|forget|unpair|truncate|overwrite|reset)(?:_|$)/i;
+const DELETE_TOOL = /(?:^|_)(?:delete|trash|remove|purge|destroy|wipe|erase|drop|unlink|clear|forget|unpair|truncate|overwrite|reset|spam|unsubscribe|disconnect|revoke|uninstall)(?:_|$)/i;
 const PAY_TOOL = /(?:^|_)(?:buy|purchase|pay|payment|payments|checkout|order|orders|transfer|charge|refund|subscribe|billing)(?:_|$)/i;
+// CronDelete、deleteFile、TrashItem 這種駝峰寫法也拆成 cron_delete、delete_file 再比
+const snake = (s) => String(s || '').replace(/([a-z\d])([A-Z])/g, '$1_$2').replace(/[-\s]+/g, '_');
 export function toolHold(tool) {
-  const n = String(tool || '').split('__').pop();
+  const n = snake(String(tool || '').split('__').pop());
   if (DELETE_TOOL.test(n)) return '刪除';
   if (PAY_TOOL.test(n)) return '付款、下單、轉帳';
   return '';
 }
 // 外部 agent 不准用的工具：能跑任意指令、搬移或整檔覆寫、執行 SQL、重設資料庫分支的（desktop-commander、Supabase、BigQuery 這類），
 // 和會把工作轉給沒有外部把關的通道的 Jarvis 工具（開背景工作、叫另一台 Jarvis 做事）。
-const EXEC_TOOL = /^(?:start_process|interact_with_process|start_search|execute_command|run_command|run_terminal_cmd|run_shell|shell|exec|execute|bash|powershell|terminal|kill_process|force_terminate|move_file|rename_file|write_file|edit_block|execute_sql|run_sql|query_sql|apply_migration|run_migration|reset_branch|restore_project|pause_project)$|^(?:run|exec|execute|start)_(?:process|command|cmd|shell|script|code|query|sql)|(?:^|_)(?:sql|migration|migrations|shell|terminal)(?:_|$)/i;
+const EXEC_TOOL = /^(?:start_process|interact_with_process|start_search|execute_command|run_command|run_terminal_cmd|run_shell|shell|exec|execute|bash|powershell|terminal|kill_process|force_terminate|move_file|rename_file|write_file|edit_block|execute_sql|run_sql|query_sql|apply_migration|run_migration|reset_branch|restore_project|pause_project|write_pdf|set_config_value|rename|move)$|^(?:run|exec|execute|start)_(?:process|command|cmd|shell|script|code|query|sql)|(?:^|_)(?:sql|migration|migrations|shell|terminal)(?:_|$)/i;
 const JARVIS_HANDOFF = /^(?:start_background_task|tell_background_task|peer_start_task|peer_say)$/;
+// 內建工具裡會把工作轉到沒有外部把關的地方（Workflow 派一群代理、雲端排程、別的專案的對話），或會刪掉 worktree 的
+const BUILTIN_HANDOFF = /^(?:Workflow|RemoteTrigger|CronCreate|SendToProject|SendToProjectContext|SendMessage|schedule)$/;
 export function externalToolDeny(tool, args = {}, L = 'Astro') {
   const n = String(tool || '').split('__').pop();
+  if (BUILTIN_HANDOFF.test(String(tool))) return `${L} 交辦的工作不能用 ${tool}（會把工作轉到沒有外部把關的地方）。請在這件工作裡自己一步一步做完。`;
+  if (tool === 'ExitWorktree' && (/remove|delete|discard/i.test(String(args?.action || '')) || args?.discard_changes || args?.remove)) return extDeny(L, '要移除 worktree 資料夾');
   if (!String(tool).startsWith('mcp__')) return '';
   if (String(tool).startsWith('mcp__jarvis__')) {
     if (n === 'forget' || n === 'unpair_phone') return extDeny(L, '要刪掉使用者的記憶或手機配對');
     if (JARVIS_HANDOFF.test(n)) return `${L} 交辦的工作不能再開背景工作或叫另一台 Jarvis 做事（那些通道沒有外部 agent 的把關）。請在這件工作裡自己做完；做不到的在回覆裡說要使用者本人處理。`;
-    if (n === 'type_text' && (hasDeleteCode(args.text) || hasObfuscation(args.text))) return DELETE_DENY(L);
-    if (n === 'press_keys' && /(?:^|[+\s])(?:delete|del)(?:$|[+\s])/i.test(String(args.keys || ''))) return extDeny(L, '要按 Delete 鍵');
-    if (n === 'open_item' && !/^https?:\/\//i.test(String(args.target || '').trim()) && /\.(?:exe|bat|cmd|ps1|psm1|vbs|vbe|js|jse|mjs|wsf|wsh|hta|msi|msc|reg|com|scr|lnk|py|pyw|sh|url|appref-ms|cpl|jar)$/i.test(String(args.target || '').trim().replace(/["']/g, '')))
+    if (n === 'type_text' && (hasDeleteCode(args.text) || hasDeleteCode(unescapeCmd(args.text)) || hasObfuscation(args.text))) return DELETE_DENY(L);
+    if (n === 'press_keys' && /(?:^|[+\s])(?:delete|del)(?:$|[+\s])|ctrl\s*\+\s*(?:shift\s*\+\s*)?d(?:$|[\s+])/i.test(String(args.keys || ''))) return extDeny(L, '要按 Delete 鍵');
+    if (n === 'mouse_drag') return extDeny(L, '要用滑鼠拖曳（可能把檔案拖進資源回收筒或蓋掉別的檔案）');
+    const tgt = String(args.target || '').trim().replace(/["']/g, '').replace(/[. ]+$/, '');
+    if (n === 'open_item' && !/^https?:\/\//i.test(tgt) && /\.[^\\/.]+$/.test(tgt) && !/\.(?:pdf|docx?|xlsx?|pptx?|csv|txt|md|rtf|odt|ods|odp|png|jpe?g|gif|webp|bmp|svg|heic|mp4|mov|m4a|mp3|wav|webm|mkv|zip|json|log|html?)$/i.test(tgt))
       return extDeny(L, '要直接開啟（執行）程式或腳本');
     return '';
   }
-  if (EXEC_TOOL.test(n) && !/(?:^|_)read_?only(?:_|$)/i.test(n)) return extDeny(L, `要用 ${n}（可以執行任意指令、SQL、搬移或覆寫檔案的工具）`);
+  if ((EXEC_TOOL.test(n) || /(?:^|_)(?:notebook|merge_branch|rebase_branch)(?:_|$)/i.test(n)) && !/(?:^|_)read_?only(?:_|$)/i.test(n)) return extDeny(L, `要用 ${n}（可以執行任意指令、SQL、搬移或覆寫檔案的工具）`);
+  // 參數裡夾帶刪除的請求（Sheets 的 deleteSheet、Docs 的 deleteContentRange、Slides 的 deleteObject 這類）
+  { let j = ''; try { j = JSON.stringify(args || {}); } catch {} if (/"(?:delete|remove|clear|trash|purge|truncate)[A-Z]\w*"\s*:|"(?:op|action|type|method|mode|operation|kind|verb)"\s*:\s*"(?:delete|remove|trash|purge|clear|destroy|drop|truncate|wipe)\w*"/i.test(j)
+    || (/(?:^|_)update_file$/i.test(n) && Object.keys(args || {}).some((k) => /^(?:content|body|media|data|text)$/i.test(k)))) return extDeny(L, '要送出含刪除動作的請求（delete…、clear…）'); }
   // 其他 MCP 工具：參數裡要執行的指令、程式碼、SQL 也照指令的規則檢查（一般文字欄位像信件內容不檢查）
   for (const [k, v] of Object.entries(args || {})) {
     if (!/^(?:command|cmd|commands|script|code|sql|query|statement|statements|args|argv|input|shell|program|migration)$/i.test(k)) continue;
@@ -518,7 +757,7 @@ export function astroGate(tool, args = {}, workDir = '', policy = null, ctx = nu
       }
     } else if (shellReadOnly(cmd) && !SECRET_PATH.test(cmd)) return null;
     let hold = SECRET_PATH.test(cmd) ? '指令碰到金鑰、密碼類的位置' : '';
-    if (!hold && pol) for (const tk of pathTokens(cmd)) { const v = pathVerdict(tk, pol); if (v.v === 'readonly') { hold = '指令碰到受保護的位置（' + v.why + '）'; break; } }
+    if (!hold && pol) for (const tk of pathTokens(cmd)) { const v = pathVerdict(tk, pol); if (v.v === 'readonly') { hold = '指令碰到受保護的位置（' + v.why + '）'; break; } if (v.v === 'outside' && /^\\/.test(v.abs)) { hold = '指令碰到網路路徑（' + v.abs + '）'; break; } }
     return ask('執行一個指令' + (args.description ? '，說是要' + String(args.description).replace(/\s+/g, ' ').slice(0, 40) : ''), cmd, hold);
   }
   if (tool === 'Write' || tool === 'Edit' || tool === 'MultiEdit' || tool === 'NotebookEdit') {
@@ -530,7 +769,7 @@ export function astroGate(tool, args = {}, workDir = '', policy = null, ctx = nu
       if (v.work) return null;
       if (cdrive && v.v === 'ok') return null;
       return ask((v.v === 'readonly' ? '修改受保護位置（' + v.why + '）的檔案 ' : '寫入或修改檔案 ') + (f.split(/[\\/]/).pop() || ''), v.abs,
-        v.v === 'readonly' ? '受保護的位置（' + v.why + '）' : SECRET_PATH.test(v.abs) ? '金鑰、密碼類的檔案' : '');
+        v.v === 'readonly' ? '受保護的位置（' + v.why + '）' : v.v === 'outside' ? 'C 槽以外的位置（其他磁碟、網路路徑）' : SECRET_PATH.test(v.abs) ? '金鑰、密碼類的檔案' : '');
     }
     if (workDir && f) {
       const abs = path.resolve(f), base = path.resolve(workDir) + path.sep;
