@@ -1665,6 +1665,7 @@ function startPhone() {
     startFix: ({ title, instructions }) => tasks.start(title, instructions),
     tellFix: (id, text) => tasks.tell(id, text),
     push: (x, why) => alertAll({ phone, apns: getApns, log }, { title: (why === 'fixed' ? '改好了，待驗收：' : '待驗收：') + x.title.slice(0, 60), body: x.versions[x.versions.length - 1].summary, kind: 'review', id: x.id }).catch((e) => log('待驗收推播失敗：' + e.message)) });
+    reviews.watchInbox();   // 本機新增：scripts/review-add.mjs 放進 phone/reviews-inbox/ 的請求，幾秒內生效，不用重開
   } catch (e) { reviews = null; log('待驗收開不起來：' + e.message); }
   tasks.on('finished', (t) => { reviews?.onFinished(t).catch((e) => log('待驗收：加不進去：' + e.message)); });
   const reviewRoutes = reviews ? reviews.routes() : async () => null;

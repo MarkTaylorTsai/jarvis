@@ -2,7 +2,9 @@
 //   來源：這台的背景工作（前台交辦、LINE 交辦、另一台派來的）、外部 agent（Astro、Claude Duet）交辦的工作。
 //   只是查狀態、沒有成果的不進來（判斷不了的寧可放進來）。
 //   每一件：標題、來源、完成時間、白話摘要、完整結果、產出的檔案（可預覽、下載）、網址、commit、分支。
-//   三個狀態：待驗收（pending）、已通過（approved）、要修改（changes）。
+//   狀態：待驗收（pending）、已通過（approved）、要修改（changes）、已結案（closed：被取代或不是真正的成果，不刪、只是不佔待驗收）。
+//   種類：review（做完的成果，要你驗收）、decision（要你決定的事，標題以「要你決定：」開頭；留言就是你的決定，Jarvis 開工作照做）。
+//   沒有實際成果的背景工作（純查詢、整理清單、查進度、轉交傳話）不進來；一件工作做完好幾件不同的事，拆成好幾件。
 //   留言要修改 → 自動開一件新的背景工作接著改（帶上原本的完整結果和留言），改好後同一件多一個版本、回到待驗收。
 //
 // API（phone.mjs 的 routes，簽章驗過、配對過的手機才會到這裡）：
@@ -11,6 +13,12 @@
 //   POST /phone/reviews/<id>/approve         → { ok, item }
 //   POST /phone/reviews/<id>/comment {text}  → { ok, item, message }（自動派工去改）
 //   GET  /phone/reviews/<id>/files/<fid>     → 檔案內容（只限這一件登記過的檔案）
+//
+// 本機新增（不走網路，手機和外面都碰不到）：把 JSON 放進 <dataDir>/phone/reviews-inbox/，伺服器幾秒內讀進來，
+//   處理完的請求檔搬到 reviews-inbox/done/（同名加 .result.json 寫結果），不刪。伺服器沒開時，下次啟動會先讀。
+//   格式：{ add: [ {key, title, kind, source, summary, result, instructions, files:[完整路徑], links, commits, branches} ],
+//           close: [ {id 或 title, why, by} ] }
+//   用 scripts/review-add.mjs 放檔案並等結果。key（或去掉【…】的標題）一樣的已經有了就不重複加。
 //
 // 檔案安全：只有「這件工作產出、登記時就檢查過」的檔案拿得到；用編號拿，不收路徑。
 // 登記和下載時都再檢查一次：實際路徑（解開捷徑後）要跟登記時一樣、不是密鑰類的檔案、不在 Jarvis 自己的資料夾（工作資料夾除外）。
@@ -21,7 +29,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
-export const STATUS_TEXT = { pending: '待驗收', approved: '已通過', changes: '要修改' };
+export const STATUS_TEXT = { pending: '待驗收', approved: '已通過', changes: '要修改', closed: '已結案' };
+export const DECISION_PREFIX = '要你決定：';
 const MAX_RESULT = 60000;            // 一個版本的完整結果最多存多少字
 const MAX_FILES = 20;                // 一個版本最多附幾個檔案
 const MAX_FILE = 200e6;
@@ -113,6 +122,12 @@ export function looksQueryOnly(t, artifacts) {
   return QUERY.test(ask) && !MAKE.test(ask);
 }
 
+// 整理清單、查進度、轉交傳話這類工作：本身沒有成果（真正的成果在別的工作裡）。看標題就好，指示裡常會提到別的工作。
+const META = /待驗收|待決定|驗收清單|決定清單整理|整理.{0,6}(清單|進度|狀況|待辦)|(清單|進度).{0,4}整理|查.{0,6}進度|進度(回報|查詢|追蹤|更新)?$|追進度|盯進度|轉交|轉達|轉告|轉給|轉傳|傳話|傳給|派工|派給|交代給|催(一下)?/;
+export function looksMetaOnly(t) { return META.test(String(t.title || '')); }
+const bareTitle = (s) => String(s || '').replace(/^【[^】]*】\s*/, '').replace(DECISION_PREFIX, '').replace(/[\s，。、：:（）()「」]/g, '').toLowerCase();
+export const sameTitle = (a, b) => !!bareTitle(a) && bareTitle(a) === bareTitle(b);
+
 // 沒有模型可用時的白話摘要：結果的前幾句，拿掉 markdown 符號
 export function plainSummary(text, n = 260) {
   const s = String(text || '')
@@ -175,19 +190,27 @@ export class Reviews extends EventEmitter {
   get(id) { return this.items.find((x) => x.id === id) || null; }
 
   // 一件背景工作的成果：檔案（工具寫過的 + 結果和指令裡提到、這次工作期間有改過的）、網址、commit、分支
+  // 一個檔案能不能附上：可以就回 { file }，不行回 { why }
+  fileEntry(p) {
+    let real;
+    try { real = fs.realpathSync(p); } catch { return { why: '檔案不在了' }; }
+    const why = fileProblem(real, { protectDirs: this.o.protectDirs });
+    if (why) return { why };
+    const st = fs.statSync(real);
+    return { file: { fid: hex(6), name: path.basename(real), path: real, size: st.size, mtime: Math.round(st.mtimeMs) } };
+  }
+
   artifacts(t) {
     const files = [], seen = new Set();
     const add = (p, mustBeNew) => {
       if (files.length >= MAX_FILES) return;
-      let real;
-      try { real = fs.realpathSync(p); } catch { return; }
-      const k = real.toLowerCase();
+      const { file } = this.fileEntry(p);
+      if (!file) return;
+      const k = file.path.toLowerCase();
       if (seen.has(k)) return;
-      if (fileProblem(real, { protectDirs: this.o.protectDirs })) return;
-      const st = fs.statSync(real);
-      if (mustBeNew && st.mtimeMs < (t.started || 0) - 60000) return;     // 只是提到、這次沒動過的舊檔不算成果
+      if (mustBeNew && file.mtime < (t.started || 0) - 60000) return;     // 只是提到、這次沒動過的舊檔不算成果
       seen.add(k);
-      files.push({ fid: hex(6), name: path.basename(real), path: real, size: st.size, mtime: Math.round(st.mtimeMs) });
+      files.push(file);
     };
     const written = (t.files || []).filter((p) => typeof p === 'string');
     // 先放文件、圖片這類成果，再放程式檔
@@ -212,25 +235,145 @@ export class Reviews extends EventEmitter {
     if (id) return this.fixDone(t, id);
     if (t.status !== 'done') return null;
     const a = this.artifacts(t);
-    let summary = '', review = true;
+    let summary = '', review = true, meta = false, parts = [];
     try {
       const r = this.o.summarize ? await this.o.summarize(t, a) : null;
-      if (r) { summary = one(r.summary, 600); review = r.review !== false; }
+      if (r) { summary = one(r.summary, 600); review = r.review !== false; meta = r.meta === true; parts = Array.isArray(r.parts) ? r.parts : []; }
     } catch (e) { this.log('待驗收：摘要做不出來，用結果的前幾句：' + e.message); }
-    // 有檔案、commit 就一定進來；模型說是純查詢、規則也這樣看，才不進來
-    if (!a.files.length && !a.commits.length && !review && looksQueryOnly(t, a)) { this.log(`待驗收：#${t.id}「${t.title}」是純查詢，不放進清單`); return null; }
+    // 有檔案、commit 就一定進來。
+    // 整理清單、查進度、轉交傳話這類沒有成果的工作（模型或標題看得出來）不進來；純查詢要模型和規則都這樣看才不進來。
+    if (!a.files.length && !a.commits.length) {
+      if (meta || looksMetaOnly(t)) { this.log(`待驗收：#${t.id}「${t.title}」只是整理、查進度或轉交，沒有成果，不放進清單`); return null; }
+      if (!review && looksQueryOnly(t, a)) { this.log(`待驗收：#${t.id}「${t.title}」是純查詢，不放進清單`); return null; }
+    }
     if (!summary) summary = plainSummary(t.result);
     const at = this.now();
+    // 一件工作做完好幾件不同的事：拆成好幾件，各自驗收。檔案照模型說的分；都沒分就每件都附。
+    const split = parts.filter((p) => p && one(p.title, 80)).slice(0, 12);
+    const groups = split.length >= 2
+      ? split.map((p) => {
+        const names = (Array.isArray(p.files) ? p.files : []).map((n) => String(n).toLowerCase());
+        return { title: one(p.title, 80), summary: one(p.summary, 600) || summary, kind: p.decision ? 'decision' : 'review', names };
+      })
+      : [{ title: one(t.title, 80), summary, kind: 'review', names: null }];
+    const anyNamed = groups.some((g) => g.names?.length);
+    const out = [];
+    groups.forEach((g, i) => {
+      const files = g.names && anyNamed ? a.files.filter((f) => g.names.includes(f.name.toLowerCase())) : a.files;
+      const title = g.kind === 'decision' && !g.title.startsWith(DECISION_PREFIX) ? one(DECISION_PREFIX + g.title, 80) : g.title;
+      const x = {
+        id: hex(6), key: groups.length > 1 ? `task|${t.id}|${t.started || 0}|${i + 1}` : '', kind: g.kind, title, source: this.sourceOf(t),
+        status: 'pending', created: at, updated: at, fixing: null, instructions: clip(t.instructions, 20000),
+        versions: [this.version(1, t, g.summary, { ...a, files: files.map((f) => ({ ...f, fid: hex(6) })) })], comments: [],
+      };
+      this.items.push(x);
+      out.push(x);
+    });
+    this.changed();
+    for (const x of out) {
+      this.log(`待驗收：新增「${x.title}」（${x.source}，檔案 ${x.versions[0].files.length} 個${out.length > 1 ? `，同一件工作拆成 ${out.length} 件` : ''}）`);
+      try { this.o.push?.(x, 'new'); } catch {}
+    }
+    return out.length > 1 ? out : out[0];
+  }
+
+  // ── 本機直接新增（管理腳本、匯入）────────────────────────────
+  // 回傳 { item, added, missing:[{path, why}] }。key 一樣、或標題一樣（去掉【…】、「要你決定：」）的已經有了 → 不加，回傳那一件。
+  add(spec = {}) {
+    const kind = spec.kind === 'decision' ? 'decision' : 'review';
+    let title = one(spec.title, 80);
+    if (!title) throw new Error('沒有標題');
+    if (kind === 'decision' && !title.startsWith(DECISION_PREFIX)) title = one(DECISION_PREFIX + title, 80);
+    const key = spec.key ? one(spec.key, 160) : '';
+    const dup = this.items.find((x) => (key && x.key === key) || sameTitle(x.title, title));
+    if (dup) return { item: dup, added: false, missing: [] };
+    const files = [], missing = [], seen = new Set();
+    for (const p of (Array.isArray(spec.files) ? spec.files : []).slice(0, MAX_FILES * 2)) {
+      if (files.length >= MAX_FILES) { missing.push({ path: String(p), why: '附太多檔案了' }); continue; }
+      const abs = typeof p === 'string' && p.startsWith('~') ? path.join(this.o.home || os.homedir(), p.slice(2)) : String(p);
+      const r = path.isAbsolute(abs) ? this.fileEntry(abs) : { why: '不是完整路徑' };
+      if (!r.file) { missing.push({ path: abs, why: r.why }); continue; }
+      if (seen.has(r.file.path.toLowerCase())) continue;
+      seen.add(r.file.path.toLowerCase());
+      files.push(r.file);
+    }
+    const list = (v, n) => (Array.isArray(v) ? v : []).map((s) => one(s, 300)).filter(Boolean).slice(0, n);
+    const at = this.now();
+    const finished = Number(spec.finished) || at;
+    const result = clip(spec.result || spec.summary || '', MAX_RESULT);
     const x = {
-      id: hex(6), title: one(t.title, 80), source: this.sourceOf(t), status: 'pending', created: at, updated: at, fixing: null,
-      instructions: clip(t.instructions, 20000),
-      versions: [this.version(1, t, summary, a)], comments: [],
+      id: hex(6), key, kind, title, source: one(spec.source || '背景工作', 40), status: 'pending', created: at, updated: at, fixing: null,
+      instructions: clip(spec.instructions || '', 20000),
+      versions: [{ n: 1, taskId: Number(spec.taskId) || 0, at: finished, seconds: 0, summary: one(spec.summary, 600) || plainSummary(result),
+        result, files, links: list(spec.links, 20), commits: list(spec.commits, 20), branches: list(spec.branches, 10) }],
+      comments: [],
     };
+    if (spec.note) x.comments.push({ at, by: 'jarvis', text: one(spec.note, 600) });
     this.items.push(x);
     this.changed();
-    this.log(`待驗收：新增「${x.title}」（${x.source}，檔案 ${a.files.length} 個）`);
-    try { this.o.push?.(x, 'new'); } catch {}
-    return x;
+    this.log(`待驗收：本機新增「${x.title}」（檔案 ${files.length} 個${missing.length ? `，${missing.length} 個附不上` : ''}）`);
+    if (spec.push) try { this.o.push?.(x, 'new'); } catch {}
+    return { item: x, added: true, missing };
+  }
+
+  // 結案：不是真正的成果、或被拆開的新項目取代了。不刪，只是不再佔待驗收。
+  close(idOrTitle, why = '', by = []) {
+    const x = this.get(idOrTitle) || this.items.find((i) => i.title === idOrTitle) || null;
+    if (!x) return { ok: false, code: 404, error: '找不到這一件' };
+    if (x.fixing) return { ok: false, code: 409, error: '這件還在修改中，先不要結案' };
+    if (x.status === 'closed') return { ok: true, item: x, already: true };
+    x.status = 'closed';
+    x.updated = this.now();
+    x.closedWhy = one(why || '已結案', 300);
+    if (by.length) x.replacedBy = by.slice(0, 50);
+    x.comments.push({ at: x.updated, by: 'jarvis', kind: 'close', text: '已結案：' + x.closedWhy });
+    this.changed();
+    this.log(`待驗收：「${x.title}」結案（${x.closedWhy}）`);
+    return { ok: true, item: x };
+  }
+
+  // 讀 reviews-inbox/ 裡的請求檔（本機的腳本放進來的）。處理完搬到 done/，結果寫在旁邊。回傳處理了幾個檔。
+  importInbox() {
+    const dir = path.join(path.dirname(this.file), 'reviews-inbox');
+    let names = [];
+    try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json') && !n.endsWith('.tmp')).sort(); } catch { return 0; }
+    if (!names.length) return 0;
+    const done = path.join(dir, 'done');
+    fs.mkdirSync(done, { recursive: true });
+    for (const n of names) {
+      const src = path.join(dir, n);
+      const res = { at: this.now(), added: [], skipped: [], closed: [], errors: [] };
+      try {
+        const req = JSON.parse(fs.readFileSync(src, 'utf8'));
+        const ids = [];
+        for (const spec of Array.isArray(req.add) ? req.add : []) {
+          try {
+            const r = this.add(spec);
+            ids.push(r.item.id);
+            (r.added ? res.added : res.skipped).push({ id: r.item.id, title: r.item.title, status: r.item.status, files: r.item.versions.at(-1).files.length, missing: r.missing });
+          } catch (e) { res.errors.push(`${one(spec?.title, 40)}：${e.message}`); }
+        }
+        for (const c of Array.isArray(req.close) ? req.close : []) {
+          const r = this.close(c.id || c.title, c.why, Array.isArray(c.by) ? c.by : c.by === 'added' ? ids : []);
+          if (r.ok) res.closed.push({ id: r.item.id, title: r.item.title, already: !!r.already });
+          else res.errors.push(`結案 ${c.id || c.title}：${r.error}`);
+        }
+      } catch (e) { res.errors.push('請求檔讀不懂：' + e.message); }
+      const stamp = new Date(this.now()).toISOString().replace(/[-:]/g, '').slice(0, 15);
+      const base = path.join(done, `${stamp}-${n.replace(/\.json$/, '')}`);
+      try { fs.writeFileSync(base + '.result.json', JSON.stringify(res, null, 1)); } catch {}
+      try { fs.renameSync(src, base + '.json'); } catch (e) { this.log('待驗收：請求檔搬不走：' + e.message); }
+      this.log(`待驗收：讀進 ${n}：新增 ${res.added.length}、已經有了 ${res.skipped.length}、結案 ${res.closed.length}${res.errors.length ? '、問題 ' + res.errors.length : ''}`);
+    }
+    return names.length;
+  }
+  // 開始盯 reviews-inbox/（先讀一次，之後每 ms 毫秒看一次）。回傳停止的函式。
+  watchInbox(ms = 2000) {
+    const tick = () => { try { this.importInbox(); } catch (e) { this.log('待驗收：讀請求檔出錯：' + e.message); } };
+    tick();
+    const h = setInterval(tick, ms);
+    h.unref?.();
+    return () => clearInterval(h);
   }
 
   version(n, t, summary, a) {
@@ -269,6 +412,7 @@ export class Reviews extends EventEmitter {
     const x = this.get(id);
     if (!x) return { ok: false, code: 404, error: '找不到這一件，可能太舊被清掉了' };
     if (x.fixing) return { ok: false, code: 409, error: '這件還在照你的留言修改中，改好再驗收' };
+    if (x.status === 'closed') return { ok: false, code: 409, error: '這件已經結案了：' + (x.closedWhy || '') };
     x.status = 'approved';
     x.updated = this.now();
     x.comments.push({ at: x.updated, by: 'me', kind: 'approve', version: x.versions.length, text: '通過' });
@@ -296,7 +440,7 @@ export class Reviews extends EventEmitter {
     }
     if (!this.o.startFix) return { ok: false, code: 503, error: '這台電腦現在不能派背景工作' };
     let t;
-    try { t = this.o.startFix({ title: '修改：' + x.title, instructions: this.fixInstructions(x, text) }); }
+    try { t = this.o.startFix({ title: (x.kind === 'decision' ? '照決定處理：' + x.title.replace(DECISION_PREFIX, '') : '修改：' + x.title), instructions: this.fixInstructions(x, text) }); }
     catch (e) { return { ok: false, code: 409, error: '派不出去：' + e.message }; }
     t.reviewOf = x.id;
     this.fixing.set(t.id, x.id);
@@ -311,6 +455,15 @@ export class Reviews extends EventEmitter {
 
   fixInstructions(x, text) {
     const v = x.versions[x.versions.length - 1];
+    if (x.kind === 'decision') return [
+      `「${x.title.replace(DECISION_PREFIX, '')}」這件事的決定如下，照這個決定接著處理。DGX 和資訊電腦稽核期間不碰、刪除一律不做、付款不做這些規矩照舊；碰到這些或做不到的部分，照實回報，不要硬做。`,
+      `\n【決定】\n${text}`,
+      `\n【這件事的背景】\n${v.summary}`,
+      `\n【詳細內容】\n${clip(v.result, 30000)}`,
+      (v.files || []).length ? `\n【相關檔案】\n${v.files.map((f) => `- ${f.path}`).join('\n')}` : '',
+      x.instructions ? `\n【原本的工作指示】\n${clip(x.instructions, 8000)}` : '',
+      '\n做完後的回報：白話講照決定做了什麼、還差什麼；有 commit 的話寫出 commit 編號。',
+    ].filter(Boolean).join('\n');
     const old = x.comments.filter((c) => c.by === 'me' && c.kind === 'change');
     const files = (v.files || []).map((f) => `- ${f.path}`).join('\n');
     return [
@@ -329,20 +482,20 @@ export class Reviews extends EventEmitter {
   // ── 給手機的資料 ──
   row(x) {
     const v = x.versions[x.versions.length - 1];
-    return { id: x.id, title: x.title, source: x.source, status: x.status, statusText: x.fixing ? '修改中' : STATUS_TEXT[x.status], fixing: !!x.fixing,
+    return { id: x.id, kind: x.kind || 'review', title: x.title, source: x.source, status: x.status, statusText: x.fixing ? '修改中' : STATUS_TEXT[x.status], fixing: !!x.fixing,
       created: x.created, updated: x.updated, finished: v.at, version: v.n, summary: v.summary, files: v.files.length,
       links: v.links.length, commits: v.commits.length, comments: x.comments.filter((c) => c.by === 'me' && c.kind === 'change').length };
   }
   detail(x) {
     const pubFile = (f) => ({ fid: f.fid, name: f.name, size: f.size, mime: mimeOf(f.name), ok: !fileProblem(f.path, { protectDirs: this.o.protectDirs }) });
-    return { ...this.row(x), fixingTask: x.fixing || 0,
+    return { ...this.row(x), fixingTask: x.fixing || 0, closedWhy: x.closedWhy || '',
       versions: x.versions.map((v) => ({ n: v.n, taskId: v.taskId, at: v.at, seconds: v.seconds, summary: v.summary, result: v.result,
         files: v.files.map(pubFile), links: v.links, commits: v.commits, branches: v.branches })),
       comments: x.comments.map((c) => ({ at: c.at, by: c.by, kind: c.kind || 'note', version: c.version || 0, text: c.text, taskId: c.taskId || 0 })) };
   }
   list() {
-    const order = { pending: 0, changes: 1, approved: 2 };
-    const items = this.items.map((x) => this.row(x)).sort((a, b) => (order[a.status] - order[b.status]) || b.updated - a.updated);
+    const order = { pending: 0, changes: 1, approved: 2, closed: 3 };
+    const items = this.items.map((x) => this.row(x)).sort((a, b) => ((order[a.status] ?? 4) - (order[b.status] ?? 4)) || b.updated - a.updated);
     return { now: this.now(), ...this.counts(), items };
   }
 
@@ -396,8 +549,11 @@ export function watchReviews({ reviews, phone }) {
 // 給模型做白話摘要的提示（main.mjs 用 Haiku 跑一次，沒有工具）
 export function summaryPrompt(t, a) {
   return `下面是一件背景工作的指示和最後的結果。請用繁體中文（台灣用語）、口語白話，寫一段給老闆看的驗收摘要：做了什麼、現在能不能用、還差什麼（沒有就不用講）。兩到四句，不要條列、不要 markdown、不要貼路徑或程式碼。
-另外判斷：這件工作是不是「純查詢」──只是查狀態、讀資料、回答問題，沒有做出任何檔案、修改、設定變更或其他成果。判斷不了就當作不是純查詢。
-只回一個 JSON：{"queryOnly": true 或 false, "summary": "摘要"}
+另外判斷三件事：
+1. queryOnly：是不是「純查詢」──只是查狀態、讀資料、回答問題，沒有做出任何檔案、修改、設定變更或其他成果。判斷不了就當作不是。
+2. noOutcome：是不是只是整理清單、查進度、轉交傳話、派工給別人這類本身沒有成果的工作（真正的成果在別的工作裡）。判斷不了就當作不是。
+3. parts：這件工作是不是同時完成了好幾件「不同」的事（不同的專案或不同的成果，不是同一件事的幾個步驟）。是的話每一件列一項：title 寫那件事本身（例如「遠端連線申請表 12/9–12/10 補簽核欄」）、summary 用同樣的口氣寫兩到四句、files 列屬於它的檔名（從上面的產出檔案裡挑）、decision 表示這件是要老闆決定的事（true/false）。只有一件事就給空陣列。
+只回一個 JSON：{"queryOnly": false, "noOutcome": false, "summary": "摘要", "parts": []}
 
 【標題】${t.title}
 【指示】${clip(t.instructions, 3000)}
@@ -409,5 +565,10 @@ ${clip(t.result, 12000)}`;
 export function parseSummary(text) {
   const m = /\{[\s\S]*\}/.exec(String(text || ''));
   if (!m) return null;
-  try { const j = JSON.parse(m[0]); return { summary: String(j.summary || ''), review: j.queryOnly !== true }; } catch { return null; }
+  try {
+    const j = JSON.parse(m[0]);
+    const parts = (Array.isArray(j.parts) ? j.parts : []).filter((p) => p && typeof p === 'object' && p.title)
+      .map((p) => ({ title: String(p.title), summary: String(p.summary || ''), files: Array.isArray(p.files) ? p.files.map(String) : [], decision: p.decision === true }));
+    return { summary: String(j.summary || ''), review: j.queryOnly !== true, meta: j.noOutcome === true, parts };
+  } catch { return null; }
 }

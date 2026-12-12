@@ -9,7 +9,7 @@ import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
 import { Phone, authHeader } from '../phone.mjs';
 import { Tasks } from '../tasks.mjs';
-import { Reviews, watchReviews, fileProblem, commitsIn, branchesIn, linksIn, pathsIn, plainSummary, looksQueryOnly, parseSummary, summaryPrompt } from '../phone-review.mjs';
+import { Reviews, watchReviews, fileProblem, commitsIn, branchesIn, linksIn, pathsIn, plainSummary, looksQueryOnly, looksMetaOnly, sameTitle, parseSummary, summaryPrompt } from '../phone-review.mjs';
 
 let passed = 0;
 const t = async (name, fn) => { await fn(); passed++; console.log('通過  ' + name); };
@@ -96,9 +96,18 @@ await t('工具函式：commit、分支、網址、路徑、純查詢判斷、�
   assert.equal(looksQueryOnly({ title: '查完寫報告', instructions: '查狀態然後寫報告', steps: [], files: [] }, { files: [], commits: [] }), false);
   assert.equal(looksQueryOnly({ title: '查', instructions: '查', steps: [{ label: '改 a.md' }], files: [] }, { files: [], commits: [] }), false);
   assert.equal(plainSummary('## 結果\n**做好了**。可以用了。\n```\ncode\n```\n還差簽名。'), '結果 做好了。可以用了。 還差簽名。');
-  assert.deepEqual(parseSummary('好的 {"queryOnly": true, "summary": "查了"}'), { summary: '查了', review: false });
+  assert.deepEqual(parseSummary('好的 {"queryOnly": true, "summary": "查了"}'), { summary: '查了', review: false, meta: false, parts: [] });
+  assert.deepEqual(parseSummary('{"noOutcome": true, "summary": "s", "parts": [{"title": "A", "summary": "a", "files": ["x.md"], "decision": true}, {"summary": "沒標題的不要"}]}'),
+    { summary: 's', review: true, meta: true, parts: [{ title: 'A', summary: 'a', files: ['x.md'], decision: true }] });
+  assert.equal(looksMetaOnly({ title: '整理待驗收清單' }), true);
+  assert.equal(looksMetaOnly({ title: '查一下宇祥的進度' }), true);
+  assert.equal(looksMetaOnly({ title: '把這段轉交給 Mac 的 Claude' }), true);
+  assert.equal(looksMetaOnly({ title: '寫季報' }), false);
+  assert.equal(sameTitle('【要你驗收】遠端連線申請表', '遠端連線申請表'), true);
+  assert.equal(sameTitle('要你決定：Postiz', 'Postiz'), true);
+  assert.equal(sameTitle('A', 'B'), false);
   assert.equal(parseSummary('沒有 JSON'), null);
-  assert.match(summaryPrompt({ title: 'T', instructions: 'I', result: 'R' }, { files: [], commits: [] }), /queryOnly/);
+  assert.match(summaryPrompt({ title: 'T', instructions: 'I', result: 'R' }, { files: [], commits: [] }), /queryOnly[\s\S]*noOutcome[\s\S]*parts/);
 });
 
 await t('檔案檢查：密鑰檔、.ssh、Jarvis 設定擋下，工作資料夾和一般檔案可以', async () => {
@@ -266,6 +275,128 @@ await t('壞的請求：空留言、格式錯、不認得的路徑', async () =>
   assert.equal((await req(dev, 'POST', `/phone/reviews/${y.id}/comment`, { text: '   ' })).status, 400);
   assert.equal((await req(dev, 'GET', '/phone/reviews/abc')).status, 404);
   assert.equal((await req(dev, 'POST', '/phone/reviews/000000000000/approve', {})).status, 404);
+});
+
+// ── 本機新增、結案、整理清單不進來、一件拆多件 ──
+await t('本機新增：一件一項，附檔檢查過；同 key 或同標題不重複加；密鑰檔、不在的檔案回報附不上', async () => {
+  const before = reviews.items.length;
+  const r = reviews.add({ key: 'k1', title: '遠端連線申請表 12/9–12/10 補簽核欄', summary: '承辦人填了 MIA，主管填了 Yuan。', result: '詳細內容', source: '背景工作',
+    files: [report, secret, path.join(work, '不在.docx'), 'relative.txt'], commits: ['abc1234'], links: ['https://example.com/x'] });
+  assert.equal(r.added, true);
+  assert.equal(r.item.status, 'pending');
+  assert.equal(r.item.kind, 'review');
+  assert.deepEqual(r.item.versions[0].files.map((f) => f.name), ['報告.docx']);
+  assert.deepEqual(r.missing.map((m) => path.basename(m.path)), ['.env', '不在.docx', 'relative.txt']);
+  assert.equal(reviews.add({ key: 'k1', title: '別的標題' }).added, false);
+  assert.equal(reviews.add({ title: '【要你驗收】遠端連線申請表 12/9–12/10 補簽核欄' }).added, false);
+  const d = reviews.add({ key: 'k2', kind: 'decision', title: 'Postiz 要繼續還是放棄', summary: '選一個。' });
+  assert.equal(d.item.title, '要你決定：Postiz 要繼續還是放棄');
+  assert.equal(d.item.kind, 'decision');
+  assert.equal(reviews.items.length, before + 2);
+  assert.throws(() => reviews.add({ title: '  ' }), /沒有標題/);
+  const l = await req(dev, 'GET', '/phone/reviews');
+  assert.ok(l.body.items.some((x) => x.id === d.item.id && x.kind === 'decision' && x.status === 'pending'));
+  const f = r.item.versions[0].files[0];
+  assert.equal((await req(dev, 'GET', `/phone/reviews/${r.item.id}/files/${f.fid}`)).status, 200);
+});
+
+await t('要你決定的項目：留言就是決定，開工作照決定處理（指示帶背景、守規矩）', async () => {
+  const d = reviews.items.find((x) => x.key === 'k2');
+  const r = await req(dev, 'POST', `/phone/reviews/${d.id}/comment`, { text: '放棄，改用現成服務' });
+  assert.equal(r.status, 200);
+  const fix = started.at(-1);
+  assert.equal(fix.title, '照決定處理：Postiz 要繼續還是放棄');
+  assert.match(fix.instructions, /【決定】\n放棄，改用現成服務/);
+  assert.match(fix.instructions, /刪除一律不做/);
+  workers.at(-1).emit('done', { ok: true, result: '已改用現成服務的試用帳號。' });
+  await until(() => d.versions.length === 2);
+  assert.equal(d.status, 'pending');
+});
+
+await t('結案：不刪，只是不佔待驗收；不能再通過；清單排最後', async () => {
+  const x = reviews.add({ title: '整理待驗收清單（總表）', summary: '13 件的摘要' }).item;
+  const n = reviews.counts().pending;
+  const r = reviews.close(x.id, '已拆成各自的驗收項目', ['a', 'b']);
+  assert.equal(r.ok, true);
+  assert.equal(reviews.get(x.id).status, 'closed');
+  assert.deepEqual(reviews.get(x.id).replacedBy, ['a', 'b']);
+  assert.equal(reviews.counts().pending, n - 1);
+  assert.equal(reviews.close(x.id, 'again').already, true);
+  assert.equal((await req(dev, 'POST', `/phone/reviews/${x.id}/approve`, {})).status, 409);
+  const l = await req(dev, 'GET', '/phone/reviews');
+  assert.equal(l.body.items.at(-1).id, x.id);
+  assert.equal(l.body.items.at(-1).statusText, '已結案');
+  const again = new Reviews({ dir: dataDir, protectDirs: [dataDir] });
+  assert.equal(again.get(x.id).status, 'closed');                       // 存檔後還在
+});
+
+await t('reviews-inbox：放請求檔就生效（新增、結案、不重複），處理完搬到 done/ 不刪；腳本會等到結果', async () => {
+  const inbox = path.join(dataDir, 'phone', 'reviews-inbox');
+  fs.mkdirSync(inbox, { recursive: true });
+  const target = reviews.add({ title: '舊的總表', summary: '總表' }).item;
+  fs.writeFileSync(path.join(inbox, 'a.json'), JSON.stringify({
+    add: [{ key: 'batch|1', title: '宇祥 .gitignore 補規則', summary: '補了 7 條。', files: [pic] }, { key: 'batch|2', kind: 'decision', title: 'docker 群組要不要留', summary: '保留或還原。' }, { title: '' }],
+    close: [{ id: target.id, why: '被拆開的項目取代', by: 'added' }],
+  }));
+  fs.writeFileSync(path.join(inbox, 'b.json'), '{壞掉');
+  const stop = reviews.watchInbox(50);
+  await until(() => fs.readdirSync(inbox).filter((n) => n.endsWith('.json')).length === 0);
+  stop();
+  const done = fs.readdirSync(path.join(inbox, 'done'));
+  assert.equal(done.filter((n) => n.endsWith('.result.json')).length, 2);
+  assert.equal(done.filter((n) => !n.endsWith('.result.json')).length, 2);         // 原本的請求檔還在，只是搬走
+  const res = JSON.parse(fs.readFileSync(path.join(inbox, 'done', done.find((n) => n.endsWith('-a.result.json'))), 'utf8'));
+  assert.equal(res.added.length, 2);
+  assert.equal(res.errors.length, 1);
+  assert.equal(res.closed[0].id, target.id);
+  assert.equal(reviews.get(target.id).status, 'closed');
+  assert.equal(reviews.get(target.id).replacedBy.length, 2);
+  const bad = JSON.parse(fs.readFileSync(path.join(inbox, 'done', done.find((n) => n.endsWith('-b.result.json'))), 'utf8'));
+  assert.match(bad.errors[0], /讀不懂/);
+  // 再放一次同樣的：不重複加
+  const n = reviews.items.length;
+  fs.writeFileSync(path.join(inbox, 'c.json'), JSON.stringify({ add: [{ key: 'batch|1', title: '宇祥 .gitignore 補規則' }] }));
+  reviews.importInbox();
+  assert.equal(reviews.items.length, n);
+  // 腳本：放檔、等結果（這裡用另一個 Reviews 物件當作開著的伺服器）
+  const live = new Reviews({ dir: dataDir, home: root, protectDirs: [dataDir] });
+  const stop2 = live.watchInbox(100);
+  const script = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', 'scripts', 'review-add.mjs');
+  const out = await new Promise((ok, no) => { import('node:child_process').then(({ execFile }) => execFile(process.execPath, [script, '--data', dataDir, '--title', '腳本加的', '--summary', '好了', '--file', report, '--wait', '10'], (e, so, se) => (e ? no(new Error(se || e.message)) : ok(so)))); });
+  stop2();
+  assert.match(out, /新增：腳本加的（[0-9a-f]{12}，附檔 1 個）/);
+  assert.ok(live.items.some((x) => x.title === '腳本加的'));
+});
+
+await t('整理清單、查進度、轉交這類沒有成果的工作不進來；有 commit 的還是進來', async () => {
+  const before = reviews.items.length;
+  await run('整理待驗收清單', '把要我決定和驗收的事整理好放進清單', [], '整理好了 13 項。');
+  await run('轉交給 Mac 的 Claude', '把這段話轉過去', [], '已經送出。');
+  await sleep(50);
+  assert.equal(reviews.items.length, before);
+  await run('查一下 LawDesk 進度順便修腳本', '查進度，有錯就修', [], '修好了，commit 0a1b2c3d。');
+  await itemOfTask('查一下 LawDesk 進度順便修腳本');
+});
+
+await t('一件工作做完好幾件不同的事：拆成好幾件，檔案照模型說的分，要決定的標出來', async () => {
+  const doc = path.join(work, '申請表.docx'); fs.writeFileSync(doc, 'D');
+  const md = path.join(work, '評估.md'); fs.writeFileSync(md, 'M');
+  const multi = new Reviews({ dir: path.join(root, 'multi'), home: root, protectDirs: [dataDir], log: () => {},
+    summarize: async () => ({ summary: '做了兩件事。', review: true, parts: [
+      { title: '申請表補簽核欄', summary: '填好了 MIA 和 Yuan。', files: ['申請表.docx'] },
+      { title: '刪檔評估', summary: '建議做專用刪除工具。', files: ['評估.md'], decision: true }] }) });
+  const x = { id: 77, title: '收尾三件事', instructions: '把剩下的做完', status: 'done', started: Date.now() - 1000, ended: Date.now(), result: `好了：${doc}、${md}`, files: [doc, md], steps: [] };
+  const out = await multi.onFinished(x);
+  assert.equal(out.length, 2);
+  assert.deepEqual(multi.items.map((i) => i.title), ['申請表補簽核欄', '要你決定：刪檔評估']);
+  assert.deepEqual(multi.items.map((i) => i.kind), ['review', 'decision']);
+  assert.deepEqual(multi.items.map((i) => i.versions[0].files.map((f) => f.name)), [['申請表.docx'], ['評估.md']]);
+  assert.equal(multi.items[1].versions[0].summary, '建議做專用刪除工具。');
+  assert.notEqual(multi.items[0].versions[0].files[0].fid, multi.items[1].versions[0].files[0].fid);
+  // 模型只說一件：照舊一件
+  const one = new Reviews({ dir: path.join(root, 'one'), home: root, protectDirs: [dataDir], summarize: async () => ({ summary: 's', review: true, parts: [{ title: '只有一件' }] }) });
+  const y = await one.onFinished({ ...x, id: 78 });
+  assert.equal(y.title, '收尾三件事');
 });
 
 await phone.stop?.();
