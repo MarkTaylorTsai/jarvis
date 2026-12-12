@@ -247,7 +247,7 @@ export async function gateTool(b, tool, args = {}) {
   // 另一台 Jarvis 派來的工作（b.fromPeer）：對方的話不等於使用者本人同意，危險動作一律先問這台電腦前的使用者，免確認模式也一樣。
   // 例外：使用者在 peer.json 設了 trust（明確說另一台派來的不用再問），就直接做。
   // 外部 AI 助理 Astro 交辦的工作（b.fromAstro）：用更嚴的把關（astro.mjs 的 astroGate），只讀、查詢直接做，其他一律先問使用者本人；
-  // 免確認模式、LINE 免確認、peer 的 trust 都不適用。
+  // 免確認模式、LINE 免確認、peer 的 trust 都不適用；外部 agent 自己的開關是 config.json 的 agentAutoApprove（b.astroAuto）。
   // 檔案規則（b.astroPolicy，astro.json 的 fileAccess / fileDeny / fileReadOnly）和稽核紀錄（b.astroAudit）由主程式接上。
   if (b.fromAstro) {
     let pol = null;
@@ -256,6 +256,18 @@ export async function gateTool(b, tool, args = {}) {
     const g = astroGate(tool, args, b.astroWorkDir || '', pol);
     if (!g) { audit('allowed'); return null; }
     if (g.deny) { audit('denied', g.deny); return { decision: 'deny', reason: g.deny }; }
+    // 免確認（config.json 的 agentAutoApprove，主程式接上 b.astroAuto）：不推到手機問，直接放行並記紀錄；
+    // 但碰到金鑰類、受保護位置、刪除、付款的（g.ask.hold）直接擋，也不問。
+    let auto = false;
+    try { auto = b.astroAuto?.() === true; } catch {}
+    if (auto) {
+      if (g.ask.hold) {
+        const why = `這個動作涉及${g.ask.hold}，外部 agent 交辦的工作一律不准做（免確認模式也一樣）。不要換方法繞過，在回覆裡說這一步沒有執行、需要使用者本人處理。`;
+        audit('denied', why); return { decision: 'deny', reason: why };
+      }
+      audit('allowed-auto', g.ask.speech);
+      return { decision: 'allow', reason: '外部 agent 免確認：自動放行' };
+    }
     const ok = b.confirm ? await b.confirm(g.ask.speech, g.ask.detail) : false;
     audit(ok ? 'allowed-by-user' : 'refused-by-user', g.ask.speech);
     return { decision: ok ? 'allow' : 'deny',

@@ -3,9 +3,14 @@
 import { EventEmitter } from 'node:events';
 import { WAITING_TEXT } from './reconnect.mjs';
 
+export const TASK_MAX_DEFAULT = 20;
+// config.json 的 taskMax → 實際用的上限（1 到 50，沒設或設錯就用預設 20）
+export const taskMaxOf = (v) => { const n = Math.floor(Number(v)); return n >= 1 ? Math.min(50, n) : TASK_MAX_DEFAULT; };
+
 export class Tasks extends EventEmitter {
   // makeWorker(task) → 一個像 Brain 的物件：start()、send(text)、interrupt()、stop()，會發出 text／done／error／closed。
-  constructor({ makeWorker, max = 3, timeoutMinutes = 30, keep = 20 }) {
+  // max：同時最多幾件（前台交辦、外部 agent 交辦的共用這個上限），主程式從 config.json 的 taskMax 帶進來
+  constructor({ makeWorker, max = TASK_MAX_DEFAULT, timeoutMinutes = 30, keep = 20 }) {
     super();
     this.makeWorker = makeWorker;
     this.max = max;

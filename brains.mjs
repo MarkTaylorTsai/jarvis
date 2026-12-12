@@ -27,7 +27,7 @@ export function createBrain(cfg, assist = null, opts = {}) {
 }
 
 // 這些屬性外面會直接設在大腦上（main.mjs、tasks 的 makeWorker），要轉給每一個成員。
-const PASS = ['control', 'confirm', 'peerMeta', 'fromPeer', 'fromLine', 'fromAstro', 'astroWorkDir', 'astroPolicy', 'astroAudit'];
+const PASS = ['control', 'confirm', 'peerMeta', 'fromPeer', 'fromLine', 'fromAstro', 'astroWorkDir', 'astroPolicy', 'astroAudit', 'astroAuto'];
 
 export class FallbackBrain extends EventEmitter {
   constructor(chain, cfg, assist, opts = {}) {

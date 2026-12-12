@@ -242,6 +242,9 @@ await (async () => {
   const { EventEmitter } = await import('node:events');
   const workers = [];
   const make = () => { const w = new EventEmitter(); w.start = () => {}; w.sent = []; w.send = (x) => w.sent.push(x); w.stopped = 0; w.stop = () => { w.stopped++; }; w.interrupted = 0; w.interrupt = async () => { w.interrupted++; }; workers.push(w); return w; };
+  const { taskMaxOf, TASK_MAX_DEFAULT } = await import('../tasks.mjs');
+  assert.equal(TASK_MAX_DEFAULT, 20); assert.equal(new Tasks({ makeWorker: make }).max, 20);
+  assert.equal(taskMaxOf(undefined), 20); assert.equal(taskMaxOf('abc'), 20); assert.equal(taskMaxOf(0), 20); assert.equal(taskMaxOf(5), 5); assert.equal(taskMaxOf(999), 50);
   const tasks = new Tasks({ makeWorker: make, max: 2, timeoutMinutes: 0.0005 });
   const done = [];
   tasks.on('finished', (x) => done.push(x));

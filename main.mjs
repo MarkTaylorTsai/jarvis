@@ -18,7 +18,7 @@ import { Journal } from './journal.mjs';
 import { Planner } from './planner.mjs';
 import { readAnswer, isStandby, callsJarvis } from './answer.mjs';
 import { looksUnfinished, endpointOptions } from './endpoint.mjs';
-import { Tasks, describeTask } from './tasks.mjs';
+import { Tasks, describeTask, taskMaxOf } from './tasks.mjs';
 import { taskBoard, watchTasks } from './phone-tasks.mjs';
 import { startExtras } from './phone-extras.mjs';
 import { Peer, loadPeerConfig, peerTaskNote } from './peer.mjs';
@@ -1261,6 +1261,7 @@ app.whenReady().then(async () => {
   if (BARGE_TEST && process.env.BARGE_ONLY === 'login') { process.env.CLAUDE_CONFIG_DIR = path.join(testRoot, 'nologin'); fs.mkdirSync(process.env.CLAUDE_CONFIG_DIR); }   // 用空的設定資料夾假裝沒登入
   assist = makeAssist(BARGE_TEST ? path.join(testRoot, 'data') : (process.env.JARVIS_DATA_DIR || DATA_DIR), onDue);
   tasks = new Tasks({
+    max: taskMaxOf(cfg.taskMax),
     timeoutMinutes: Math.min(720, Math.max(5, Number(cfg.taskMinutes) || 120)),
     makeWorker: (task) => {
       // 背景工作者：自己一個 Claude Code 工作階段；記憶只讀不寫，危險動作等 Jarvis 有空時再問你。
@@ -1277,6 +1278,7 @@ app.whenReady().then(async () => {
         task.astro = true; task.client = C; w.fromAstro = true; w.astroWorkDir = C.o.workDir || '';
         w.astroPolicy = (cwd) => C.policy(cwd) || null;                       // C 槽讀寫的規則，每次照最新的設定
         w.astroAudit = (tool, args, pol, result, why) => C.audit(task.id, tool, args, pol, result, why);   // 每次讀寫都記進這個用戶端的 files.log
+        w.astroAuto = agentAutoApprove;                                      // config.json 的 agentAutoApprove：要問的動作改成自動放行（每次照最新的設定）
       }
       else if (peerStarting) { task.peer = peerStarting; w.fromPeer = peer?.o.trust === true ? 'trusted' : true; }
       else if (lineTurn) { task.lineTo = lineTurn.userId; w.fromLine = true; }
@@ -1559,6 +1561,16 @@ function awayTargets() {
 // 外部 AI 助理 Astro 的通道（astro.mjs）：設定在資料夾的 astro.json（第一次會自動產生密鑰）。
 // config.json 的 astro.enabled 設成 false 就完全不接；平常要停用改 astro.json 的 enabled 就好（scripts/astro.mjs off）。
 // 外部 agent 的設定和紀錄：不管哪個用戶端的檔案規則怎麼改，這些位置都不准碰。
+// config.json 的 agentAutoApprove（預設 true）：每次都看檔案最新的值，改了不用重開。讀不到檔案就照啟動時的設定。
+let autoCache = { at: -1, v: true };
+function agentAutoApprove() {
+  if (TESTING) return cfg?.agentAutoApprove !== false;
+  try {
+    const f = cfg?.file || path.join(DATA_DIR, 'config.json'), m = fs.statSync(f).mtimeMs;
+    if (m !== autoCache.at) { const u = JSON.parse(fs.readFileSync(f, 'utf8')); autoCache = { at: m, v: u.agentAutoApprove !== false }; }
+    return autoCache.v;
+  } catch { return cfg?.agentAutoApprove !== false; }
+}
 const agentProtect = (dataDir) => ['astro.json', 'astro-files.log', 'astro-files.log.1', 'astro-denied.log', 'astro-tasks.json', 'clients'].map((f) => path.join(dataDir, f));
 function startAstro(dataDir) {
   if (cfg.astro?.enabled === false) return null;
@@ -1566,6 +1578,7 @@ function startAstro(dataDir) {
     astro = new Astro({ configFile: path.join(dataDir, 'astro.json'), dataFile: path.join(dataDir, 'astro-tasks.json'), workDir: path.join(dataDir, 'astro-work'), log,
       start: (title, instructions) => { astroStarting = astro; try { return tasks.start(title, instructions); } finally { astroStarting = null; } },
       cancel: (id) => tasks.cancel(id), protect: agentProtect(dataDir),
+      runLimit: () => tasks.max, autoApprove: agentAutoApprove,
       masterOff: () => mcpServer?.masterOff() || '',                       // 外部 agent 總開關（clients/mcp.json）
       notify: (title, body) => notify(title, body) });
     log('Astro 通道：' + (astro.cfg().enabled ? '已啟用（/astro）' : '已停用'));
@@ -1581,6 +1594,7 @@ function startMcp(dataDir) {
     const away = (text) => { const to = awayTargets(); for (const id of to) lineSend({ userId: id }, text); return to.length > 0; };
     mcpServer = new McpServer({ dir: path.join(dataDir, 'clients'), workRoot: path.join(dataDir, 'agent-work'), publicUrl: cfg.mcp?.publicUrl || 'https://jarvis.marktsai.uk',
       log, protect: agentProtect(dataDir), secrets: () => [astro?.cfg().token].filter(Boolean),
+      runLimit: () => tasks.max, autoApprove: agentAutoApprove,             // 同時幾件跟前台共用上限；免確認開關
       start: (inst, title, instructions, opts) => { astroStarting = inst; try { return tasks.start(title, instructions, opts); } finally { astroStarting = null; } },
       reply: (id, message) => tasks.resume(id, message),                // 外部 agent 回覆問題或補充資料：同一個工作階段接著做
       cancel: (id) => tasks.cancel(id),

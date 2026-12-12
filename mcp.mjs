@@ -186,6 +186,12 @@ export class McpServer {
   }
   saveCfg(c) { saveMcpConfig(this.file, c); this.cfgCache = null; }
   masterOff() { return this.cfg().enabled === false ? '總開關關閉' : ''; }
+  auto() { try { return this.o.autoApprove?.() === true; } catch { return false; } }
+  runLimit() { const n = Number(this.o.runLimit?.()); return n >= 1 ? n : 2; }
+  rulesText() {
+    return 'Deleting files or data is always refused; key/secret files and payments are off limits; '
+      + (this.auto() ? 'other actions (pushing, publishing, sending) run without waiting for the owner.' : 'pushing, publishing or sending anything outside needs the owner\'s approval on their phone, so some tasks wait or come back refused.');
+  }
   // 總開關一關：取消所有外部 agent 還在跑的工作（舊的 /astro 由主程式另外接）
   tick() {
     if (this.masterOff()) for (const i of this.insts.values()) if (i.running().length) i.cancelAll('總開關');
@@ -201,6 +207,7 @@ export class McpServer {
       i = new Astro({ name: 'mcp-' + name, label: e.label || name, configFile: this.file, dataFile: path.join(this.o.dir, `mcp-${name}-tasks.json`),
         workDir: path.join(this.o.workRoot || path.join(this.o.dir, '..', 'agent-work'), name), auditFile: path.join(this.o.dir, `mcp-${name}-files.log`),
         log: this.log, now: this.now, home: this.o.home, protect: this.o.protect, secrets: this.o.secrets,
+        runLimit: () => this.o.runLimit?.(), autoApprove: () => this.auto(),
         load: () => { const c = this.cfg(), x = c.clients[name] || {}; return { ...x, enabled: c.enabled !== false && x.enabled !== false }; },
         start: (title, ins, opts) => this.o.start(i, title, ins, opts), cancel: (id) => this.o.cancel(id), reply: (id, msg) => this.o.reply?.(id, msg), event: (e) => this.event(e), notify: (t, b) => this.o.notify?.(t, b, { quiet: true }) });
       i.client = name;
@@ -404,7 +411,7 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
     }
     const wrong = form?.get('code') ? `<p><b>同意碼不對</b>（還可以試 ${CODE_TRIES - r.tries} 次）。</p>` : '';
     return this.html(res, 200, '授權 Jarvis', `<h1>「${esc(r.label)}」要連到你的 Jarvis</h1>
-<div class="box"><p>授權後它可以交辦工作給 Jarvis、查結果、取消工作。規則照舊：刪除一律拒絕，推送和對外發送要你在手機上同意。</p>
+<div class="box"><p>授權後它可以交辦工作給 Jarvis、查結果、取消工作。規則：刪除一律拒絕，金鑰類檔案不給碰，付款下單不做；${this.auto() ? '推送和對外發送目前設定為自動放行（config.json 的 agentAutoApprove）' : '推送和對外發送要你在手機上同意'}。</p>
 <p class="muted">授權完會回到：${esc(r.host)}</p></div>
 <p>已經把<b>一次性同意碼</b>推到你的手機 Jarvis App。在手機上按「可以」，或把同意碼輸入下面：</p>${wrong}
 <form method="post" action="/oauth/authorize/wait"><input type="hidden" name="rid" value="${esc(rid)}">
@@ -548,7 +555,7 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
         const v = PROTOCOL_VERSIONS.includes(P.protocolVersion) ? P.protocolVersion : PROTOCOL_VERSIONS[0];
         this.event({ type: 'initialize', client: w.client, version: P.protocolVersion, agent: String(P.clientInfo?.name || '').slice(0, 60) });
         return ok({ protocolVersion: v, capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'jarvis', title: 'Jarvis', version: '1.0.0' },
-          instructions: 'Jarvis is a personal assistant on the owner\'s Windows PC. Hand it work with jarvis_message (plain language), then poll jarvis_task_status with the returned id until status is done/failed/cancelled. If status is needs_input, Jarvis is asking you something: read "question" and answer with jarvis_reply (same id); the task then continues from where it stopped. You can also use jarvis_reply to add information to a task that is still running. A task left in needs_input for 24 hours is cancelled. Deleting files is always refused; pushing, publishing or sending anything outside needs the owner\'s approval on their phone, so some tasks wait or come back refused. Limits: 30 new tasks per hour, 2 running at once.' });
+          instructions: 'Jarvis is a personal assistant on the owner\'s Windows PC. Hand it work with jarvis_message (plain language), then poll jarvis_task_status with the returned id until status is done/failed/cancelled. If status is needs_input, Jarvis is asking you something: read "question" and answer with jarvis_reply (same id); the task then continues from where it stopped. You can also use jarvis_reply to add information to a task that is still running. A task left in needs_input for 24 hours is cancelled. ' + this.rulesText() + ` Limits: 30 new tasks per hour, ${this.runLimit()} running at once.` });
       }
       case 'ping': return ok({});
       case 'tools/list': return ok({ tools: TOOLS });
@@ -568,7 +575,7 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
       case 'jarvis_task_status': return res(await inst.status(a.id, wait(a.wait, 0)));
       case 'jarvis_cancel_task': return res(await inst.cancelJob(a.id));
       case 'jarvis_reply': return res(await inst.reply(a.id, a.text));
-      case 'jarvis_health': return res({ code: 200, body: { ok: true, service: 'Jarvis', client: inst.label, running: inst.running().length, limits: { perHour: 30, concurrent: 2, maxTextChars: 8000 } } });
+      case 'jarvis_health': return res({ code: 200, body: { ok: true, service: 'Jarvis', client: inst.label, running: inst.running().length, limits: { perHour: 30, concurrent: inst.runLimit(), maxTextChars: 8000 }, autoApprove: this.auto() } });
       default: return { content: [{ type: 'text', text: 'Unknown tool: ' + name }], isError: true };
     }
   }
@@ -576,7 +583,7 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
 
 export const TOOLS = [
   { name: 'jarvis_message', title: 'Hand work to Jarvis',
-    description: 'Give Jarvis a task or question in plain language (any language). Jarvis starts a background job on the owner\'s PC. Waits up to `wait` seconds (default 20, max 50): if the job finishes in time the reply is returned (status "done"); otherwise status is "running" — keep the `id` and poll jarvis_task_status. Deleting files is always refused; pushing, publishing or sending anything outside needs the owner\'s approval on their phone.',
+    description: 'Give Jarvis a task or question in plain language (any language). Jarvis starts a background job on the owner\'s PC. Waits up to `wait` seconds (default 20, max 50): if the job finishes in time the reply is returned (status "done"); otherwise status is "running" — keep the `id` and poll jarvis_task_status. Deleting files is always refused; key/secret files and payments are off limits. Whether pushing or sending outside waits for the owner is shown by jarvis_health (autoApprove).',
     inputSchema: { type: 'object', properties: { text: { type: 'string', description: 'What Jarvis should do (max 8000 characters).' }, title: { type: 'string', description: 'Optional short title (shown to the owner).' }, wait: { type: 'integer', minimum: 0, maximum: 50, description: 'Seconds to wait for the result (default 20).' } }, required: ['text'] },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true } },
   { name: 'jarvis_task_status', title: 'Check a Jarvis task',
