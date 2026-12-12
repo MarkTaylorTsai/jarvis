@@ -193,11 +193,11 @@ export class McpServer {
     this.log('MCP：' + title + '：' + body);
     this.o.notify?.(title, body);
   }
-  fail(client, ip, why) {
+  fail(client, ip, why, extra = {}) {
     const now = this.now();
     this.fails = this.fails.filter((f) => now - f.at < FAIL_WINDOW);
     this.fails.push({ at: now, client, ip });
-    this.event({ type: 'fail', client: client || '?', ip, why });
+    this.event({ type: 'fail', client: client || '?', ip, why, ...extra });
     const n = this.fails.filter((f) => f.client === client).length;
     if (n >= FAIL_NOTIFY) this.alert('fail:' + (client || '?'), 'Jarvis 外部連線失敗很多次', `${client ? '「' + this.label(client) + '」' : '不明的用戶端'} 10 分鐘內驗證失敗 ${n} 次（最近一次來自 ${ip}，${why}）。沒有擋，只是通知你；不是你在設定的話，用 scripts/mcp.mjs 撤銷或換 secret。`);
   }
@@ -286,7 +286,7 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
     const found = this.clientById(q.get('client_id'));
     const ip = clientIp(req).ip;
     if (off) return this.html(res, 503, '暫停中', '<h1>Jarvis 的外部連線目前關閉</h1>');
-    if (!found || found.e.enabled === false) { this.fail(found?.name, ip, 'authorize: unknown client'); return this.html(res, 400, '無法授權', '<h1>無法授權</h1><p>不認得這個 client_id，或它已經停用。</p>'); }
+    if (!found || found.e.enabled === false) { this.fail(found?.name, ip, 'authorize: unknown client', { clientId: String(q.get('client_id') ?? '(none)').replace(/[^\w.:-]/g, '?').slice(0, 64) }); return this.html(res, 400, '無法授權', '<h1>無法授權</h1><p>不認得這個 client_id，或它已經停用。</p>'); }
     const redirect = q.get('redirect_uri') || '';
     if (!this.redirectOk(found.e, redirect)) { this.fail(found.name, ip, 'authorize: bad redirect_uri'); return this.html(res, 400, '無法授權', '<h1>無法授權</h1><p>redirect_uri 不在這個 client 允許的清單裡。</p>'); }
     const back = (err, desc) => { const u = new URL(redirect); u.searchParams.set('error', err); if (desc) u.searchParams.set('error_description', desc); if (q.get('state')) u.searchParams.set('state', q.get('state')); u.searchParams.set('iss', this.base); res.writeHead(302, { location: u.toString(), 'cache-control': 'no-store' }); res.end(); };
