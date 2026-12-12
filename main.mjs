@@ -1658,14 +1658,16 @@ function startPhone() {
   const name = c.name || (process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'Mac' : os.hostname());
   const board = taskBoard({ tasks, peer: () => peer, name });
   // 待驗收：做完、有成果的工作自動進來；留言要修改就開一件新的背景工作去改。只有配對過的手機看得到（走 phone.mjs 的簽章驗證）。
+  try {
   reviews = new Reviews({ dir: dataDir, home: os.homedir(), log,
     protectDirs: [dataDir, app.getPath('userData')],
     summarize: reviewSummary,
     startFix: ({ title, instructions }) => tasks.start(title, instructions),
     tellFix: (id, text) => tasks.tell(id, text),
-    push: (x, why) => alertAll({ phone, apns: getApns, log }, { title: (why === 'fixed' ? '改好了，待驗收：' : '待驗收：') + x.title.slice(0, 60), body: x.versions[x.versions.length - 1].summary, kind: 'review', id: x.id }) });
+    push: (x, why) => alertAll({ phone, apns: getApns, log }, { title: (why === 'fixed' ? '改好了，待驗收：' : '待驗收：') + x.title.slice(0, 60), body: x.versions[x.versions.length - 1].summary, kind: 'review', id: x.id }).catch((e) => log('待驗收推播失敗：' + e.message)) });
+  } catch (e) { reviews = null; log('待驗收開不起來：' + e.message); }
   tasks.on('finished', (t) => { reviews?.onFinished(t).catch((e) => log('待驗收：加不進去：' + e.message)); });
-  const reviewRoutes = reviews.routes();
+  const reviewRoutes = reviews ? reviews.routes() : async () => null;
   phone = new Phone({ dir: dataDir, name, port: c.port, publicUrl: c.publicUrl, pushPreview: c.pushPreview !== false, apns: getApns, log,
     ...lineMedia(), transcribe: (pcm) => stt.transcribe(pcm), speak: (text) => tts.synth(text),
     routes: async (...a) => board.routes(...a) || (await reviewRoutes(...a)) || (extras ? await extras.routes(...a) : null),
@@ -1680,7 +1682,7 @@ function startPhone() {
       notify: (t, b) => notify(t, b),
     } });
   watchTasks({ board, phone, tasks, peer: () => peer });
-  watchReviews({ reviews, phone });
+  if (reviews) watchReviews({ reviews, phone });
   phone.on('message', onChatMessage);
   phone.on('paired', (d) => { notify('Jarvis 手機 App', `「${d.name}」配對好了，之後可以用 App 跟我聊天、傳檔案、通話。`); pairWin?.close(); if (tray) tray.setContextMenu(trayMenu()); });
   phone.on('unpaired', () => { if (tray) tray.setContextMenu(trayMenu()); });
