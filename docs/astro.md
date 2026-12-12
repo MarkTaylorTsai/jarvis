@@ -1,5 +1,7 @@
 # Astro 通道
 
+> 2026-12-12 起外部 agent 一律改走 MCP 伺服器（見 docs/mcp.md）。這個通道保留到 Astro 確定能從 MCP 連上就停用（scripts/astro.mjs off）。astro.json 的 `ipLock: false` 關掉來源位置鎖定，只驗密鑰；外部 agent 總開關（scripts/mcp.mjs off）關掉時這裡也停。
+
 外部 AI 助理 Astro 用 HTTP API 交辦事情給這台 Jarvis，並拿回結果。程式在 `astro.mjs`，測試 `node test/astrotest.mjs`。
 
 ## 連線
