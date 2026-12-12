@@ -31,7 +31,7 @@ export class Tasks extends EventEmitter {
     instructions = String(instructions || '').trim();
     if (!instructions) throw new Error('沒有寫要做什麼。');
     if (this.active().length >= this.max) throw new Error(`背景已經有 ${this.max} 件工作在跑，等其中一件做完，或先取消一件。`);
-    const task = { id: this.nextId++, title, instructions, canAsk: !!opts.canAsk, waiting: null, status: 'running', started: Date.now(), ended: 0, result: '', error: '', steps: [], latest: '', changes: 0 };
+    const task = { id: this.nextId++, title, instructions, canAsk: !!opts.canAsk, waiting: null, status: 'running', started: Date.now(), ended: 0, result: '', error: '', steps: [], latest: '', changes: 0, files: [], commands: [] };
     this.list.push(task);
     while (this.list.length > this.keep) {
       const i = this.list.findIndex((t) => t.status !== 'running');
@@ -57,7 +57,7 @@ export class Tasks extends EventEmitter {
     worker.on('text', (d) => { text += d; task.latest = text.slice(-240); });
     // 進度：記下最近做的幾步，使用者問「做到哪了」時答得出來。
     // 留最近 60 步：大腦看最後 5 步就夠，手機 App 的工作詳情要看整串。
-    worker.on('tool', (name, input) => { task.steps.push({ at: Date.now(), label: stepLabel(name, input) }); if (task.steps.length > 60) task.steps.shift(); this.emit('step', task); });
+    worker.on('tool', (name, input) => { task.steps.push({ at: Date.now(), label: stepLabel(name, input) }); if (task.steps.length > 60) task.steps.shift(); trackOutput(task, name, input); this.emit('step', task); });
     worker.on('done', (r) => {
       if (task.swallow) { task.swallow = false; return; }     // 中途改指示時被打斷的那一輪：不算做完
       const ask = task.canAsk && r.ok ? askOf(r.result || text) : '';
@@ -161,6 +161,18 @@ export class Tasks extends EventEmitter {
 
 const STATUS = { running: '進行中', done: '完成', failed: '沒有完成', cancelled: '已取消' };
 const ago = (ms) => (ms < 60000 ? Math.round(ms / 1000) + ' 秒' : Math.round(ms / 60000) + ' 分鐘');
+
+// 記下工作寫過哪些檔案、跑過哪些指令（手機「待驗收」用來找成果）。各留最近的 60 筆。
+export function trackOutput(task, name, input = {}) {
+  const n = String(name || '').replace(/^mcp__[^_]+__/, '');
+  if (n === 'Write' || n === 'Edit' || n === 'NotebookEdit') {
+    const p = String(input?.file_path || input?.notebook_path || '');
+    if (p && !task.files.includes(p)) { task.files.push(p); if (task.files.length > 60) task.files.shift(); }
+  } else if (n === 'Bash' || n === 'PowerShell') {
+    const c = String(input?.command || '').slice(0, 2000);
+    if (c) { task.commands.push(c); if (task.commands.length > 60) task.commands.shift(); }
+  }
+}
 
 // 一個步驟用幾個字說：做了什麼、對象是誰。
 export function stepLabel(name, input = {}) {

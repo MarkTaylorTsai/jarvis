@@ -313,6 +313,7 @@ export class Phone extends EventEmitter {
     if (req.method === 'GET' && p === '/phone/me') return json(res, 200, { computer: this.o.name, computerId: this.id, device: this.list().find((d) => d.id === dev), last: this.seq });
     // 主程式加掛的路徑（例如 phone-tasks.mjs 的背景工作清單）：一樣要先通過上面的簽章驗證。
     const extra = await this.o.routes?.(req.method, p, query, dev, body);
+    if (extra?.file) return this.sendLocal(extra.file, res);
     if (extra) return json(res, extra.code || 200, extra.body);
     return fail(res, 404, 'not found');
   }
@@ -435,6 +436,16 @@ export class Phone extends EventEmitter {
     this.saveFiles();
     this.log(`手機 App：收到檔案 ${f.name}（${total} bytes）`);
     json(res, 200, { got: total, fileId: fid });
+  }
+
+  // 加掛的路徑要回傳電腦上的檔案（例如待驗收的成果）：{ path, name, mime, size }，路徑由那個模組自己檢查過才會到這裡
+  sendLocal(f, res) {
+    let st;
+    try { st = fs.statSync(f.path); } catch { return fail(res, 404, '檔案已經不在了'); }
+    if (!st.isFile() || st.size > MAX_FILE) return fail(res, 403, '這個檔案不能給');
+    res.writeHead(200, { 'content-type': f.mime || mimeOf(f.name || f.path), 'content-length': st.size, 'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff', 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(f.name || path.basename(f.path))}` });
+    fs.createReadStream(f.path).pipe(res);
   }
 
   download(id, req, res) {

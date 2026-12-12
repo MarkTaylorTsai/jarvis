@@ -11,7 +11,7 @@
     "assisttest": "electron . --assist-test",
     "unittest": "node test/unit.mjs",
     "endpointtest": "node test/endpointtest.mjs",
-    "test": "node test/unit.mjs && node test/endpointtest.mjs && node test/providers.mjs && node test/patroltest.mjs && node test/nightshifttest.mjs && node test/filestest.mjs && node test/phonetest.mjs && node test/textfmttest.mjs && node test/phonetaskstest.mjs && node test/phoneextrastest.mjs && node test/reconnecttest.mjs && node test/tunnelwatchtest.mjs && node test/astrotest.mjs && node test/mcptest.mjs",
+    "test": "node test/unit.mjs && node test/endpointtest.mjs && node test/providers.mjs && node test/patroltest.mjs && node test/nightshifttest.mjs && node test/filestest.mjs && node test/phonetest.mjs && node test/textfmttest.mjs && node test/phonetaskstest.mjs && node test/phoneextrastest.mjs && node test/reconnecttest.mjs && node test/tunnelwatchtest.mjs && node test/astrotest.mjs && node test/mcptest.mjs && node test/reviewtest.mjs",
     "patroltest": "node test/patroltest.mjs",
     "patrol": "node scripts/patrol.mjs",
     "build": "node scripts/check-syntax.mjs",
@@ -23,7 +23,8 @@
     "filestest": "node test/filestest.mjs",
     "phonetest": "node test/phonetest.mjs",
     "textfmttest": "node test/textfmttest.mjs",
-    "reconnecttest": "node test/reconnecttest.mjs"
+    "reconnecttest": "node test/reconnecttest.mjs",
+    "reviewtest": "node test/reviewtest.mjs"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.332",

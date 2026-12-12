@@ -21,6 +21,8 @@ import { looksUnfinished, endpointOptions } from './endpoint.mjs';
 import { Tasks, describeTask, taskMaxOf } from './tasks.mjs';
 import { taskBoard, watchTasks } from './phone-tasks.mjs';
 import { startExtras } from './phone-extras.mjs';
+import { Reviews, watchReviews, summaryPrompt, parseSummary } from './phone-review.mjs';
+import { alertAll } from './phone-push.mjs';
 import { Peer, loadPeerConfig, peerTaskNote } from './peer.mjs';
 import { Judge, isEcho, overheardPrompt, verdictText } from './judge.mjs';
 import { Observer } from './observer.mjs';
@@ -63,6 +65,7 @@ let holding = null;            // 主動開口的這一輪：大腦的話先收�
 let pendingSurprise = null;    // 準備好、但你不在電腦前而還沒說的話：{ lines, at }
 let line = null;               // LINE 官方帳號（line.mjs），沒設定就是 null
 let phone = null;              // iPhone 的 Jarvis App（phone.mjs），沒設定就是 null。訊息流程跟 LINE 共用（lineTurn、lineQueue…）
+let reviews = null;            // 手機 App 的待驗收（phone-review.mjs）：做完、有成果要你看的工作
 let extras = null;             // 手機 App 的加值功能（phone-extras.mjs）：待你決定、晨間簡報、主機狀態、遠端看螢幕、小工具、問 Jarvis
 let pairWin = null;            // 配對 iPhone 的視窗
 let lineTurn = null;           // 正在處理的 LINE 訊息：{ userId, text, voice, images, heard, replyToken, at, blocks, cur, typing }
@@ -1621,6 +1624,22 @@ function startMcp(dataDir) {
   } catch (e) { log('MCP 伺服器開不起來：' + e.message); return null; }
 }
 
+// 待驗收的白話摘要：用 Haiku 跑一次（沒有工具），順便判斷是不是純查詢。做不出來就回 null，由 phone-review.mjs 用結果的前幾句。
+async function reviewSummary(t, a) {
+  const { query } = await import('@anthropic-ai/claude-agent-sdk');
+  const q = query({ prompt: summaryPrompt(t, a), options: { model: cfg.reviewModel || 'claude-haiku-5-5', env: claudeEnv(), tools: [], settingSources: [], persistSession: false,
+    thinking: { type: 'disabled' }, systemPrompt: '你幫忙把工作成果寫成給老闆看的白話驗收摘要，只回 JSON。', canUseTool: async () => ({ behavior: 'deny', message: '不能用工具' }) } });
+  const timer = setTimeout(() => { try { q.close?.(); } catch {} }, 60000);
+  let text = '';
+  try {
+    for await (const m of q) {
+      if (m.type === 'assistant') for (const b of m.message.content || []) if (b.type === 'text') text += b.text;
+      if (m.type === 'result') break;
+    }
+  } finally { clearTimeout(timer); try { q.close?.(); } catch {} }
+  return parseSummary(text);
+}
+
 function startPhone() {
   const c = cfg.phone;
   if (!c?.enabled) return;
@@ -1638,9 +1657,18 @@ function startPhone() {
   };
   const name = c.name || (process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'Mac' : os.hostname());
   const board = taskBoard({ tasks, peer: () => peer, name });
+  // 待驗收：做完、有成果的工作自動進來；留言要修改就開一件新的背景工作去改。只有配對過的手機看得到（走 phone.mjs 的簽章驗證）。
+  reviews = new Reviews({ dir: dataDir, home: os.homedir(), log,
+    protectDirs: [dataDir, app.getPath('userData')],
+    summarize: reviewSummary,
+    startFix: ({ title, instructions }) => tasks.start(title, instructions),
+    tellFix: (id, text) => tasks.tell(id, text),
+    push: (x, why) => alertAll({ phone, apns: getApns, log }, { title: (why === 'fixed' ? '改好了，待驗收：' : '待驗收：') + x.title.slice(0, 60), body: x.versions[x.versions.length - 1].summary, kind: 'review', id: x.id }) });
+  tasks.on('finished', (t) => { reviews?.onFinished(t).catch((e) => log('待驗收：加不進去：' + e.message)); });
+  const reviewRoutes = reviews.routes();
   phone = new Phone({ dir: dataDir, name, port: c.port, publicUrl: c.publicUrl, pushPreview: c.pushPreview !== false, apns: getApns, log,
     ...lineMedia(), transcribe: (pcm) => stt.transcribe(pcm), speak: (text) => tts.synth(text),
-    routes: async (...a) => board.routes(...a) || (extras ? await extras.routes(...a) : null),
+    routes: async (...a) => board.routes(...a) || (await reviewRoutes(...a)) || (extras ? await extras.routes(...a) : null),
     astro: startAstro(dataDir), mcp: startMcp(dataDir) });
   // 加值功能（phone-extras.mjs）：一樣只有配對過、簽章驗過的手機用得到。設定在 config.json 的 phone.briefing、phone.hosts（都可以不寫）。
   extras = startExtras({ phone, apns: getApns, dataDir, name, log, tasks, peer: () => peer, planner: () => assist?.planner, nightCfg: () => nightConfig(cfg),
@@ -1652,6 +1680,7 @@ function startPhone() {
       notify: (t, b) => notify(t, b),
     } });
   watchTasks({ board, phone, tasks, peer: () => peer });
+  watchReviews({ reviews, phone });
   phone.on('message', onChatMessage);
   phone.on('paired', (d) => { notify('Jarvis 手機 App', `「${d.name}」配對好了，之後可以用 App 跟我聊天、傳檔案、通話。`); pairWin?.close(); if (tray) tray.setContextMenu(trayMenu()); });
   phone.on('unpaired', () => { if (tray) tray.setContextMenu(trayMenu()); });
