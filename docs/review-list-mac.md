@@ -1,6 +1,6 @@
 # 待驗收（/phone/reviews）：同步到 Mac 的 Jarvis
 
-2026-12-12 整理。Windows 這台在 5a01489、a3f5098 加了「待驗收」：做完、有成果的工作自動進清單，手機上可以按通過或留言要求修改。
+2026-12-12 整理。Windows 這台在 5a01489、a3f5098、42dcdb8 加了「待驗收」：做完、有成果的工作自動進清單，手機上可以按通過或留言要求修改。
 Mac 的 Jarvis 伺服器還沒有這個功能。
 
 ## 要不要同步
@@ -26,6 +26,7 @@ Mac 的 `main.mjs`、`phone.mjs` 跟 Windows 不完全一樣，這兩個檔不�
 
 - `phone-review.mjs`
 - `test/reviewtest.mjs`
+- `scripts/review-add.mjs`
 
 ### 2. tasks.mjs
 
@@ -57,7 +58,8 @@ import { alertAll } from './phone-push.mjs';
 2. `let phone = null;` 附近加 `let reviews = null;`
 3. `startPhone()` 前面加 `reviewSummary()` 函式（照抄 Windows 版 main.mjs 的 `async function reviewSummary`）。
    模型用 `cfg.reviewModel`，沒設定就用 `claude-haiku-5-5`。
-4. `startPhone()` 裡，`const board = taskBoard(…)` 下面加建立 `reviews` 的那段（`try { reviews = new Reviews({ … }) } catch …` 到 `const reviewRoutes = …`），照抄 Windows 版。
+4. `startPhone()` 裡，`const board = taskBoard(…)` 下面加建立 `reviews` 的那段（`try { reviews = new Reviews({ … }); reviews.watchInbox(); } catch …` 到 `const reviewRoutes = …`），照抄 Windows 版。
+   `reviews.watchInbox()` 是 42dcdb8 加的：讓 `scripts/review-add.mjs` 放進 `phone/reviews-inbox/` 的項目幾秒內生效，Mac 也一起帶上（`scripts/review-add.mjs` 一併複製）。
 5. `phone = new Phone({ … routes: … })` 的 routes 改成：
 
 ```js
