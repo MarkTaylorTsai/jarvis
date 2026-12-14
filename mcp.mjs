@@ -514,6 +514,31 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
     return { client: a.client, kind: 'oauth', holder: { key: 'fam:' + a.famId, get countries() { return f.countries; }, set countries(v) { f.countries = v; }, get nets() { return f.nets; }, set nets(v) { f.nets = v; }, get lastSeenAt() { return f.lastSeenAt; }, set lastSeenAt(v) { f.lastSeenAt = v; }, save: () => this.tokens.save() } };
   }
 
+  // 權杖被拒時，說明是哪一種（只記種類、client、權杖編號，不記權杖本身）：
+  // 舊的已撤銷固定權杖、過期固定權杖、認不得的固定權杖、已撤銷 OAuth、過期或認不得的 OAuth、格式不對。
+  whyBad(token) {
+    try {
+      if (!token) return { tokenKind: 'none' };
+      const h = sha(token);
+      if (token.startsWith('mcpst_')) {
+        for (const [name, e] of Object.entries(this.cfg().clients)) {
+          const st = (e.staticTokens || []).find((s) => eqHash(s.hash, h));
+          if (st) return { tokenKind: st.revoked ? 'static-revoked' : 'static-expired', tokenClient: name, tokenId: st.id, ...(st.revokedAt ? { revokedAt: st.revokedAt } : {}) };
+        }
+        return { tokenKind: 'static-unknown' };
+      }
+      if (token.startsWith('mcpat_')) {
+        this.tokens.fresh();
+        for (const [k, f] of Object.entries(this.tokens.d.families)) {
+          if ((f.access || []).some((x) => eqHash(x.hash, h))) return { tokenKind: f.revoked ? 'oauth-revoked' : 'oauth-expired', tokenClient: f.client, fam: k };
+        }
+        return { tokenKind: 'oauth-expired-or-unknown' };
+      }
+      if (token.startsWith('mcprt_')) return { tokenKind: 'refresh-token-used-as-access' };
+      return { tokenKind: 'unknown-format', tokenLen: token.length };
+    } catch { return { tokenKind: '?' }; }
+  }
+
   // ── /mcp：Streamable HTTP（只用 POST + JSON 回應，不開 SSE、不用 session）──────────
   async mcp(req, res) {
     const ip = clientIp(req).ip;
@@ -523,7 +548,7 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
     const w = m ? this.who(m[1]) : null;
     const e = w && this.cfg().clients[w.client];
     if (!w || !e || e.enabled === false) {
-      if (m) this.fail(w?.client, ip, 'mcp: invalid token');
+      if (m) { const d = w ? { tokenKind: 'client-disabled' } : this.whyBad(m[1]); this.fail(w?.client || d.tokenClient, ip, 'mcp: invalid token', d); }
       return this.send(res, 401, { error: m ? 'invalid_token' : 'unauthorized' }, challenge(m ? 'invalid_token' : ''));
     }
     if (!this.ipOk(w.client, req, '/mcp')) return this.send(res, 403, { error: 'forbidden', error_description: 'source address not allowed' });

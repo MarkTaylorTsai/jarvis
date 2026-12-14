@@ -200,6 +200,13 @@ await t('固定權杖（給不支援 OAuth 的 agent）：可以用，換國家�
   assert.ok(notes.some((n) => n.includes('新的國家') && n.includes('JP')));
   const c = loadMcpConfig(cfgFile); c.clients.astro.staticTokens[0].revoked = true; saveMcpConfig(cfgFile, c);
   assert.equal((await rpc(astroStatic, 'ping', {})).status, 401);
+  const ev = fs.readFileSync(path.join(dir, 'mcp-events.log'), 'utf8');
+  assert.ok(ev.includes('"client":"astro","ip"') && ev.includes('"tokenKind":"static-revoked","tokenClient":"astro"'), '被拒時要記下是撤銷過的固定權杖');
+  assert.ok(!ev.includes(astroStatic), '事件紀錄不能有權杖本身');
+  assert.equal((await rpc('mcpst_nope', 'ping', {})).status, 401);
+  assert.equal((await rpc('mcpat_nope', 'ping', {})).status, 401);
+  const ev2 = fs.readFileSync(path.join(dir, 'mcp-events.log'), 'utf8');
+  assert.ok(ev2.includes('"tokenKind":"static-unknown"') && ev2.includes('"tokenKind":"oauth-expired-or-unknown"'));
 });
 await t('短時間大量失敗會通知（不擋）', async () => {
   for (let i = 0; i < 10; i++) await req('/oauth/token', { method: 'POST', form: { grant_type: 'refresh_token', refresh_token: 'x', client_id: astroId, client_secret: 'bad' } });
