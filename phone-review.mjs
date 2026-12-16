@@ -170,16 +170,95 @@ export function matchGroup(g, existing = []) {
   return g;
 }
 
-// 沒有模型可用時的白話摘要：結果的前幾句，拿掉 markdown 符號
-export function plainSummary(text, n = 260) {
-  const s = String(text || '')
-    .replace(/```[\s\S]*?```/g, ' ').replace(/^#+\s*/gm, '').replace(/\*\*|__|`/g, '').replace(/^\s*[-*]\s+/gm, '')
-    .replace(/\s+/g, ' ').trim();
+// ── 摘要排版：手機上要好讀 ───────────────────────────────────
+// 保留原本的換行；一長段裡夾著「1. 2. 3.」編號，就在每個編號前換行；「一、二、」大標前空一行；
+// 一行裡好幾個「→」步驟又很長，就一步一行；一段超過四句的長文拆成三句一段。不用 markdown 符號。
+// 只動空白和換行（外加拿掉 markdown 符號），文字內容不改。重複跑結果一樣。
+export const MAX_SUMMARY = 1500;
+const CN_NUM = '一二三四五六七八九十';
+// 一行裡的編號：前面是開頭、空白或標點（不是數字、小數點、千分位、字母），後面不是數字（避開 11.17、5,000、v1.2）
+const NUM_RE = /(?<=^|[\s。！？!?；;：:，,）)」』】])(\d{1,2})([.．、)）])(?![\d.．])/g;
+const CNNUM_RE = new RegExp(`(?<=^|[\\s。！？!?；;：:，,）)」』】])([${CN_NUM}])、`, 'g');
+
+// 找出一行裡從 1 開始、連續遞增的編號位置（至少兩個才算清單）
+function numberedAt(line, re, val) {
+  const hits = [...line.matchAll(re)].map((m) => ({ i: m.index, v: val(m[1]) }));
+  const out = [];
+  let want = 1;
+  for (const h of hits) if (h.v === want) { out.push(h.i); want++; }
+  return out.length >= 2 ? out : [];
+}
+function breakAt(line, idx, sep) {
+  if (!idx.length) return [line];
+  const out = [];
+  let from = 0;
+  for (const i of idx) { if (i > from) out.push(line.slice(from, i)); from = i; }
+  out.push(line.slice(from));
+  return out.map((s) => s.trim()).filter(Boolean).flatMap((s, k) => (k && sep != null ? [sep, s] : [s]));
+}
+const sentences = (s) => s.split(/(?<=[。！？!?])(?![」』）)])/).map((x) => x.trim()).filter(Boolean);
+
+export function formatSummary(text, n = MAX_SUMMARY) {
+  let s = String(text ?? '').replace(/\r\n?/g, '\n').replace(/[\t 　]/g, ' ')
+    .replace(/```[a-z]*\n?/gi, '').replace(/\*\*|__|`/g, '').replace(/^ *#+ +/gm, '').replace(/^ *[-*•] +/gm, '・');
+  let lines = s.split('\n').map((l) => l.replace(/ {2,}/g, ' ').trim());
+  // 「一、二、」大標：前面空一行
+  lines = lines.flatMap((l) => {
+    const idx = numberedAt(l, CNNUM_RE, (c) => CN_NUM.indexOf(c) + 1);
+    return idx.length ? breakAt(l, idx, '') : [l];
+  });
+  // 「1. 2. 3.」：每個編號一行（第一個前面的引言自己一行）
+  lines = lines.flatMap((l) => breakAt(l, numberedAt(l, NUM_RE, Number), null));
+  // 很長、又有好幾個「→」步驟的一行（不是編號項目）：一步一行
+  lines = lines.flatMap((l) => {
+    if (l.length < 60 || /^\d{1,2}[.．、)）]/.test(l) || (l.match(/→/g) || []).length < 2) return [l];
+    const [head, ...steps] = l.split(/\s*→\s*/);
+    return [head, ...steps.map((x) => '→ ' + x)];
+  });
+  // 一段超過四句：三句一段，段落之間空一行
+  lines = lines.flatMap((l) => {
+    if (/^(\d{1,2}[.．、)）]|・|→)/.test(l)) return [l];
+    const ss = sentences(l);
+    if (ss.length <= 4) return [l];
+    const out = [];
+    for (let i = 0; i < ss.length; i += 3) { if (i) out.push(''); out.push(ss.slice(i, i + 3).join('')); }
+    return out;
+  });
+  s = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (s.length > n) {
+    // 切在換行或句尾，不要切在句子中間
+    const cut = s.slice(0, n);
+    const at = Math.max(cut.lastIndexOf('\n'), ...[...'。！？!?'].map((c) => cut.lastIndexOf(c) + 1));
+    s = (at > n * 0.6 ? cut.slice(0, at) : cut).trimEnd() + '…';
+  }
+  return s;
+}
+
+// 舊資料：摘要被壓成一行，但完整結果是同一段文字而且有換行 → 照結果的換行還原。對不上就回 null。
+export function restoreBreaks(summary, result) {
+  const a = String(summary || ''), b = String(result || '');
+  if (!/\n/.test(b) || /\n/.test(a)) return null;
+  let i = 0, j = 0, out = '';
+  const ws = /\s/;
+  while (i < a.length) {
+    let sa = '', sb = '';
+    while (i < a.length && ws.test(a[i])) sa += a[i++];
+    while (j < b.length && ws.test(b[j])) sb += b[j++];
+    if (sa || sb) out += sb.includes('\n') ? (sb.match(/\n/g).length >= 2 ? '\n\n' : '\n') : (sa ? ' ' : '');
+    if (i >= a.length) break;
+    if (a[i] === '…' && i === a.length - 1) { out += '…'; break; }
+    if (j >= b.length || a[i] !== b[j]) return null;
+    out += a[i]; i++; j++;
+  }
+  return out.trim();
+}
+
+// 沒有模型可用時的白話摘要：結果的前幾句（保留換行），拿掉 markdown 符號
+export function plainSummary(text, n = 400) {
+  const s = formatSummary(String(text || '').replace(/```[\s\S]*?```/g, ' '), 100000);
   if (!s) return '做完了，沒有附說明。';
-  const parts = s.split(/(?<=[。！？!?])/);
-  let out = '';
-  for (const p of parts) { if ((out + p).length > n && out) break; out += p; }
-  return clip(out.trim(), n);
+  if (s.length <= n) return s;
+  return formatSummary(s, n);
 }
 
 // ── 待驗收清單 ───────────────────────────────────────────────
@@ -208,6 +287,9 @@ export class Reviews extends EventEmitter {
     let n = 0;
     for (const x of this.items) if (!x.group) { x.group = guessGroup({ title: x.title, key: x.key, source: x.source, summary: x.versions?.at(-1)?.summary }); n++; }
     if (n) this.log(`待驗收：${n} 件舊項目補上主題`);
+    // 舊摘要被壓成一行：還沒驗收、還沒結案的重新分段（只動換行和空白，內容不改）。重跑結果一樣，所以每次啟動都看一次。
+    const f = this.reformat();
+    if (f) { this.log(`待驗收：${f} 件舊項目的摘要重新分段`); n += f; }
     // 重開之前正在改的：那件背景工作已經不在了
     for (const x of this.items) if (x.fixing) {
       x.fixing = null;
@@ -215,6 +297,21 @@ export class Reviews extends EventEmitter {
       n++;
     }
     if (n) this.save();
+  }
+  // 回傳改了幾件。每個版本的摘要：能照完整結果的換行還原就還原，再套用分段規則。
+  reformat() {
+    let n = 0;
+    for (const x of this.items) {
+      if (x.status === 'approved' || x.status === 'closed') continue;
+      let changed = false;
+      for (const v of x.versions || []) {
+        const old = String(v.summary ?? '');
+        const next = formatSummary(restoreBreaks(old, v.result) ?? old, Math.max(MAX_SUMMARY, old.length + 50));
+        if (next !== old) { v.summary = next; changed = true; }
+      }
+      if (changed) n++;
+    }
+    return n;
   }
   save() {
     const t = this.now();
@@ -293,7 +390,7 @@ export class Reviews extends EventEmitter {
     let summary = '', review = true, meta = false, parts = [], topic = '';
     try {
       const r = this.o.summarize ? await this.o.summarize(t, a, this.groupNames()) : null;
-      if (r) { summary = one(r.summary, 600); review = r.review !== false; meta = r.meta === true; parts = Array.isArray(r.parts) ? r.parts : []; topic = r.topic || ''; }
+      if (r) { summary = formatSummary(r.summary); review = r.review !== false; meta = r.meta === true; parts = Array.isArray(r.parts) ? r.parts : []; topic = r.topic || ''; }
     } catch (e) { this.log('待驗收：摘要做不出來，用結果的前幾句：' + e.message); }
     // 有檔案、commit 就一定進來。
     // 整理清單、查進度、轉交傳話這類沒有成果的工作（模型或標題看得出來）不進來；純查詢要模型和規則都這樣看才不進來。
@@ -308,7 +405,7 @@ export class Reviews extends EventEmitter {
     const groups = split.length >= 2
       ? split.map((p) => {
         const names = (Array.isArray(p.files) ? p.files : []).map((n) => String(n).toLowerCase());
-        return { title: one(p.title, 80), summary: one(p.summary, 600) || summary, kind: p.decision ? 'decision' : 'review', names, topic: p.topic || topic };
+        return { title: one(p.title, 80), summary: formatSummary(p.summary) || summary, kind: p.decision ? 'decision' : 'review', names, topic: p.topic || topic };
       })
       : [{ title: one(t.title, 80), summary, kind: 'review', names: null, topic }];
     const anyNamed = groups.some((g) => g.names?.length);
@@ -359,7 +456,7 @@ export class Reviews extends EventEmitter {
     const x = {
       id: hex(6), key, kind, title, group: '', source: one(spec.source || '背景工作', 40), status: 'pending', created: at, updated: at, fixing: null,
       instructions: clip(spec.instructions || '', 20000),
-      versions: [{ n: 1, taskId: Number(spec.taskId) || 0, at: finished, seconds: 0, summary: one(spec.summary, 600) || plainSummary(result),
+      versions: [{ n: 1, taskId: Number(spec.taskId) || 0, at: finished, seconds: 0, summary: formatSummary(spec.summary) || plainSummary(result),
         result, files, links: list(spec.links, 20), commits: list(spec.commits, 20), branches: list(spec.branches, 10) }],
       comments: [],
     };
@@ -475,7 +572,7 @@ export class Reviews extends EventEmitter {
     const prev = x.versions[x.versions.length - 1];
     if (!a.files.length && prev?.files?.length) a.files = prev.files.filter((f) => !fileProblem(f.path, { protectDirs: this.o.protectDirs })).map((f) => ({ ...f }));
     let summary = '';
-    try { const r = this.o.summarize ? await this.o.summarize(t, a) : null; if (r) summary = one(r.summary, 600); } catch (e) { this.log('待驗收：摘要做不出來：' + e.message); }
+    try { const r = this.o.summarize ? await this.o.summarize(t, a) : null; if (r) summary = formatSummary(r.summary); } catch (e) { this.log('待驗收：摘要做不出來：' + e.message); }
     x.versions.push(this.version(x.versions.length + 1, t, summary || plainSummary(t.result), a));
     x.status = 'pending';
     this.changed();
@@ -680,11 +777,15 @@ export function watchReviews({ reviews, phone }) {
 
 // 給模型做白話摘要的提示（main.mjs 用 Haiku 跑一次，沒有工具）
 export function summaryPrompt(t, a, groups = []) {
-  return `下面是一件背景工作的指示和最後的結果。請用繁體中文（台灣用語）、口語白話，寫一段給老闆看的驗收摘要：做了什麼、現在能不能用、還差什麼（沒有就不用講）。兩到四句，不要條列、不要 markdown、不要貼路徑或程式碼。
+  return `下面是一件背景工作的指示和最後的結果。請用繁體中文（台灣用語）、口語白話，寫給老闆看的驗收摘要：做了什麼、現在能不能用、還差什麼（沒有就不用講）。不要貼路徑或程式碼。
+摘要要分段，手機上好讀（JSON 字串裡用 \\n 換行）：
+- 一段不超過三、四句；不同主題之間空一行（\\n\\n）。
+- 有好幾個步驟或好幾點時，用「1. 」「2. 」「3. 」一點一行，每個編號前都換行，不要寫在同一行裡。
+- 不要用 markdown 符號（星號、井號、反引號、表格、「- 」開頭的清單）。
 另外判斷三件事：
 1. queryOnly：是不是「純查詢」──只是查狀態、讀資料、回答問題，沒有做出任何檔案、修改、設定變更或其他成果。判斷不了就當作不是。
 2. noOutcome：是不是只是整理清單、查進度、轉交傳話、派工給別人這類本身沒有成果的工作（真正的成果在別的工作裡）。判斷不了就當作不是。
-3. parts：這件工作是不是同時完成了好幾件「不同」的事（不同的專案或不同的成果，不是同一件事的幾個步驟）。是的話每一件列一項：title 寫那件事本身（例如「遠端連線申請表 12/9–12/10 補簽核欄」）、summary 用同樣的口氣寫兩到四句、files 列屬於它的檔名（從上面的產出檔案裡挑）、decision 表示這件是要老闆決定的事（true/false）、topic 是它屬於哪個主題（規則同下）。只有一件事就給空陣列。
+3. parts：這件工作是不是同時完成了好幾件「不同」的事（不同的專案或不同的成果，不是同一件事的幾個步驟）。是的話每一件列一項：title 寫那件事本身（例如「遠端連線申請表 12/9–12/10 補簽核欄」）、summary 用同樣的口氣和分段規則寫、files 列屬於它的檔名（從上面的產出檔案裡挑）、decision 表示這件是要老闆決定的事（true/false）、topic 是它屬於哪個主題（規則同下）。只有一件事就給空陣列。
 4. topic：這件工作屬於哪個主題（專案名或同一件事的名稱，十個字以內）。現有的主題：${groups.length ? groups.join('、') : '（還沒有）'}。屬於其中一個就照抄那個名稱；都不是才取一個新的簡短名稱。
 只回一個 JSON：{"queryOnly": false, "noOutcome": false, "summary": "摘要", "topic": "主題", "parts": []}
 

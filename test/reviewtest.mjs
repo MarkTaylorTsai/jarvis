@@ -9,7 +9,7 @@ import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
 import { Phone, authHeader } from '../phone.mjs';
 import { Tasks } from '../tasks.mjs';
-import { Reviews, watchReviews, guessGroup, matchGroup, OTHER_GROUP, fileProblem, commitsIn, branchesIn, linksIn, pathsIn, plainSummary, looksQueryOnly, looksMetaOnly, sameTitle, parseSummary, summaryPrompt } from '../phone-review.mjs';
+import { Reviews, watchReviews, guessGroup, matchGroup, OTHER_GROUP, fileProblem, commitsIn, branchesIn, linksIn, pathsIn, plainSummary, formatSummary, restoreBreaks, looksQueryOnly, looksMetaOnly, sameTitle, parseSummary, summaryPrompt } from '../phone-review.mjs';
 
 let passed = 0;
 const t = async (name, fn) => { await fn(); passed++; console.log('通過  ' + name); };
@@ -95,7 +95,35 @@ await t('工具函式：commit、分支、網址、路徑、純查詢判斷、�
   assert.equal(looksQueryOnly({ title: '查 DGX 狀態', instructions: '看一下現在的狀態', steps: [], files: [] }, { files: [], commits: [] }), true);
   assert.equal(looksQueryOnly({ title: '查完寫報告', instructions: '查狀態然後寫報告', steps: [], files: [] }, { files: [], commits: [] }), false);
   assert.equal(looksQueryOnly({ title: '查', instructions: '查', steps: [{ label: '改 a.md' }], files: [] }, { files: [], commits: [] }), false);
-  assert.equal(plainSummary('## 結果\n**做好了**。可以用了。\n```\ncode\n```\n還差簽名。'), '結果 做好了。可以用了。 還差簽名。');
+  assert.equal(plainSummary('## 結果\n**做好了**。可以用了。\n```\ncode\n```\n還差簽名。'), '結果\n做好了。可以用了。\n\n還差簽名。');
+});
+
+await t('摘要排版：保留換行、編號一點一行、長段拆開、舊摘要照結果還原', async () => {
+  // 一長段裡夾著編號：每個編號前換行；11.17、5,000、v1.2 這類數字不動
+  assert.equal(formatSummary('照順序做： 1. 結帳頁付款（US$11.17/年）→ 跟我說 2. 註冊 Brevo 3. 貼金鑰到 v1.2 設定頁'),
+    '照順序做：\n1. 結帳頁付款（US$11.17/年）→ 跟我說\n2. 註冊 Brevo\n3. 貼金鑰到 v1.2 設定頁');
+  assert.equal(formatSummary('1. 兩筆各留哪一筆。2. 年菜批發價。3. 免運滿 5,000，要不要改。'), '1. 兩筆各留哪一筆。\n2. 年菜批發價。\n3. 免運滿 5,000，要不要改。');
+  // 不是從 1 開始連號的不拆；只有一個編號也不拆
+  assert.equal(formatSummary('版本 3. 之後才有，4. 也是'), '版本 3. 之後才有，4. 也是');
+  assert.equal(formatSummary('做了 1. 這件。'), '做了 1. 這件。');
+  // 原本的換行和空行保留，多的空行併成一個，markdown 符號拿掉
+  assert.equal(formatSummary('**完成**了。\n\n\n\n- 第一點\n- 第二點'), '完成了。\n\n・第一點\n・第二點');
+  // 一、二、大標前空一行
+  assert.equal(formatSummary('兩件事。一、口譯筆記要改 二、台電要決定'), '兩件事。\n\n一、口譯筆記要改\n\n二、台電要決定');
+  // 很長又有好幾個箭頭：一步一行
+  const arrows = formatSummary('流程：' + '打開設定頁找到寄信帳號那一欄'.repeat(3) + ' → 產生一組新的金鑰並複製 → 貼到系統設定頁的收信密碼欄位 → 按儲存');
+  assert.equal(arrows.split('\n').length, 4);
+  assert.ok(arrows.split('\n')[1].startsWith('→ '));
+  // 超過四句：三句一段
+  assert.equal(formatSummary('一。二。三。四。五。'), '一。二。三。\n\n四。五。');
+  // 重複跑結果一樣
+  const once = formatSummary('照順序做： 1. A 2. B。一。二。三。四。五。');
+  assert.equal(formatSummary(once), once);
+  // 舊摘要：壓成一行但結果是同一段有換行 → 照結果換行；對不上就不動
+  assert.equal(restoreBreaks('做： 1. A → B 2. C 好了。', '做：\n1. A → B\n2. C\n\n好了。'), '做：\n1. A → B\n2. C\n\n好了。');
+  assert.equal(restoreBreaks('不一樣的摘要', '完全\n不同'), null);
+  assert.equal(restoreBreaks('已經有\n換行', 'x\ny'), null);
+  assert.match(summaryPrompt({ title: 'T', instructions: 'I', result: 'R' }, { files: [], commits: [] }), /一點一行[\s\S]*markdown/);
   assert.deepEqual(parseSummary('好的 {"queryOnly": true, "summary": "查了"}'), { summary: '查了', review: false, meta: false, parts: [], topic: '' });
   assert.deepEqual(parseSummary('{"noOutcome": true, "summary": "s", "parts": [{"title": "A", "summary": "a", "files": ["x.md"], "decision": true}, {"summary": "沒標題的不要"}]}'),
     { summary: 's', review: true, meta: true, parts: [{ title: 'A', summary: 'a', files: ['x.md'], decision: true, topic: '' }], topic: '' });
@@ -147,7 +175,7 @@ await t('純查詢（模型和規則都說是）不進清單；沒做完的不�
   assert.equal(reviews.items.length, before);
   await run('壞掉的摘要', '整理一下資料夾的說明', [], '## 好了\n已經整理完成。說明放在資料夾裡。');
   const y = await itemOfTask('壞掉的摘要');
-  assert.equal(y.versions[0].summary, '好了 已經整理完成。說明放在資料夾裡。');
+  assert.equal(y.versions[0].summary, '好了\n已經整理完成。說明放在資料夾裡。');
 });
 
 await t('外部 agent 交辦的：來源寫 agent 的名字', async () => {
@@ -504,6 +532,29 @@ await t('reviews-inbox：預設主題、各自指定、move 改主題', async ()
   assert.deepEqual(ib.items.map((x) => x.group), ['新專案', '新專案']);
   const res = fs.readdirSync(path.join(inbox, 'done')).filter((n) => n.endsWith('-b.result.json'))[0];
   assert.equal(JSON.parse(fs.readFileSync(path.join(inbox, 'done', res), 'utf8')).moved.length, 1);
+});
+
+await t('舊摘要重新分段：只動沒驗收的、內容不變、重跑不再改；新加的保留換行', async () => {
+  const fdir = path.join(root, 'fmt');
+  fs.mkdirSync(path.join(fdir, 'phone'), { recursive: true });
+  const v = (summary, result) => ({ n: 1, taskId: 0, at: 1, seconds: 0, summary, result, files: [], links: [], commits: [], branches: [] });
+  const items = [
+    { id: 'a00000000001', title: '要你決定：還差你做的事', kind: 'decision', status: 'pending', group: 'g', comments: [], created: 1, updated: Date.now(),
+      versions: [v('照順序做： 1. 付款 → 跟我說 2. 註冊 你買好後我接著做。', '照順序做：\n1. 付款 → 跟我說\n2. 註冊\n你買好後我接著做。')] },
+    { id: 'a00000000002', title: '四件事', status: 'pending', group: 'g', comments: [], created: 1, updated: Date.now(), versions: [v('1. 甲。2. 乙。3. 丙。', '別的')] },
+    { id: 'a00000000003', title: '通過的', status: 'approved', group: 'g', comments: [], created: 1, updated: Date.now(), versions: [v('1. 甲。2. 乙。', '')] },
+  ];
+  fs.writeFileSync(path.join(fdir, 'phone', 'reviews.json'), JSON.stringify({ items }));
+  const r1 = new Reviews({ dir: fdir, home: root, protectDirs: [dataDir], log: () => {} });
+  assert.equal(r1.get('a00000000001').versions[0].summary, '照順序做：\n1. 付款 → 跟我說\n2. 註冊\n你買好後我接著做。');
+  assert.equal(r1.get('a00000000002').versions[0].summary, '1. 甲。\n2. 乙。\n3. 丙。');
+  assert.equal(r1.get('a00000000003').versions[0].summary, '1. 甲。2. 乙。');
+  const saved = JSON.parse(fs.readFileSync(path.join(fdir, 'phone', 'reviews.json'), 'utf8')).items;
+  assert.equal(saved.length, 3);
+  assert.equal(new Reviews({ dir: fdir, home: root, log: () => {} }).reformat(), 0);
+  const { item } = r1.add({ title: '新的一件', summary: '做好了：\n1. A\n2. B' });
+  assert.equal(item.versions[0].summary, '做好了：\n1. A\n2. B');
+  assert.equal(r1.detail(item).versions[0].summary, '做好了：\n1. A\n2. B');
 });
 
 await phone.stop?.();
