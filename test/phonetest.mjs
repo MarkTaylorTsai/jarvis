@@ -159,6 +159,50 @@ await t('文字訊息：交給主程式、存進收件匣、重送不重複', as
   } finally { phone.stop(); }
 });
 
+await t('右滑回覆：引用存進收件匣、用存檔原文、前面加引用交給主程式、舊版不帶照常', async () => {
+  const { phone } = setup();
+  await phone.start();
+  try {
+    const dev = await pair(phone);
+    const got = [];
+    phone.on('message', (m) => got.push(m));
+    const j = await phone.answer({ userId: 'phone:' + dev.id }, '明天下午三點要開台電的會');
+    // 手機給的字被竄改也不算：以電腦存的原文為準
+    let r = await req(phone, dev, 'POST', '/phone/send', { cid: 'c-r1-abcdef', text: '改到四點', replyTo: { seq: j.seq, text: '假的內容' } });
+    assert.equal(r.status, 200);
+    await until(() => got.length);
+    assert.equal(got[0].text, '（回覆你之前說的：「明天下午三點要開台電的會」）\n改到四點');
+    assert.equal(got[0].replyTo.seq, j.seq);
+    let s = await req(phone, dev, 'GET', '/phone/sync?after=0');
+    const mine = s.body.messages.at(-1);
+    assert.equal(mine.text, '改到四點', '收件匣存的是使用者原話');
+    assert.deepEqual(mine.replyTo, { seq: j.seq, from: 'jarvis', text: '明天下午三點要開台電的會' });
+    // 回覆自己的訊息
+    r = await req(phone, dev, 'POST', '/phone/send', { cid: 'c-r2-abcdef', text: '這個取消', replyTo: { seq: mine.seq } });
+    await until(() => got.length === 2);
+    assert.ok(got[1].text.startsWith('（回覆我自己之前說的：「改到四點」）'));
+    // 原訊息已經不在（過期）：用手機給的字
+    r = await req(phone, dev, 'POST', '/phone/send', { cid: 'c-r3-abcdef', text: '好', replyTo: { seq: 99999, text: '很久以前的話' } });
+    await until(() => got.length === 3);
+    assert.equal(got[2].text, '（回覆你之前說的：「很久以前的話」）\n好');
+    // 舊版 App：沒有 replyTo
+    r = await req(phone, dev, 'POST', '/phone/send', { cid: 'c-r4-abcdef', text: '一般訊息' });
+    await until(() => got.length === 4);
+    assert.equal(got[3].text, '一般訊息');
+    assert.equal(got[3].replyTo, undefined);
+    // 亂給的格式不會出錯
+    r = await req(phone, dev, 'POST', '/phone/send', { cid: 'c-r5-abcdef', text: '再一則', replyTo: 'abc' });
+    assert.equal(r.status, 200);
+    await until(() => got.length === 5);
+    assert.equal(got[4].text, '再一則');
+    // 重開（重新讀檔）後引用還在
+    phone.stop();
+    const again = new (phone.constructor)(phone.o);
+    const kept = again.messages.find((m) => m.text === '改到四點');
+    assert.equal(kept.replyTo.seq, j.seq);
+  } finally { phone.stop(); }
+});
+
 await t('回覆：存進收件匣、即時推給連著的手機、輸入中、快速回覆按鈕', async () => {
   const { phone } = setup();
   await phone.start();

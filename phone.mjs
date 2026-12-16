@@ -125,7 +125,7 @@ export class Phone extends EventEmitter {
     this.devices = new Map();           // 裝置編號 → { id, name, key, pairedAt, lastSeen, apnsToken }
     this.keys = new Map();              // 裝置編號 → KeyObject
     this.nonces = new Map();            // 用過的一次性編號 → 時間（防重送）
-    this.messages = [];                 // { seq, at, from: 'me' | 'jarvis', device?, text, quick?, files?, call? }
+    this.messages = [];                 // { seq, at, from: 'me' | 'jarvis', device?, text, quick?, files?, call?, replyTo?: { seq?, from, text } }
     this.files = new Map();             // 檔案編號 → { id, name, size, mime, path, at, from }
     this.uploads = new Map();           // 上傳中 → { device, name, total, got, tmp, at }
     this.cids = new Map();              // 手機送來的訊息編號 → seq（重送不重複處理）
@@ -332,7 +332,7 @@ export class Phone extends EventEmitter {
     for (const c of this.live) if (c.device !== except) try { c.ws.send(s); } catch {}
   }
 
-  // 手機送來一則訊息：{ cid, text, files: [{ id, kind: 'image' | 'voice' | 'file' }] }
+  // 手機送來一則訊息：{ cid, text, files: [{ id, kind: 'image' | 'voice' | 'file' }], replyTo?: { seq, text } }
   receive(dev, b, res) {
     const cid = String(b.cid || '').slice(0, 80);
     if (cid && this.cids.has(cid)) return json(res, 200, { seq: this.cids.get(cid), dup: true });
@@ -344,10 +344,23 @@ export class Phone extends EventEmitter {
       atts.push({ f, kind: ['image', 'voice'].includes(x.kind) ? x.kind : 'file' });
     }
     if (!text && !atts.length) return fail(res, 400, '沒有內容');
-    const msg = this.post({ from: 'me', device: dev, cid: cid || undefined, text, files: atts.length ? atts.map(({ f, kind }) => ({ ...this.pub(f), kind })) : undefined });
+    const replyTo = this.replyRef(b.replyTo);
+    const msg = this.post({ from: 'me', device: dev, cid: cid || undefined, text, files: atts.length ? atts.map(({ f, kind }) => ({ ...this.pub(f), kind })) : undefined, replyTo });
     if (cid) { this.cids.set(cid, msg.seq); if (this.cids.size > 500) this.cids.delete(this.cids.keys().next().value); }
     json(res, 200, { seq: msg.seq });
     this.enqueue(() => this.prepare(dev, text, atts, msg));
+  }
+
+  // 右滑回覆：手機帶 replyTo: { seq, text }。有這則就用存檔裡的原文（不信手機給的），找不到才用手機給的字。
+  // 舊版 App 不帶這個欄位，回傳 undefined，一切照舊。
+  replyRef(r) {
+    if (!r || typeof r !== 'object') return undefined;
+    const seq = Number(r.seq) || 0;
+    const orig = seq ? this.messages.find((m) => m.seq === seq) : null;
+    let text = orig ? orig.text || (orig.files?.length ? orig.files.map((f) => `〔${f.kind === 'image' ? '圖片' : f.kind === 'voice' ? '語音' : '檔案'}：${f.name}〕`).join(' ') : '') : String(r.text || '');
+    text = text.replace(/\s+/g, ' ').trim().slice(0, 300);
+    if (!text && !orig) return undefined;
+    return { seq: orig ? seq : undefined, from: orig ? orig.from : (r.from === 'me' ? 'me' : 'jarvis'), text };
   }
 
   enqueue(job) { this.jobs = this.jobs.then(job).catch((e) => this.log('手機 App：處理訊息出錯：' + e.message)); return this.jobs; }
@@ -375,6 +388,12 @@ export class Phone extends EventEmitter {
     if (images.length) msg.images = images;
     if (files.length) msg.files = files;
     if (!msg.text && !images.length && !files.length) return;
+    const rt = posted.replyTo;
+    if (rt?.text) {
+      const q = rt.text.length > 200 ? rt.text.slice(0, 200) + '…' : rt.text;
+      msg.replyTo = rt;
+      msg.text = `（回覆${rt.from === 'me' ? '我自己' : '你'}之前說的：「${q}」）\n${msg.text || ''}`.trim();
+    }
     if (this.stopped) return;
     msg.readyAt = this.now();
     this.emit('message', msg);
