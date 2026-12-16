@@ -908,7 +908,7 @@ function startPeer() {
   peer.on('task', (m, respond) => {
     try {
       peerStarting = { ref: m.id, from: P };
-      const t = tasks.start(m.title, peerTaskNote(P, peer.o.trust === true) + String(m.instructions || ''));
+      const t = tasks.start(m.title, peerTaskNote(P, peer.o.trust === true) + String(m.instructions || ''), { topic: m.topic });
       log(`${P} 的 Jarvis 派來背景工作 #${t.id}「${t.title}」`);
       respond({ ok: true, task: t.id });
     } catch (e) { respond({ ok: false, error: e.message }); } finally { peerStarting = null; }
@@ -1625,9 +1625,9 @@ function startMcp(dataDir) {
 }
 
 // 待驗收的白話摘要：用 Haiku 跑一次（沒有工具），順便判斷是不是純查詢。做不出來就回 null，由 phone-review.mjs 用結果的前幾句。
-async function reviewSummary(t, a) {
+async function reviewSummary(t, a, groups = []) {
   const { query } = await import('@anthropic-ai/claude-agent-sdk');
-  const q = query({ prompt: summaryPrompt(t, a), options: { model: cfg.reviewModel || 'claude-haiku-5-5', env: claudeEnv(), tools: [], settingSources: [], persistSession: false,
+  const q = query({ prompt: summaryPrompt(t, a, groups), options: { model: cfg.reviewModel || 'claude-haiku-5-5', env: claudeEnv(), tools: [], settingSources: [], persistSession: false,
     thinking: { type: 'disabled' }, systemPrompt: '你幫忙把工作成果寫成給老闆看的白話驗收摘要，只回 JSON。', canUseTool: async () => ({ behavior: 'deny', message: '不能用工具' }) } });
   const timer = setTimeout(() => { try { q.close?.(); } catch {} }, 60000);
   let text = '';

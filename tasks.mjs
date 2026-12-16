@@ -31,7 +31,8 @@ export class Tasks extends EventEmitter {
     instructions = String(instructions || '').trim();
     if (!instructions) throw new Error('沒有寫要做什麼。');
     if (this.active().length >= this.max) throw new Error(`背景已經有 ${this.max} 件工作在跑，等其中一件做完，或先取消一件。`);
-    const task = { id: this.nextId++, title, instructions, canAsk: !!opts.canAsk, waiting: null, status: 'running', started: Date.now(), ended: 0, result: '', error: '', steps: [], latest: '', changes: 0, files: [], commands: [] };
+    const topic = String(opts.topic || '').replace(/\s+/g, ' ').trim().slice(0, 30);   // 待驗收的主題（資料夾），沒給就由待驗收自己歸類
+    const task = { id: this.nextId++, title, instructions, topic, canAsk: !!opts.canAsk, waiting: null, status: 'running', started: Date.now(), ended: 0, result: '', error: '', steps: [], latest: '', changes: 0, files: [], commands: [] };
     this.list.push(task);
     while (this.list.length > this.keep) {
       const i = this.list.findIndex((t) => t.status !== 'running');
@@ -214,10 +215,11 @@ export function taskTools({ tool, z, tasks }) {
       {
         title: z.string().describe('幾個字的短名稱，回報時會唸出來，例如「整理會議記錄」'),
         instructions: z.string().describe('完整的工作說明'),
+        topic: z.string().optional().describe('這件工作屬於哪個專案或哪一件事（例如「宇祥水產」「台電法律案」「Jarvis 系統」），做完有成果時放進手機待驗收的同一個資料夾；不確定就不要填'),
       },
       async (a) => {
         try {
-          const t = tasks.start(a.title, a.instructions);
+          const t = tasks.start(a.title, a.instructions, { topic: a.topic });
           return text(`已在背景開始 #${t.id}「${t.title}」。現在用一句話告訴使用者你在背後處理、好了會主動跟他說，然後就結束這一輪，不要等它。`);
         } catch (e) { return fail(e.message); }
       }, opts),

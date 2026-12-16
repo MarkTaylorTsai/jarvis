@@ -596,7 +596,7 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
     const res = (r) => ({ content: [{ type: 'text', text: JSON.stringify(r.body, null, 1) }], structuredContent: r.body, isError: r.code >= 400 });
     const wait = (v, d) => Math.max(0, Math.min(50, v === undefined ? d : Number(v) || 0));
     switch (name) {
-      case 'jarvis_message': return res(await inst.submit({ text: a.text, title: a.title, wait: wait(a.wait, 20) }, 20));
+      case 'jarvis_message': return res(await inst.submit({ text: a.text, title: a.title, topic: a.topic, wait: wait(a.wait, 20) }, 20));
       case 'jarvis_task_status': return res(await inst.status(a.id, wait(a.wait, 0)));
       case 'jarvis_cancel_task': return res(await inst.cancelJob(a.id));
       case 'jarvis_reply': return res(await inst.reply(a.id, a.text));
@@ -609,7 +609,7 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
 export const TOOLS = [
   { name: 'jarvis_message', title: 'Hand work to Jarvis',
     description: 'Give Jarvis a task or question in plain language (any language). Jarvis starts a background job on the owner\'s PC. Waits up to `wait` seconds (default 20, max 50): if the job finishes in time the reply is returned (status "done"); otherwise status is "running" — keep the `id` and poll jarvis_task_status. Deleting files is always refused; key/secret files and payments are off limits. Whether pushing or sending outside waits for the owner is shown by jarvis_health (autoApprove).',
-    inputSchema: { type: 'object', properties: { text: { type: 'string', description: 'What Jarvis should do (max 8000 characters).' }, title: { type: 'string', description: 'Optional short title (shown to the owner).' }, wait: { type: 'integer', minimum: 0, maximum: 50, description: 'Seconds to wait for the result (default 20).' } }, required: ['text'] },
+    inputSchema: { type: 'object', properties: { text: { type: 'string', description: 'What Jarvis should do (max 8000 characters).' }, title: { type: 'string', description: 'Optional short title (shown to the owner).' }, topic: { type: 'string', description: 'Optional project or topic name this work belongs to. Finished work with results is filed under this topic in the owner\'s review list; leave it out if unsure.' }, wait: { type: 'integer', minimum: 0, maximum: 50, description: 'Seconds to wait for the result (default 20).' } }, required: ['text'] },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true } },
   { name: 'jarvis_task_status', title: 'Check a Jarvis task',
     description: 'Get the status and result of a task started with jarvis_message. status: running | needs_input | done | failed | cancelled | lost (Jarvis restarted before it finished). needs_input means Jarvis paused to ask you something: the question is in "question" — answer it with jarvis_reply and the task continues from where it stopped (no reply within 24 hours cancels it). Optional `wait` (0-50 s) long-polls until it finishes or asks a question.',

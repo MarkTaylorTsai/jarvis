@@ -995,7 +995,7 @@ export class Astro {
   }
 
   // ── 交辦、查結果、取消（/astro 和 MCP 共用；每個用戶端各自的速率限制）。回傳 { code, body } ──
-  async submit({ text: raw, title: rawTitle, wait } = {}, defWait = 25) {
+  async submit({ text: raw, title: rawTitle, wait, topic } = {}, defWait = 25) {
     const now = this.now();
     const text = String(raw ?? '').trim();
     if (!text) return { code: 400, body: { error: 'Missing "text".' } };
@@ -1007,7 +1007,7 @@ export class Astro {
     const title = String(rawTitle || text).replace(/\s+/g, ' ').trim().slice(0, 30);
     const c = this.cfg();
     let t;
-    try { t = this.o.start(this.label + '：' + title, astroTaskNote(this.o.workDir, astroFilePolicy(c).mode, this.label, this.autoApprove()) + text.replace(/>>>/g, '> > >') + '\n>>>', { canAsk: true }); }
+    try { t = this.o.start(this.label + '：' + title, astroTaskNote(this.o.workDir, astroFilePolicy(c).mode, this.label, this.autoApprove()) + text.replace(/>>>/g, '> > >') + '\n>>>', { canAsk: true, topic: typeof topic === 'string' ? topic : '' }); }
     catch (e) { return { code: 503, body: { error: 'Jarvis is busy: ' + String(e.message).slice(0, 120) } }; }
     this.recent.push(now);
     const j = { id: crypto.randomBytes(12).toString('base64url'), task: t.id, title, at: now, status: 'running', reply: '', error: '', ended: 0 };
@@ -1085,7 +1085,7 @@ export class Astro {
     if (req.method === 'GET' && (p === P || p === P + '/' || p === P + '/health')) return send(200, { ok: true, service: 'Jarvis', enabled: true, endpoints: [`POST ${P}/message`, `GET ${P}/tasks/{id}`, `POST ${P}/tasks/{id}/cancel`] });
 
     if (req.method === 'POST' && (p === P + '/message' || p === P + '/tasks')) {
-      const r = await this.submit({ text: body.text ?? body.message, title: body.title, wait: body.wait }, p === P + '/message' ? 25 : 0);
+      const r = await this.submit({ text: body.text ?? body.message, title: body.title, wait: body.wait, topic: body.topic }, p === P + '/message' ? 25 : 0);
       return send(r.code, r.body);
     }
 

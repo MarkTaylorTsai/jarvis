@@ -8,16 +8,20 @@
 //   留言要修改 → 自動開一件新的背景工作接著改（帶上原本的完整結果和留言），改好後同一件多一個版本、回到待驗收。
 //
 // API（phone.mjs 的 routes，簽章驗過、配對過的手機才會到這裡）：
-//   GET  /phone/reviews                      → { now, pending, changes, items }（清單，不含完整結果）
+//   GET  /phone/reviews                      → { now, pending, changes, items, groups }（清單，不含完整結果；
+//                                                每件多一個 group = 主題，groups 是主題資料夾的統計。舊版 App 不看 groups，照樣當平鋪清單）
 //   GET  /phone/reviews/<id>                 → { now, item }（全部版本、留言、完整結果）
 //   POST /phone/reviews/<id>/approve         → { ok, item }
+//   POST /phone/reviews/approve {ids:[…]} 或 {group:"主題"} → { ok, approved:[id], skipped:[{id,title,why}], pending, changes }
+//                                              （批次通過：只通過待驗收、沒在修改中的成果；「要你決定」的事一律跳過，要單獨處理）
 //   POST /phone/reviews/<id>/comment {text}  → { ok, item, message }（自動派工去改）
 //   GET  /phone/reviews/<id>/files/<fid>     → 檔案內容（只限這一件登記過的檔案）
 //
 // 本機新增（不走網路，手機和外面都碰不到）：把 JSON 放進 <dataDir>/phone/reviews-inbox/，伺服器幾秒內讀進來，
 //   處理完的請求檔搬到 reviews-inbox/done/（同名加 .result.json 寫結果），不刪。伺服器沒開時，下次啟動會先讀。
-//   格式：{ add: [ {key, title, kind, source, summary, result, instructions, files:[完整路徑], links, commits, branches} ],
-//           close: [ {id 或 title, why, by} ] }
+//   格式：{ group: 預設主題, add: [ {key, title, group, kind, source, summary, result, instructions, files:[完整路徑], links, commits, branches} ],
+//           close: [ {id 或 title, why, by} ], move: [ {id 或 title, group} ] }
+//   group（主題）沒寫就照標題、key、來源的關鍵字自動歸類（guessGroup）；move 是把已經有的項目改放到別的主題。
 //   用 scripts/review-add.mjs 放檔案並等結果。key（或去掉【…】的標題）一樣的已經有了就不重複加。
 //
 // 檔案安全：只有「這件工作產出、登記時就檢查過」的檔案拿得到；用編號拿，不收路徑。
@@ -128,6 +132,44 @@ export function looksMetaOnly(t) { return META.test(String(t.title || '')); }
 const bareTitle = (s) => String(s || '').replace(/^【[^】]*】\s*/, '').replace(DECISION_PREFIX, '').replace(/[\s，。、：:（）()「」]/g, '').toLowerCase();
 export const sameTitle = (a, b) => !!bareTitle(a) && bareTitle(a) === bareTitle(b);
 
+// ── 主題（資料夾）───────────────────────────────────────────
+// 每件各自一個驗收項目，主題只是把同一個專案、同一件事的項目放進同一個資料夾，手機上先看資料夾再點進去。
+// 照順序比對，第一個對到的就是；比對前先拿掉「Astro：」「Claude Duet：」這類來源前綴和【…】。
+export const GROUP_RULES = [
+  ['宇祥水產', /宇祥|宇鮮|鈺翔|心延|yuxiang|yspfood|(^|[|\s])yx-/i],
+  ['星燈紀行', /星燈|starlamp|篝|角色怪物|招式|資產包/i],
+  ['口譯筆記（即時翻譯）', /口譯|即時翻譯|livetrans|翻譯引擎/i],
+  ['司法徵信（台銀）', /台銀|司法徵信/],
+  ['台電法律案', /台電|lawdesk|lawai|法律|法規/i],
+  ['社群經營', /youtube|頻道|影片|旁白|shorts|marky|linkedin|社群|postiz|夜班|縮圖/i],
+  ['Jarvis 系統', /jarvis|iphone|手機 ?app|待驗收|muse|刪檔|\bmcp\b/i],
+  ['公司文件與稽核', /遠端連線|申請表|isms|稽核|資安|27001|週報|簽核/i],
+  ['電腦整理與備份', /遊戲|解除安裝|釋放.{0,4}空間|備份|本機副本|local cop|downloads|下載資料夾|\.gitignore|wsl|docker|[cd] ?槽/i],
+];
+export const OTHER_GROUP = '其他';
+const SOURCE_PREFIX = /^(?:【[^】]*】\s*|要你決定：|(?:Astro|Claude Duet|[\w .-]{1,24})：)+/i;
+export function cleanGroup(g) { return one(String(g ?? '').replace(/[\r\n\t]/g, ' '), 30); }
+// 從標題（和 key、摘要、來源）猜主題。標題最準，先看標題；對不到再看其他。都對不到：外部 agent 交辦的放「<來源> 交辦」，其他放「其他」。
+export function guessGroup({ title = '', key = '', summary = '', source = '' } = {}) {
+  const t = String(title);
+  const bare = t.replace(SOURCE_PREFIX, '');
+  for (const text of [bare, t, `${key} ${source}`, String(summary).slice(0, 400)]) {
+    for (const [name, re] of GROUP_RULES) if (re.test(text)) return name;
+  }
+  if (/^(astro|claude duet)$/i.test(String(source).trim())) return `${source.trim()} 交辦`;
+  return OTHER_GROUP;
+}
+// 模型或外部給的主題：跟已經有的資料夾名稱差不多就併進那一個，免得同一件事開兩個資料夾
+export function matchGroup(g, existing = []) {
+  g = cleanGroup(g);
+  if (!g) return '';
+  const norm = (s) => String(s).replace(/[\s（）()「」【】·・,，、:：-]/g, '').toLowerCase();
+  const n = norm(g);
+  for (const e of existing) { const m = norm(e); if (m && (m === n || (Math.min(m.length, n.length) >= 2 && (m.includes(n) || n.includes(m))))) return e; }
+  for (const [name, re] of GROUP_RULES) if (re.test(g)) return name;
+  return g;
+}
+
 // 沒有模型可用時的白話摘要：結果的前幾句，拿掉 markdown 符號
 export function plainSummary(text, n = 260) {
   const s = String(text || '')
@@ -162,8 +204,11 @@ export class Reviews extends EventEmitter {
     let d = {};
     try { d = JSON.parse(fs.readFileSync(this.file, 'utf8')); } catch {}
     this.items = Array.isArray(d.items) ? d.items : [];
-    // 重開之前正在改的：那件背景工作已經不在了
+    // 舊資料沒有主題：照標題歸類一次（只補沒有的，不改已經有的）
     let n = 0;
+    for (const x of this.items) if (!x.group) { x.group = guessGroup({ title: x.title, key: x.key, source: x.source, summary: x.versions?.at(-1)?.summary }); n++; }
+    if (n) this.log(`待驗收：${n} 件舊項目補上主題`);
+    // 重開之前正在改的：那件背景工作已經不在了
     for (const x of this.items) if (x.fixing) {
       x.fixing = null;
       x.comments.push({ at: this.now(), by: 'jarvis', text: 'Jarvis 重新啟動過，這次修改中斷了。要改的話再留一次言。' });
@@ -188,6 +233,16 @@ export class Reviews extends EventEmitter {
   counts() { return { pending: this.items.filter((x) => x.status === 'pending' && !x.fixing).length, changes: this.items.filter((x) => x.status === 'changes' || x.fixing).length }; }
 
   get(id) { return this.items.find((x) => x.id === id) || null; }
+  groupNames() { return [...new Set(this.items.filter((x) => x.status !== 'closed').map((x) => x.group).filter(Boolean))]; }
+  // 一件背景工作的主題：交辦時指定的 > 標題對得到規則 > 模型判斷（併進現有資料夾）> 來源
+  groupOfTask(t, modelTopic, title = t.title) {
+    if (t.topic) return matchGroup(t.topic, this.groupNames());
+    const fromTitle = guessGroup({ title });
+    if (fromTitle !== OTHER_GROUP) return fromTitle;
+    const m = matchGroup(modelTopic, this.groupNames());
+    if (m) return m;
+    return guessGroup({ title, source: t.astro ? (t.client?.label || 'Astro') : '' });
+  }
 
   // 一件背景工作的成果：檔案（工具寫過的 + 結果和指令裡提到、這次工作期間有改過的）、網址、commit、分支
   // 一個檔案能不能附上：可以就回 { file }，不行回 { why }
@@ -235,10 +290,10 @@ export class Reviews extends EventEmitter {
     if (id) return this.fixDone(t, id);
     if (t.status !== 'done') return null;
     const a = this.artifacts(t);
-    let summary = '', review = true, meta = false, parts = [];
+    let summary = '', review = true, meta = false, parts = [], topic = '';
     try {
-      const r = this.o.summarize ? await this.o.summarize(t, a) : null;
-      if (r) { summary = one(r.summary, 600); review = r.review !== false; meta = r.meta === true; parts = Array.isArray(r.parts) ? r.parts : []; }
+      const r = this.o.summarize ? await this.o.summarize(t, a, this.groupNames()) : null;
+      if (r) { summary = one(r.summary, 600); review = r.review !== false; meta = r.meta === true; parts = Array.isArray(r.parts) ? r.parts : []; topic = r.topic || ''; }
     } catch (e) { this.log('待驗收：摘要做不出來，用結果的前幾句：' + e.message); }
     // 有檔案、commit 就一定進來。
     // 整理清單、查進度、轉交傳話這類沒有成果的工作（模型或標題看得出來）不進來；純查詢要模型和規則都這樣看才不進來。
@@ -253,16 +308,16 @@ export class Reviews extends EventEmitter {
     const groups = split.length >= 2
       ? split.map((p) => {
         const names = (Array.isArray(p.files) ? p.files : []).map((n) => String(n).toLowerCase());
-        return { title: one(p.title, 80), summary: one(p.summary, 600) || summary, kind: p.decision ? 'decision' : 'review', names };
+        return { title: one(p.title, 80), summary: one(p.summary, 600) || summary, kind: p.decision ? 'decision' : 'review', names, topic: p.topic || topic };
       })
-      : [{ title: one(t.title, 80), summary, kind: 'review', names: null }];
+      : [{ title: one(t.title, 80), summary, kind: 'review', names: null, topic }];
     const anyNamed = groups.some((g) => g.names?.length);
     const out = [];
     groups.forEach((g, i) => {
       const files = g.names && anyNamed ? a.files.filter((f) => g.names.includes(f.name.toLowerCase())) : a.files;
       const title = g.kind === 'decision' && !g.title.startsWith(DECISION_PREFIX) ? one(DECISION_PREFIX + g.title, 80) : g.title;
       const x = {
-        id: hex(6), key: groups.length > 1 ? `task|${t.id}|${t.started || 0}|${i + 1}` : '', kind: g.kind, title, source: this.sourceOf(t),
+        id: hex(6), key: groups.length > 1 ? `task|${t.id}|${t.started || 0}|${i + 1}` : '', kind: g.kind, title, group: this.groupOfTask(t, g.topic, title), source: this.sourceOf(t),
         status: 'pending', created: at, updated: at, fixing: null, instructions: clip(t.instructions, 20000),
         versions: [this.version(1, t, g.summary, { ...a, files: files.map((f) => ({ ...f, fid: hex(6) })) })], comments: [],
       };
@@ -271,7 +326,7 @@ export class Reviews extends EventEmitter {
     });
     this.changed();
     for (const x of out) {
-      this.log(`待驗收：新增「${x.title}」（${x.source}，檔案 ${x.versions[0].files.length} 個${out.length > 1 ? `，同一件工作拆成 ${out.length} 件` : ''}）`);
+      this.log(`待驗收：新增「${x.title}」（${x.group}／${x.source}，檔案 ${x.versions[0].files.length} 個${out.length > 1 ? `，同一件工作拆成 ${out.length} 件` : ''}）`);
       try { this.o.push?.(x, 'new'); } catch {}
     }
     return out.length > 1 ? out : out[0];
@@ -279,7 +334,7 @@ export class Reviews extends EventEmitter {
 
   // ── 本機直接新增（管理腳本、匯入）────────────────────────────
   // 回傳 { item, added, missing:[{path, why}] }。key 一樣、或標題一樣（去掉【…】、「要你決定：」）的已經有了 → 不加，回傳那一件。
-  add(spec = {}) {
+  add(spec = {}, defGroup = '') {
     const kind = spec.kind === 'decision' ? 'decision' : 'review';
     let title = one(spec.title, 80);
     if (!title) throw new Error('沒有標題');
@@ -302,16 +357,18 @@ export class Reviews extends EventEmitter {
     const finished = Number(spec.finished) || at;
     const result = clip(spec.result || spec.summary || '', MAX_RESULT);
     const x = {
-      id: hex(6), key, kind, title, source: one(spec.source || '背景工作', 40), status: 'pending', created: at, updated: at, fixing: null,
+      id: hex(6), key, kind, title, group: '', source: one(spec.source || '背景工作', 40), status: 'pending', created: at, updated: at, fixing: null,
       instructions: clip(spec.instructions || '', 20000),
       versions: [{ n: 1, taskId: Number(spec.taskId) || 0, at: finished, seconds: 0, summary: one(spec.summary, 600) || plainSummary(result),
         result, files, links: list(spec.links, 20), commits: list(spec.commits, 20), branches: list(spec.branches, 10) }],
       comments: [],
     };
     if (spec.note) x.comments.push({ at, by: 'jarvis', text: one(spec.note, 600) });
+    const given = spec.group || spec.topic || defGroup;
+    x.group = given ? matchGroup(given, this.groupNames()) : guessGroup({ title, key, source: x.source, summary: x.versions[0].summary });
     this.items.push(x);
     this.changed();
-    this.log(`待驗收：本機新增「${x.title}」（檔案 ${files.length} 個${missing.length ? `，${missing.length} 個附不上` : ''}）`);
+    this.log(`待驗收：本機新增「${x.title}」（${x.group}，檔案 ${files.length} 個${missing.length ? `，${missing.length} 個附不上` : ''}）`);
     if (spec.push) try { this.o.push?.(x, 'new'); } catch {}
     return { item: x, added: true, missing };
   }
@@ -332,6 +389,20 @@ export class Reviews extends EventEmitter {
     return { ok: true, item: x };
   }
 
+  // 改放到別的主題（資料夾）。不動狀態、不動內容。
+  move(idOrTitle, group) {
+    const x = this.get(idOrTitle) || this.items.find((i) => i.title === idOrTitle) || null;
+    if (!x) return { ok: false, code: 404, error: '找不到這一件' };
+    const g = cleanGroup(group);
+    if (!g) return { ok: false, code: 400, error: '沒有寫主題' };
+    if (x.group === g) return { ok: true, item: x, already: true };
+    const from = x.group;
+    x.group = g;
+    this.changed();
+    this.log(`待驗收：「${x.title}」從「${from || '（沒有）'}」改放到「${g}」`);
+    return { ok: true, item: x };
+  }
+
   // 讀 reviews-inbox/ 裡的請求檔（本機的腳本放進來的）。處理完搬到 done/，結果寫在旁邊。回傳處理了幾個檔。
   importInbox() {
     const dir = path.join(path.dirname(this.file), 'reviews-inbox');
@@ -342,15 +413,15 @@ export class Reviews extends EventEmitter {
     fs.mkdirSync(done, { recursive: true });
     for (const n of names) {
       const src = path.join(dir, n);
-      const res = { at: this.now(), added: [], skipped: [], closed: [], errors: [] };
+      const res = { at: this.now(), added: [], skipped: [], closed: [], moved: [], errors: [] };
       try {
         const req = JSON.parse(fs.readFileSync(src, 'utf8'));
         const ids = [];
         for (const spec of Array.isArray(req.add) ? req.add : []) {
           try {
-            const r = this.add(spec);
+            const r = this.add(spec, typeof req.group === 'string' ? req.group : '');
             ids.push(r.item.id);
-            (r.added ? res.added : res.skipped).push({ id: r.item.id, title: r.item.title, status: r.item.status, files: r.item.versions.at(-1).files.length, missing: r.missing });
+            (r.added ? res.added : res.skipped).push({ id: r.item.id, title: r.item.title, group: r.item.group, status: r.item.status, files: r.item.versions.at(-1).files.length, missing: r.missing });
           } catch (e) { res.errors.push(`${one(spec?.title, 40)}：${e.message}`); }
         }
         for (const c of Array.isArray(req.close) ? req.close : []) {
@@ -358,12 +429,17 @@ export class Reviews extends EventEmitter {
           if (r.ok) res.closed.push({ id: r.item.id, title: r.item.title, already: !!r.already });
           else res.errors.push(`結案 ${c.id || c.title}：${r.error}`);
         }
+        for (const mv of Array.isArray(req.move) ? req.move : []) {
+          const r = this.move(mv?.id || mv?.title, mv?.group);
+          if (r.ok) res.moved.push({ id: r.item.id, title: r.item.title, group: r.item.group, already: !!r.already });
+          else res.errors.push(`改主題 ${mv?.id || mv?.title}：${r.error}`);
+        }
       } catch (e) { res.errors.push('請求檔讀不懂：' + e.message); }
       const stamp = new Date(this.now()).toISOString().replace(/[-:]/g, '').slice(0, 15);
       const base = path.join(done, `${stamp}-${n.replace(/\.json$/, '')}`);
       try { fs.writeFileSync(base + '.result.json', JSON.stringify(res, null, 1)); } catch {}
       try { fs.renameSync(src, base + '.json'); } catch (e) { this.log('待驗收：請求檔搬不走：' + e.message); }
-      this.log(`待驗收：讀進 ${n}：新增 ${res.added.length}、已經有了 ${res.skipped.length}、結案 ${res.closed.length}${res.errors.length ? '、問題 ' + res.errors.length : ''}`);
+      this.log(`待驗收：讀進 ${n}：新增 ${res.added.length}、已經有了 ${res.skipped.length}、結案 ${res.closed.length}、改主題 ${res.moved.length}${res.errors.length ? '、問題 ' + res.errors.length : ''}`);
     }
     return names.length;
   }
@@ -410,14 +486,48 @@ export class Reviews extends EventEmitter {
 
   approve(id) {
     const x = this.get(id);
-    if (!x) return { ok: false, code: 404, error: '找不到這一件，可能太舊被清掉了' };
-    if (x.fixing) return { ok: false, code: 409, error: '這件還在照你的留言修改中，改好再驗收' };
-    if (x.status === 'closed') return { ok: false, code: 409, error: '這件已經結案了：' + (x.closedWhy || '') };
-    x.status = 'approved';
-    x.updated = this.now();
-    x.comments.push({ at: x.updated, by: 'me', kind: 'approve', version: x.versions.length, text: '通過' });
+    const why = this.cantApprove(x);
+    if (why) return { ok: false, code: x ? 409 : 404, error: why };
+    this.markApproved(x);
     this.changed();
     return { ok: true, item: this.detail(x) };
+  }
+  cantApprove(x) {
+    if (!x) return '找不到這一件，可能太舊被清掉了';
+    if (x.fixing) return '這件還在照你的留言修改中，改好再驗收';
+    if (x.status === 'closed') return '這件已經結案了：' + (x.closedWhy || '');
+    return '';
+  }
+  markApproved(x, batch = 0) {
+    x.status = 'approved';
+    x.updated = this.now();
+    x.comments.push({ at: x.updated, by: 'me', kind: 'approve', version: x.versions.length, text: batch > 1 ? `通過（一次通過 ${batch} 件）` : '通過' });
+  }
+  // 批次通過：{ ids } 勾選的幾件，或 { group } 整個資料夾。只通過「待驗收、沒在修改中」的成果，
+  // 要你決定的事、已經通過或結案的、修改中的都跳過（各自寫原因）。每件還是各自記一筆通過，只存一次檔、只推一次。
+  approveMany({ ids, group } = {}) {
+    let list;
+    if (Array.isArray(ids)) {
+      const want = [...new Set(ids.map(String))].slice(0, 300);
+      list = want.map((id) => this.get(id) || { id, missing: true });
+    } else if (typeof group === 'string' && group.trim()) {
+      const g = group.trim();
+      list = this.items.filter((x) => x.group === g && x.status === 'pending' && !x.fixing);
+      if (!list.length && !this.items.some((x) => x.group === g)) return { ok: false, code: 404, error: '找不到這個資料夾' };
+    } else return { ok: false, code: 400, error: '要給 ids（勾選的項目）或 group（資料夾名稱）' };
+    const approved = [], skipped = [];
+    const ok = list.filter((x) => !x.missing && !this.cantApprove(x) && x.status === 'pending' && (x.kind || 'review') !== 'decision');
+    for (const x of list) {
+      if (ok.includes(x)) continue;
+      const why = x.missing ? '找不到這一件' : this.cantApprove(x) || ((x.kind || 'review') === 'decision' ? '要你決定的事，請單獨處理' : x.status === 'approved' ? '之前就通過了' : '不是待驗收');
+      skipped.push({ id: x.id, title: x.title || '', why });
+    }
+    for (const x of ok) { this.markApproved(x, ok.length); approved.push(x.id); }
+    if (approved.length) {
+      this.changed();
+      this.log(`待驗收：一次通過 ${approved.length} 件${group ? `（資料夾「${group}」）` : ''}${skipped.length ? `，跳過 ${skipped.length} 件` : ''}`);
+    }
+    return { ok: true, approved, skipped };
   }
 
   // 留言要修改：開一件新的背景工作去改。正在改的話，把新留言補給那件工作。
@@ -482,7 +592,7 @@ export class Reviews extends EventEmitter {
   // ── 給手機的資料 ──
   row(x) {
     const v = x.versions[x.versions.length - 1];
-    return { id: x.id, kind: x.kind || 'review', title: x.title, source: x.source, status: x.status, statusText: x.fixing ? '修改中' : STATUS_TEXT[x.status], fixing: !!x.fixing,
+    return { id: x.id, kind: x.kind || 'review', group: x.group || OTHER_GROUP, title: x.title, source: x.source, status: x.status, statusText: x.fixing ? '修改中' : STATUS_TEXT[x.status], fixing: !!x.fixing,
       created: x.created, updated: x.updated, finished: v.at, version: v.n, summary: v.summary, files: v.files.length,
       links: v.links.length, commits: v.commits.length, comments: x.comments.filter((c) => c.by === 'me' && c.kind === 'change').length };
   }
@@ -496,7 +606,22 @@ export class Reviews extends EventEmitter {
   list() {
     const order = { pending: 0, changes: 1, approved: 2, closed: 3 };
     const items = this.items.map((x) => this.row(x)).sort((a, b) => ((order[a.status] ?? 4) - (order[b.status] ?? 4)) || b.updated - a.updated);
-    return { now: this.now(), ...this.counts(), items };
+    return { now: this.now(), ...this.counts(), items, groups: this.groups(items) };
+  }
+  // 主題資料夾：每個資料夾裡待驗收、要修改、要你決定、已通過各幾件；有待驗收的排前面，再照最近更新。結案的不算。
+  groups(rows = this.items.map((x) => this.row(x))) {
+    const m = new Map();
+    for (const r of rows) {
+      if (r.status === 'closed') continue;
+      const g = m.get(r.group) || { name: r.group, total: 0, pending: 0, changes: 0, decisions: 0, approved: 0, updated: 0 };
+      g.total++;
+      if (r.status === 'pending' && !r.fixing) { g.pending++; if (r.kind === 'decision') g.decisions++; }
+      else if (r.status === 'changes' || r.fixing) g.changes++;
+      else if (r.status === 'approved') g.approved++;
+      g.updated = Math.max(g.updated, r.updated || 0);
+      m.set(r.group, g);
+    }
+    return [...m.values()].sort((a, b) => ((b.pending + b.changes > 0) - (a.pending + a.changes > 0)) || b.updated - a.updated);
   }
 
   // 下載檔案：只認這件登記過的檔案編號；實際路徑要跟登記時一樣，而且還是可以給的檔案
@@ -517,6 +642,13 @@ export class Reviews extends EventEmitter {
     return async (method, p, query, dev, body) => {
       if (!p.startsWith('/phone/reviews')) return null;
       if (method === 'GET' && p === '/phone/reviews') return { code: 200, body: this.list() };
+      if (method === 'POST' && p === '/phone/reviews/approve') {
+        let b = {};
+        try { b = JSON.parse(Buffer.from(body || '').toString('utf8') || '{}'); } catch { return { code: 400, body: { error: '格式不對' } }; }
+        if (!b || typeof b !== 'object' || Array.isArray(b)) return { code: 400, body: { error: '格式不對' } };
+        const r = this.approveMany({ ids: b.ids, group: b.group });
+        return r.ok ? { code: 200, body: { ok: true, approved: r.approved, skipped: r.skipped, ...this.counts() } } : { code: r.code, body: { error: r.error } };
+      }
       let m = /^\/phone\/reviews\/([0-9a-f]{12})$/.exec(p);
       if (method === 'GET' && m) { const x = this.get(m[1]); return x ? { code: 200, body: { now: this.now(), item: this.detail(x) } } : { code: 404, body: { error: '找不到這一件' } }; }
       m = /^\/phone\/reviews\/([0-9a-f]{12})\/files\/([0-9a-f]{12})$/.exec(p);
@@ -547,13 +679,14 @@ export function watchReviews({ reviews, phone }) {
 }
 
 // 給模型做白話摘要的提示（main.mjs 用 Haiku 跑一次，沒有工具）
-export function summaryPrompt(t, a) {
+export function summaryPrompt(t, a, groups = []) {
   return `下面是一件背景工作的指示和最後的結果。請用繁體中文（台灣用語）、口語白話，寫一段給老闆看的驗收摘要：做了什麼、現在能不能用、還差什麼（沒有就不用講）。兩到四句，不要條列、不要 markdown、不要貼路徑或程式碼。
 另外判斷三件事：
 1. queryOnly：是不是「純查詢」──只是查狀態、讀資料、回答問題，沒有做出任何檔案、修改、設定變更或其他成果。判斷不了就當作不是。
 2. noOutcome：是不是只是整理清單、查進度、轉交傳話、派工給別人這類本身沒有成果的工作（真正的成果在別的工作裡）。判斷不了就當作不是。
-3. parts：這件工作是不是同時完成了好幾件「不同」的事（不同的專案或不同的成果，不是同一件事的幾個步驟）。是的話每一件列一項：title 寫那件事本身（例如「遠端連線申請表 12/9–12/10 補簽核欄」）、summary 用同樣的口氣寫兩到四句、files 列屬於它的檔名（從上面的產出檔案裡挑）、decision 表示這件是要老闆決定的事（true/false）。只有一件事就給空陣列。
-只回一個 JSON：{"queryOnly": false, "noOutcome": false, "summary": "摘要", "parts": []}
+3. parts：這件工作是不是同時完成了好幾件「不同」的事（不同的專案或不同的成果，不是同一件事的幾個步驟）。是的話每一件列一項：title 寫那件事本身（例如「遠端連線申請表 12/9–12/10 補簽核欄」）、summary 用同樣的口氣寫兩到四句、files 列屬於它的檔名（從上面的產出檔案裡挑）、decision 表示這件是要老闆決定的事（true/false）、topic 是它屬於哪個主題（規則同下）。只有一件事就給空陣列。
+4. topic：這件工作屬於哪個主題（專案名或同一件事的名稱，十個字以內）。現有的主題：${groups.length ? groups.join('、') : '（還沒有）'}。屬於其中一個就照抄那個名稱；都不是才取一個新的簡短名稱。
+只回一個 JSON：{"queryOnly": false, "noOutcome": false, "summary": "摘要", "topic": "主題", "parts": []}
 
 【標題】${t.title}
 【指示】${clip(t.instructions, 3000)}
@@ -568,7 +701,7 @@ export function parseSummary(text) {
   try {
     const j = JSON.parse(m[0]);
     const parts = (Array.isArray(j.parts) ? j.parts : []).filter((p) => p && typeof p === 'object' && p.title)
-      .map((p) => ({ title: String(p.title), summary: String(p.summary || ''), files: Array.isArray(p.files) ? p.files.map(String) : [], decision: p.decision === true }));
-    return { summary: String(j.summary || ''), review: j.queryOnly !== true, meta: j.noOutcome === true, parts };
+      .map((p) => ({ title: String(p.title), summary: String(p.summary || ''), files: Array.isArray(p.files) ? p.files.map(String) : [], decision: p.decision === true, topic: cleanGroup(p.topic) }));
+    return { summary: String(j.summary || ''), review: j.queryOnly !== true, meta: j.noOutcome === true, parts, topic: cleanGroup(j.topic) };
   } catch { return null; }
 }

@@ -9,7 +9,7 @@ import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
 import { Phone, authHeader } from '../phone.mjs';
 import { Tasks } from '../tasks.mjs';
-import { Reviews, watchReviews, fileProblem, commitsIn, branchesIn, linksIn, pathsIn, plainSummary, looksQueryOnly, looksMetaOnly, sameTitle, parseSummary, summaryPrompt } from '../phone-review.mjs';
+import { Reviews, watchReviews, guessGroup, matchGroup, OTHER_GROUP, fileProblem, commitsIn, branchesIn, linksIn, pathsIn, plainSummary, looksQueryOnly, looksMetaOnly, sameTitle, parseSummary, summaryPrompt } from '../phone-review.mjs';
 
 let passed = 0;
 const t = async (name, fn) => { await fn(); passed++; console.log('通過  ' + name); };
@@ -96,9 +96,9 @@ await t('工具函式：commit、分支、網址、路徑、純查詢判斷、�
   assert.equal(looksQueryOnly({ title: '查完寫報告', instructions: '查狀態然後寫報告', steps: [], files: [] }, { files: [], commits: [] }), false);
   assert.equal(looksQueryOnly({ title: '查', instructions: '查', steps: [{ label: '改 a.md' }], files: [] }, { files: [], commits: [] }), false);
   assert.equal(plainSummary('## 結果\n**做好了**。可以用了。\n```\ncode\n```\n還差簽名。'), '結果 做好了。可以用了。 還差簽名。');
-  assert.deepEqual(parseSummary('好的 {"queryOnly": true, "summary": "查了"}'), { summary: '查了', review: false, meta: false, parts: [] });
+  assert.deepEqual(parseSummary('好的 {"queryOnly": true, "summary": "查了"}'), { summary: '查了', review: false, meta: false, parts: [], topic: '' });
   assert.deepEqual(parseSummary('{"noOutcome": true, "summary": "s", "parts": [{"title": "A", "summary": "a", "files": ["x.md"], "decision": true}, {"summary": "沒標題的不要"}]}'),
-    { summary: 's', review: true, meta: true, parts: [{ title: 'A', summary: 'a', files: ['x.md'], decision: true }] });
+    { summary: 's', review: true, meta: true, parts: [{ title: 'A', summary: 'a', files: ['x.md'], decision: true, topic: '' }], topic: '' });
   assert.equal(looksMetaOnly({ title: '整理待驗收清單' }), true);
   assert.equal(looksMetaOnly({ title: '查一下宇祥的進度' }), true);
   assert.equal(looksMetaOnly({ title: '把這段轉交給 Mac 的 Claude' }), true);
@@ -364,7 +364,7 @@ await t('reviews-inbox：放請求檔就生效（新增、結案、不重複）�
   const script = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', 'scripts', 'review-add.mjs');
   const out = await new Promise((ok, no) => { import('node:child_process').then(({ execFile }) => execFile(process.execPath, [script, '--data', dataDir, '--title', '腳本加的', '--summary', '好了', '--file', report, '--wait', '10'], (e, so, se) => (e ? no(new Error(se || e.message)) : ok(so)))); });
   stop2();
-  assert.match(out, /新增：腳本加的（[0-9a-f]{12}，附檔 1 個）/);
+  assert.match(out, /新增：腳本加的（[0-9a-f]{12}，主題 其他，附檔 1 個）/);
   assert.ok(live.items.some((x) => x.title === '腳本加的'));
 });
 
@@ -397,6 +397,113 @@ await t('一件工作做完好幾件不同的事：拆成好幾件，檔案照�
   const one = new Reviews({ dir: path.join(root, 'one'), home: root, protectDirs: [dataDir], summarize: async () => ({ summary: 's', review: true, parts: [{ title: '只有一件' }] }) });
   const y = await one.onFinished({ ...x, id: 78 });
   assert.equal(y.title, '收尾三件事');
+});
+
+await t('主題：關鍵字歸類、模型主題併進現有資料夾、指定的優先', async () => {
+  assert.equal(guessGroup({ title: '宇祥：心延價格改成跟原價一模一樣' }), '宇祥水產');
+  assert.equal(guessGroup({ title: '【宇祥】出貨日最多只能選兩週內送達' }), '宇祥水產');
+  assert.equal(guessGroup({ title: '手機往下滑，上方變薄', key: 'yuxiang-slim-header' }), '宇祥水產');
+  assert.equal(guessGroup({ title: 'Astro：下載整合星燈第一批5角色5怪物', source: 'Astro' }), '星燈紀行');
+  assert.equal(guessGroup({ title: '口譯筆記資安掃描：GitHub 存檔' }), '口譯筆記（即時翻譯）');
+  assert.equal(guessGroup({ title: '本週遠端連線申請表' }), '公司文件與稽核');
+  assert.equal(guessGroup({ title: '頻道頭貼換水豚' }), '社群經營');
+  assert.equal(guessGroup({ title: 'Claude Duet：每日 Downloads 檢查（唯讀）', source: 'Claude Duet' }), '電腦整理與備份');
+  assert.equal(guessGroup({ title: 'Claude Duet：隨便一件事', source: 'Claude Duet' }), 'Claude Duet 交辦');
+  assert.equal(guessGroup({ title: '寫一首詩' }), OTHER_GROUP);
+  assert.equal(matchGroup('宇祥', ['宇祥水產', '社群經營']), '宇祥水產');
+  assert.equal(matchGroup('宇祥 LINE 商城', []), '宇祥水產');
+  assert.equal(matchGroup('新案子', ['宇祥水產']), '新案子');
+  assert.equal(matchGroup('', ['宇祥水產']), '');
+  const gdir = path.join(root, 'groups');
+  const g = new Reviews({ dir: gdir, home: root, protectDirs: [dataDir], log: () => {},
+    summarize: async (task, a, groups) => ({ summary: 's', review: true, topic: /詩/.test(task.title) ? '寫作練習' : '', parts: [] }) });
+  const base = { instructions: 'x', status: 'done', started: Date.now() - 1000, ended: Date.now(), result: '做好了，commit a1b2c3d4。', files: [], steps: [] };
+  assert.equal((await g.onFinished({ ...base, id: 1, title: '宇祥：價格更正' })).group, '宇祥水產');
+  assert.equal((await g.onFinished({ ...base, id: 2, title: '寫一首詩' })).group, '寫作練習');
+  assert.equal((await g.onFinished({ ...base, id: 3, title: '寫第二首詩' })).group, '寫作練習');
+  assert.equal((await g.onFinished({ ...base, id: 4, title: '整理表格', topic: '宇祥' })).group, '宇祥水產');
+  assert.equal(g.add({ title: '自己指定', group: '台電法律案' }).item.group, '台電法律案');
+  assert.equal(g.add({ title: '照關鍵字', summary: 'x' }).item.group, OTHER_GROUP);
+  assert.equal(g.add({ title: '頻道縮圖改版' }).item.group, '社群經營');
+});
+
+await t('舊資料沒有主題：重開時自動補上，其他欄位不動、不刪任何一件', async () => {
+  const odir = path.join(root, 'old');
+  fs.mkdirSync(path.join(odir, 'phone'), { recursive: true });
+  const v = { n: 1, taskId: 1, at: 1, seconds: 0, summary: 's', result: 'r', files: [], links: [], commits: [], branches: [] };
+  const old = [
+    { id: 'aaaaaaaaaaa1', key: 'yx-1', kind: 'review', title: '新訂單附可複製的開單明細', source: '宇祥水產', status: 'pending', created: Date.now(), updated: Date.now(), fixing: null, instructions: '', versions: [v], comments: [] },
+    { id: 'aaaaaaaaaaa2', key: '', kind: 'review', title: '頻道頭貼換水豚', source: 'LINE 交代的背景工作', status: 'pending', created: Date.now(), updated: Date.now(), fixing: null, instructions: '', versions: [v], comments: [] },
+    { id: 'aaaaaaaaaaa3', key: '', kind: 'review', title: '已經結案的', group: '手動放的', source: '背景工作', status: 'closed', created: Date.now(), updated: Date.now(), fixing: null, instructions: '', versions: [v], comments: [] },
+  ];
+  fs.writeFileSync(path.join(odir, 'phone', 'reviews.json'), JSON.stringify({ items: old }));
+  const r = new Reviews({ dir: odir, home: root, protectDirs: [dataDir] });
+  assert.deepEqual(r.items.map((x) => x.group), ['宇祥水產', '社群經營', '手動放的']);
+  const saved = JSON.parse(fs.readFileSync(path.join(odir, 'phone', 'reviews.json'), 'utf8')).items;
+  assert.equal(saved.length, 3);
+  assert.deepEqual(saved.map(({ group, ...x }) => x), old.map(({ group, ...x }) => x));
+});
+
+await t('清單有主題資料夾；批次通過（勾選、整個資料夾）只過待驗收的成果，要決定的跳過，舊 API 照舊', async () => {
+  const b = new Reviews({ dir: path.join(root, 'batch'), home: root, protectDirs: [dataDir], log: () => {} });
+  const ids = ['宇祥：一', '宇祥：二', '宇祥：三'].map((title) => b.add({ title, summary: 's' }).item.id);
+  const dec = b.add({ title: '宇祥：價格', kind: 'decision', summary: 's' }).item.id;
+  const lone = b.add({ title: '頻道縮圖', summary: 's' }).item.id;
+  const r = b.routes();
+  const body = (o) => Buffer.from(JSON.stringify(o));
+  let l = (await r('GET', '/phone/reviews')).body;
+  assert.ok(l.items.every((x) => typeof x.group === 'string' && x.title && x.id));     // 舊 App 要的欄位都還在
+  const yx = l.groups.find((x) => x.name === '宇祥水產');
+  assert.deepEqual({ total: yx.total, pending: yx.pending, decisions: yx.decisions }, { total: 4, pending: 4, decisions: 1 });
+  assert.equal(l.groups.find((x) => x.name === '社群經營').total, 1);
+  // 勾兩件 + 一件要決定的 + 一件不存在的
+  let x = await r('POST', '/phone/reviews/approve', {}, null, body({ ids: [ids[0], ids[1], dec, '000000000000'] }));
+  assert.equal(x.code, 200);
+  assert.deepEqual(x.body.approved, [ids[0], ids[1]]);
+  assert.deepEqual(x.body.skipped.map((s) => s.id).sort(), [dec, '000000000000'].sort());
+  assert.match(x.body.skipped.find((s) => s.id === dec).why, /決定/);
+  assert.equal(b.get(ids[0]).status, 'approved');
+  assert.match(b.get(ids[0]).comments.at(-1).text, /一次通過 2 件/);
+  assert.equal(b.get(dec).status, 'pending');
+  // 修改中的不能過
+  b.get(ids[2]).fixing = 99;
+  x = await r('POST', '/phone/reviews/approve', {}, null, body({ group: '宇祥水產' }));
+  assert.deepEqual(x.body.approved, []);
+  b.get(ids[2]).fixing = null;
+  x = await r('POST', '/phone/reviews/approve', {}, null, body({ group: '宇祥水產' }));
+  assert.deepEqual(x.body.approved, [ids[2]]);
+  assert.deepEqual(x.body.skipped.map((s) => s.id), [dec]);
+  assert.equal(x.body.pending, 2);                                                     // 剩要決定的那件和另一個資料夾的
+  assert.equal((await r('POST', '/phone/reviews/approve', {}, null, body({ group: '沒有這個' }))).code, 404);
+  assert.equal((await r('POST', '/phone/reviews/approve', {}, null, body({}))).code, 400);
+  assert.equal((await r('POST', '/phone/reviews/approve', {}, null, Buffer.from('nope'))).code, 400);
+  assert.equal(b.get(lone).status, 'pending');
+  // 單件通過照舊
+  x = await r('POST', `/phone/reviews/${lone}/approve`, {}, null, body({}));
+  assert.equal(x.body.item.status, 'approved');
+  // 改主題
+  assert.equal(b.move(dec, '另一個資料夾').ok, true);
+  l = (await r('GET', '/phone/reviews')).body;
+  assert.equal(l.groups.find((g) => g.name === '另一個資料夾').decisions, 1);
+  // 走真的手機簽章：批次通過也要簽章
+  const s = await req(dev, 'POST', '/phone/reviews/approve', { ids: [] });
+  assert.equal(s.status, 200);
+  assert.equal((await req(stranger, 'POST', '/phone/reviews/approve', { ids: [] })).status, 401);
+});
+
+await t('reviews-inbox：預設主題、各自指定、move 改主題', async () => {
+  const idir = path.join(root, 'inbox');
+  const ib = new Reviews({ dir: idir, home: root, protectDirs: [dataDir], log: () => {} });
+  const inbox = path.join(idir, 'phone', 'reviews-inbox');
+  fs.mkdirSync(inbox, { recursive: true });
+  fs.writeFileSync(path.join(inbox, 'a.json'), JSON.stringify({ group: '新專案', add: [{ title: '第一件' }, { title: '第二件', group: '別的' }] }));
+  ib.importInbox();
+  assert.deepEqual(ib.items.map((x) => x.group), ['新專案', '別的']);
+  fs.writeFileSync(path.join(inbox, 'b.json'), JSON.stringify({ move: [{ id: ib.items[1].id, group: '新專案' }] }));
+  ib.importInbox();
+  assert.deepEqual(ib.items.map((x) => x.group), ['新專案', '新專案']);
+  const res = fs.readdirSync(path.join(inbox, 'done')).filter((n) => n.endsWith('-b.result.json'))[0];
+  assert.equal(JSON.parse(fs.readFileSync(path.join(inbox, 'done', res), 'utf8')).moved.length, 1);
 });
 
 await phone.stop?.();
