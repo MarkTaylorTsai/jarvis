@@ -113,7 +113,7 @@ await t('A 確認：同意會送回原來的流程、從待決定移掉、只推
   assert.equal(alerts().length, 1);
   assert.equal(alerts()[0].headers['apns-push-type'], 'alert');
   assert.equal(alerts()[0].payload.kind, 'inbox');
-  assert.match(alerts()[0].payload.aps.alert.title, /待你決定：要刪除 old\.log 嗎/);
+  assert.match(alerts()[0].payload.aps.alert.title, /需要你決定：要刪除 old\.log 嗎/);
   const l = await call(dev, 'GET', '/phone/inbox');
   assert.equal(l.status, 200);
   assert.equal(l.body.open, 1);

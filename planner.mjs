@@ -99,25 +99,58 @@ export class Planner {
   stop() { clearInterval(this.timer); }
 
   // ── 待辦 ──
-  addTodo(text) {
+  // 一項待辦：{ id, text, added, done, source（從哪裡交代的：voice／phone／line／…）, notes: [{ at, by, text }],
+  //   task: { id, started, title }（派去做的背景工作；背景工作編號重開會重算，所以連開始時間一起記）, doneWhy }
+  addTodo(text, o = {}) {
     if (!tidy(text)) throw new Error('待辦要有內容');
     const t = { id: this.data.nextId++, text: tidy(text), added: Date.now(), done: null };
+    if (o.source) t.source = tidy(o.source).slice(0, 20);
     this.data.todos.push(t);
     this.save();
     return t;
   }
 
   todos(includeDone = false) { return this.data.todos.filter((t) => includeDone || !t.done); }
+  todo(id) { return this.data.todos.find((x) => x.id === Number(id)) || null; }
 
-  completeTodo(id) {
+  completeTodo(id, why = '') {
     const t = this.data.todos.find((x) => x.id === Number(id) && !x.done);
     if (!t) return null;
     t.done = Date.now();
+    if (why) t.doneWhy = tidy(why);
     // 完成超過 30 天的清掉
     this.data.todos = this.data.todos.filter((x) => !x.done || Date.now() - x.done < 30 * 86400000);
     this.save();
     return t;
   }
+
+  reopenTodo(id) {
+    const t = this.todo(id);
+    if (!t || !t.done) return null;
+    t.done = null;
+    delete t.doneWhy;
+    this.save();
+    return t;
+  }
+
+  // 改內容、加一句進度備註、連上派去做的背景工作。沒有這一項回傳 null。
+  updateTodo(id, { text, note, by = 'jarvis', task } = {}) {
+    const t = this.todo(id);
+    if (!t) return null;
+    if (text !== undefined) {
+      if (!tidy(text)) throw new Error('待辦要有內容');
+      if (tidy(text) !== t.text) { (t.notes ||= []).push({ at: Date.now(), by: 'jarvis', text: '內容改過，原本是：' + t.text }); t.text = tidy(text); }
+    }
+    if (note && tidy(note)) (t.notes ||= []).push({ at: Date.now(), by, text: String(note).replace(/\s+/g, ' ').trim().slice(0, 500) });
+    if (task) t.task = { id: task.id, started: task.started || 0, title: tidy(task.title).slice(0, 40) };
+    if (t.notes?.length > 30) t.notes = t.notes.slice(-30);
+    this.save();
+    return t;
+  }
+
+  // 每日待辦追蹤最近一次的編號對照（「第 2 項」是哪一項），由 todo-followup.mjs 寫進來。
+  setFollowup(f) { this.data.followup = f; this.save(); }
+  followup() { return this.data.followup || null; }
 }
 
 export function formatWhen(ms) {

@@ -26,7 +26,7 @@ export function startExtras(o) {
   const ctx = { phone, apns, log };
   const inbox = new Inbox({
     dir: dataDir, now, log,
-    push: (x) => alertAll(ctx, { title: '待你決定：' + x.title.slice(0, 60), body: x.background || x.source || '', kind: 'inbox', id: x.id }),
+    push: (x) => alertAll(ctx, { title: '需要你決定：' + x.title.slice(0, 60), body: x.background || x.source || '', kind: 'inbox', id: x.id }),
   });
   const briefing = new Briefing({
     dir: dataDir, now, log, tasks: o.tasks, peer: o.peer || (() => null), planner: o.planner || (() => null), inbox,

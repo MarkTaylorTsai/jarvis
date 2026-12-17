@@ -269,6 +269,8 @@ Jarvis 能做你坐在電腦前能做的事，請在你信任的環境使用。�
 
 推播（選用）：App 關著時要收到通知，在 Apple 開發者網站（Certificates, Identifiers & Profiles → Keys → ＋，勾 Apple Push Notifications service）建一把 APNs 金鑰，下載的 `AuthKey_XXXXXXXXXX.p8` 原檔名放進資料夾的 `phone/` 底下就好（檔名裡就是金鑰編號，一分鐘內自動啟用，不用重開）。設定檔寫 `"apns": { "teamId": "…", "bundleId": "…" }`；要指定別的位置就加 `keyFile`、`keyId`。ad hoc 安裝的 App 用正式環境（`sandbox: false`），權杖屬於另一邊時會自動換。紀錄檔會寫「推播已啟用」「推播送出」或缺什麼。App 開在前景時不跳通知，切到背景或關掉就會跳。沒設也不會漏訊息：所有訊息都留在這台電腦的收件匣，打開 App 就補齊。
 
+待辦事項與每日追蹤：你交代要日後完成的事（語音、App、LINE 都算），大腦會主動記成待辦（`planner.json`，跟原本的 add_todo 同一份）；派背景工作處理某項時會連起來，背景工作做完就自動標完成。每天固定時間（預設 08:30）把還沒完成的待辦整理成一則訊息，傳到 App 對話（有推播就推播）和 LINE：每項寫放了多久、目前進度、建議的下一步。沒有待辦不傳、一天只傳一次（記在資料夾的 `todo-followup.json`，重開不重傳）、那時電腦沒開就開機後當天補傳。回「第 2 項照你說的做」「第 3 項做完了」大腦會照編號處理。改時間：設定檔 `"todoFollowup": { "at": "09:00", "enabled": true, "line": true }` 是預設值；App「待辦事項」分頁右上角「每日追蹤時間」或跟 Jarvis 說「每日待辦改成九點」改的會存進 `todo-followup.json`，以那個為準。App 的「待辦事項」分頁（原本的「待你決定」）最上面是需要你決定的事，下面是待辦（完成、照建議做、留言；留言會交給 Jarvis 去辦），已完成的收在最下面。API：`GET /phone/todos`、`POST /phone/todos`、`/phone/todos/<id>/done|reopen|comment`、`/phone/todos/settings`、`/phone/todos/followup/now`。
+
 安全上的設計：
 
 - 每支 iPhone 在自己的 Secure Enclave 產生金鑰，配對時只交出公鑰；之後每個請求（含即時連線和通話）都要用那支手機的私鑰簽章，簽的是方法、路徑、時間、一次性編號和內容的雜湊，舊的請求不能重送、內容不能被改。這台電腦上沒有任何能冒充手機的密鑰。

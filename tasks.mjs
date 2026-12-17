@@ -216,10 +216,12 @@ export function taskTools({ tool, z, tasks }) {
         title: z.string().describe('幾個字的短名稱，回報時會唸出來，例如「整理會議記錄」'),
         instructions: z.string().describe('完整的工作說明'),
         topic: z.string().optional().describe('這件工作屬於哪個專案或哪一件事（例如「宇祥水產」「台電法律案」「Jarvis 系統」），做完有成果時放進手機待驗收的同一個資料夾；不確定就不要填'),
+        todo_id: z.number().int().optional().describe('這件工作是在處理哪一項待辦（list_todos 的 # 編號）；做完系統會自動把那項標完成。不是待辦就不要填'),
       },
       async (a) => {
         try {
           const t = tasks.start(a.title, a.instructions, { topic: a.topic });
+          if (a.todo_id) { t.todo = a.todo_id; try { tasks.onTodo?.(a.todo_id, t); } catch {} }
           return text(`已在背景開始 #${t.id}「${t.title}」。現在用一句話告訴使用者你在背後處理、好了會主動跟他說，然後就結束這一輪，不要等它。`);
         } catch (e) { return fail(e.message); }
       }, opts),

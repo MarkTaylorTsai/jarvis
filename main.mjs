@@ -16,6 +16,7 @@ import { Control } from './control.mjs';
 import { Memory } from './memory.mjs';
 import { Journal } from './journal.mjs';
 import { Planner } from './planner.mjs';
+import { TodoFollowup, suggestPrompt, parseSuggestions } from './todo-followup.mjs';
 import { readAnswer, isStandby, callsJarvis } from './answer.mjs';
 import { looksUnfinished, endpointOptions } from './endpoint.mjs';
 import { Tasks, describeTask, taskMaxOf } from './tasks.mjs';
@@ -65,6 +66,7 @@ let holding = null;            // 主動開口的這一輪：大腦的話先收�
 let pendingSurprise = null;    // 準備好、但你不在電腦前而還沒說的話：{ lines, at }
 let line = null;               // LINE 官方帳號（line.mjs），沒設定就是 null
 let phone = null;              // iPhone 的 Jarvis App（phone.mjs），沒設定就是 null。訊息流程跟 LINE 共用（lineTurn、lineQueue…）
+let followup = null;           // 每日待辦追蹤（todo-followup.mjs）：每天固定時間把沒完成的待辦傳到手機和 LINE
 let reviews = null;            // 手機 App 的待驗收（phone-review.mjs）：做完、有成果要你看的工作
 let extras = null;             // 手機 App 的加值功能（phone-extras.mjs）：待你決定、晨間簡報、主機狀態、遠端看螢幕、小工具、問 Jarvis
 let pairWin = null;            // 配對 iPhone 的視窗
@@ -747,6 +749,68 @@ function onDue(r) {
 }
 
 // 背景工作做完：一樣先跳通知，等 Jarvis 有空再唸結果。
+// 派去處理某項待辦的背景工作結束了：做完就把待辦標完成，沒做完就記一句。
+function onTodoTaskFinished(t) {
+  const p = assist?.planner;
+  if (!p) return;
+  const todo = p.todos().find((x) => (t.todo && x.id === t.todo) || (x.task && x.task.id === t.id && (!x.task.started || x.task.started === t.started)));
+  if (!todo || (todo.task && todo.task.started && todo.task.started !== t.started)) return;
+  try {
+    if (t.status === 'done') {
+      p.completeTodo(todo.id, `背景工作 #${t.id}「${t.title}」做完了`);
+      brain?.note(`待辦 #${todo.id}「${todo.text.slice(0, 40)}」的背景工作做完了，系統已經把這項標成完成；結果其實沒做到的話用 update_todo reopen 改回來`);
+    } else p.updateTodo(todo.id, { note: `背景工作 #${t.id}${t.status === 'cancelled' ? '被取消了' : '沒做完：' + (t.error || '原因不明').slice(0, 80)}` });
+  } catch (e) { log('待辦更新失敗：' + e.message); }
+}
+
+// 每日待辦追蹤：設定在 config.json 的 todoFollowup（{ at: '08:30', enabled: true, line: true }，都可以不寫）。
+// App 或大腦改過的時間存在資料夾的 todo-followup.json，以那個為準。
+function startFollowup() {
+  if (!assist?.planner) return;
+  const c = cfg.todoFollowup || {};
+  const dataDir = process.env.JARVIS_DATA_DIR || DATA_DIR;
+  try {
+    followup = new TodoFollowup({ dir: dataDir, planner: () => assist?.planner, tasks, log, defaults: { at: c.at || '08:30', enabled: c.enabled !== false },
+      suggest: (items) => todoSuggest(items),
+      send: async (text) => {
+        const to = [];
+        if (phone?.devices.size) { await phone.answer({ userId: 'phone:*' }, text); to.push('手機 App'); }
+        if (line && c.line !== false) for (const id of line.owners) {
+          try { await line.push(id, text); if (!to.includes('LINE')) to.push('LINE'); } catch (e) { log('每日待辦追蹤：LINE 送不出去：' + e.message); }
+        }
+        if (!to.length) notify('Jarvis 待辦追蹤', text.slice(0, 200));
+        return to;
+      },
+      onSent: (f) => brain?.note(`系統剛把每日待辦追蹤傳到手機和 LINE，編號對照：${f.items.map((x) => `第${x.n}項=#${x.id}`).join('、')}；他回「第幾項…」時照這個對照處理（細節 list_todos）`),
+    });
+    assist.followup = () => followup;
+    extras?.addRoutes(followup.routes({
+      // 待辦留言：當成手機傳來的一則訊息交給大腦去辦
+      forward: (dev, text) => { if (!phone) return 0; const msg = phone.post({ from: 'me', device: dev, text, via: 'todo' }); phone.enqueue(() => phone.prepare(dev, text, [], msg)); return msg.seq; },
+    }));
+    if (!TESTING) followup.start();
+    const s = followup.settings();
+    log('每日待辦追蹤：' + (s.enabled ? '每天 ' + s.at : '關閉') + (followup.state.lastDay ? '，上次 ' + followup.state.lastDay : ''));
+  } catch (e) { followup = null; log('每日待辦追蹤開不起來：' + e.message); }
+}
+
+// 每一項待辦的建議下一步：用 Haiku 跑一次（沒有工具）。做不出來回 null，由 todo-followup.mjs 用預設的建議。
+async function todoSuggest(items) {
+  const { query } = await import('@anthropic-ai/claude-agent-sdk');
+  const recent = tasks.list.slice(-15).map((t) => `#${t.id}「${t.title}」${t.status}${t.error ? '：' + t.error.slice(0, 60) : ''}`);
+  const q = query({ prompt: suggestPrompt(items, recent), options: { model: cfg.reviewModel || 'claude-haiku-5-5', env: claudeEnv(), tools: [], settingSources: [], persistSession: false,
+    thinking: { type: 'disabled' }, systemPrompt: '你幫老闆的助理想每一項待辦的下一步建議，只回 JSON。', canUseTool: async () => ({ behavior: 'deny', message: '不能用工具' }) } });
+  const timer = setTimeout(() => { try { q.close?.(); } catch {} }, 60000);
+  let text = '';
+  try {
+    for await (const m of q) {
+      if (m.type === 'assistant') for (const b of m.message.content || []) if (b.type === 'text') text += b.text;
+      if (m.type === 'result') break;
+    }
+  } finally { clearTimeout(timer); try { q.close?.(); } catch {} }
+  return parseSuggestions(text);
+}
+
 function onTaskFinished(t) {
   log(`背景工作 #${t.id}「${t.title}」${t.status}${t.error ? '：' + t.error : ''}`);
   if (t.peer && peer) {                    // 另一台派來的：結果傳回去給它，由它告訴使用者，這台不再唸一次
@@ -953,7 +1017,7 @@ function startBrain() {
   resetSpeech = () => { splitter.reset(); held = []; };
   brain.on('text', (d) => { if (lineTurn) lineTurn.cur += d; if (accepting) splitter.push(d); });
   brain.on('break', () => { if (lineTurn) lineBlock(lineTurn); if (accepting) splitter.flush(); });
-  const TOOL_LABEL = { Agent: '派小幫手', Task: '派小幫手', start_background_task: '交給背景', list_background_tasks: '查背景工作', get_background_result: '讀背景結果', cancel_background_task: '取消背景工作', go_standby: '待機', patrol_control: '巡檢設定', remember: '寫入記憶', recall: '讀取記憶', forget: '刪除記憶', search_history: '查對話紀錄', set_reminder: '設定提醒', list_reminders: '查提醒', cancel_reminder: '取消提醒', add_todo: '加待辦', list_todos: '查待辦', complete_todo: '完成待辦', read_clipboard: '讀剪貼簿', write_clipboard: '寫剪貼簿', show_notification: '發通知', open_item: '開啟', look_at_screen: '看螢幕', mouse_click: '操作滑鼠', mouse_drag: '操作滑鼠', mouse_scroll: '操作滑鼠', type_text: '輸入文字', press_keys: '按鍵' };
+  const TOOL_LABEL = { Agent: '派小幫手', Task: '派小幫手', start_background_task: '交給背景', list_background_tasks: '查背景工作', get_background_result: '讀背景結果', cancel_background_task: '取消背景工作', go_standby: '待機', patrol_control: '巡檢設定', remember: '寫入記憶', recall: '讀取記憶', forget: '刪除記憶', search_history: '查對話紀錄', set_reminder: '設定提醒', list_reminders: '查提醒', cancel_reminder: '取消提醒', add_todo: '加待辦', list_todos: '查待辦', complete_todo: '完成待辦', update_todo: '改待辦', todo_followup_settings: '待辦追蹤設定', read_clipboard: '讀剪貼簿', write_clipboard: '寫剪貼簿', show_notification: '發通知', open_item: '開啟', look_at_screen: '看螢幕', mouse_click: '操作滑鼠', mouse_drag: '操作滑鼠', mouse_scroll: '操作滑鼠', type_text: '輸入文字', press_keys: '按鍵' };
   brain.on('tool', (name) => {
     probe.emit('tool', name);
     if (lineTurn) lineTurn.cur = '';     // 用工具之前的過場話不傳
@@ -1292,7 +1356,9 @@ app.whenReady().then(async () => {
       return w;
     },
   });
+  tasks.on('finished', onTodoTaskFinished);   // 要在 onTaskFinished 之前：大腦收到結果時，待辦已經標好了
   tasks.on('finished', onTaskFinished);
+  tasks.onTodo = (id, t) => { try { assist?.planner.updateTodo(id, { task: t, note: `派背景工作 #${t.id}「${t.title}」處理` }); } catch (e) { log('待辦連不上背景工作：' + e.message); } };
   // 外部 agent 交辦的工作停下來問對方（needs_input）：交給那個用戶端，等對方用 jarvis_reply 回答
   tasks.on('waiting', (t) => { if (!t.astro) return; t.client?.waiting(t); log(`背景工作 #${t.id}「${t.title}」在等 ${t.client?.label || '外部 agent'} 回覆`); });
   if (!TESTING) startPeer();
@@ -1309,6 +1375,7 @@ app.whenReady().then(async () => {
     judge.start();                         // 先暖機，第一次插話才不用等它啟動
   }
   assist.planner.start();
+  startFollowup();
   if (!TESTING) startLine();
   if (!TESTING) startLogin();
   if (!TESTING || BARGE_TEST) startVoiceprint(BARGE_TEST ? path.join(testRoot, 'data') : (process.env.JARVIS_DATA_DIR || DATA_DIR));
@@ -1609,7 +1676,7 @@ function startMcp(dataDir) {
       approve: (r) => {
         // 來源 = 打開授權頁的瀏覽器（通常是你自己的手機或電腦），讓你分辨是不是本人
         const from = `來源：${r.ip}（${r.country || '??'}），${r.anthropic ? '在 Anthropic 官方 IP 範圍內（是 Anthropic 的伺服器，不是一般瀏覽器）' : '不在 Anthropic 官方 IP 範圍內'}`;
-        const text = `「${r.label}」（${r.client}）要求連到你的 Jarvis（MCP 授權，授權後回到 ${r.redirectHost}）。\n${from}\n一次性同意碼：${r.code}\n在授權頁輸入同意碼，或在「待你決定」按同意。不是你本人要連的話不用理它，10 分鐘後失效。`;
+        const text = `「${r.label}」（${r.client}）要求連到你的 Jarvis（MCP 授權，授權後回到 ${r.redirectHost}）。\n${from}\n一次性同意碼：${r.code}\n在授權頁輸入同意碼，或在手機 App「待辦事項」最上面的「需要你決定」按同意。不是你本人要連的話不用理它，10 分鐘後失效。`;
         if (!away(text)) notify('外部 agent 要求授權', text);
         let done = null;
         const promise = new Promise((resolve) => {
@@ -1826,9 +1893,9 @@ function lineConsent(msg, question, detail) {
       if (lineAsk !== a) return;
       lineAsk = null;
       clearTimeout(a.timer);
-      if (text) brain?.note(`使用者從手機的「待你決定」回覆「${q.slice(0, 60)}」：${text}`);
+      if (text) brain?.note(`使用者從手機的「需要你決定」回覆「${q.slice(0, 60)}」：${text}`);
       a.resolve(yes);
-      lineSend({ userId: msg.userId }, yes ? '（你在「待你決定」按了同意，我照做。）' : '（你在「待你決定」回覆了，這一步先不做。）');
+      lineSend({ userId: msg.userId }, yes ? '（你在手機的「需要你決定」按了同意，我照做。）' : '（你在手機的「需要你決定」回覆了，這一步先不做。）');
     }) || null;
     lineSend(msg, `要先問你：${q}${detail ? '\n實際要做的是：' + detail : ''}\n回「可以」我才做，其他回答都當作不要。`, ['可以', '不要']);
   }));
