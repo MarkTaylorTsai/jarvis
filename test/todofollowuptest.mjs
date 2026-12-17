@@ -131,6 +131,18 @@ await t('改時間之後照新時間；關掉就不傳', async () => {
   assert.equal((await f.tick()).sent, true);
 });
 
+await t('手動觸發檔：新的 token 傳一次，同一個 token 不再傳', async () => {
+  const n = sent.length;
+  fs.writeFileSync(path.join(root, 'todo-followup-now.json'), JSON.stringify({ token: 'a1' }));
+  clock = at('2026-12-21T05:00:00');
+  assert.equal((await f.tick()).sent, true);
+  assert.equal(sent.length, n + 1);
+  assert.equal(await f.tick(), false);          // 同一個 token、今天也傳過了
+  f = make();
+  assert.equal(await f.tick(), false);          // 重開也一樣
+  assert.equal(sent.length, n + 1);
+});
+
 await t('放了多久的說法', async () => {
   assert.equal(ageText(0, 60000), '剛加的');
   assert.equal(ageText(0, 3 * 3600000), '3 小時前加的');

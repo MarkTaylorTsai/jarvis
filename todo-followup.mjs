@@ -11,6 +11,7 @@
 //   POST /phone/todos/<id>/comment { text }   → 留言：記在這一項底下，同時當成一則訊息交給 Jarvis 去辦（派工、改內容、標完成）
 //   POST /phone/todos/settings { at: 'HH:MM', enabled }
 //   POST /phone/todos/followup/now            → 馬上整理一則傳出去（算今天那一則，08:30 就不會再傳）
+// 不經過手機也能手動觸發：資料夾裡寫 todo-followup-now.json（{"token": "新的字串"}），半分鐘內傳出（見 tick）。
 // 這個檔不引用 Electron，單元測試可以直接跑。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -105,7 +106,14 @@ export class TodoFollowup {
 
   // 到了設定的時間、今天還沒處理過：有待辦就傳一則。電腦晚開機的話，當天任何時候補傳一次；過了午夜就算新的一天。
   async tick(t = this.now()) {
-    if (!this.state.enabled || this.busy) return false;
+    if (this.busy) return false;
+    // 手動觸發：資料夾裡的 todo-followup-now.json（{"token": "任意字串"}）換了新的 token 就馬上傳一則（算今天那一則）。
+    // 檔案不刪不改，用過的 token 記在狀態檔，同一個 token 只觸發一次。
+    try {
+      const token = String(JSON.parse(fs.readFileSync(path.join(this.o.dir, 'todo-followup-now.json'), 'utf8')).token || '');
+      if (token && token !== this.state.lastToken) { this.state.lastToken = token; this.save(); return this.run(t, 'manual'); }
+    } catch {}
+    if (!this.state.enabled) return false;
     const d = new Date(t), today = dayOf(d);
     if (this.state.lastDay === today) return false;
     const [h, m] = this.state.at.split(':').map(Number);
