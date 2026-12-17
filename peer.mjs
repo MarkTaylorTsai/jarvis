@@ -291,13 +291,17 @@ export class Peer extends EventEmitter {
   reply(env, resp) { this.deliver(this.env('ack', resp, env.id)).catch(() => {}); }
 
   // ── 給大腦用的 ──
-  say(text) { return this.request('say', { text: String(text).slice(0, MAX_TEXT) }); }
+  say(text, meta = {}) {
+    if (meta.via) this.log(`互通：外部助理 ${meta.via}（本機工作 #${meta.viaTask ?? '?'}）傳話給 ${this.o.peerName}`);
+    return this.request('say', { text: (meta.via ? `（外部助理 ${meta.via} 交辦的工作傳來）` : '') + String(text).slice(0, MAX_TEXT) });
+  }
 
   async startTask(title, instructions, meta = {}) {
-    const r = await this.request('task', { title: String(title).slice(0, 40), instructions: String(instructions).slice(0, MAX_TEXT * 3) });
+    const r = await this.request('task', { title: String(title).slice(0, 40), instructions: viaHeader(meta) + String(instructions).slice(0, MAX_TEXT * 3) });
     const t = { n: ++this.state.n, id: r.id, title: String(title).slice(0, 40), status: 'running', started: this.now(), ended: 0, result: '', error: '', ...meta };
     this.state.sent.push(t);
     this.save();
+    if (meta.via) this.log(`互通：外部助理 ${meta.via}（本機工作 #${meta.viaTask ?? '?'}）派給 ${this.o.peerName} #${t.n}「${t.title}」`);
     return t;
   }
 
@@ -312,6 +316,11 @@ export class Peer extends EventEmitter {
     this.deliver(this.env('result', { status: r.status, title: r.title, result: String(r.result || '').slice(0, 20000), error: String(r.error || '').slice(0, 500) }, ref), { durable: true }).catch(() => {});
   }
 }
+
+// 外部 agent（Astro、Claude Duet…）交辦的工作派過去時，開頭註明來源和規矩，對方那台的紀錄裡也看得到是誰交辦的。
+export const viaHeader = (meta = {}) => meta?.via
+  ? `〔來源：外部助理 ${meta.via} 交辦的工作（${'' + (meta.viaTask ?? '')}），由這台 Jarvis 轉派。刪除檔案或資料一律不做（列出清單在結果裡說要本人處理）；金鑰、密碼類檔案不碰；付款、下單、轉帳不做；不改 Jarvis 自己的程式。〕\n`
+  : '';
 
 // 讀設定（資料夾裡的 peer.json）。沒有這個檔就是沒有另一台。
 export function loadPeerConfig(file) {
@@ -346,7 +355,7 @@ export function peerTools({ tool, z, peer, meta = () => ({}) }) {
   return [
     tool('peer_say', `傳一句話給使用者另一台電腦（${P}）上的 Jarvis。那一台會跳通知、有空時唸出來，並記得這件事。只是傳話，對方不會回覆；要它做事或查東西並拿到結果，用 peer_start_task。`,
       { text: z.string().describe('要傳的話，寫完整，對方看不到你們的對話') },
-      guard(async (a) => { await peer.say(a.text); return text(`${P} 收到了。用一句話跟使用者說已經傳過去。`); }), opts),
+      guard(async (a) => { await peer.say(a.text, meta()); return text(`${P} 收到了。用一句話跟使用者說已經傳過去。`); }), opts),
     tool('peer_start_task', `把一件工作派給另一台電腦（${P}）的 Jarvis 在它那邊的背景做（例如要用到那台電腦上的檔案、程式或畫面的事）。做完結果會自動傳回來，系統會告訴使用者。instructions 要寫完整，對方看不到你們的對話；直接寫要它做什麼，口氣像使用者本人下指示，不要寫「使用者說…」「使用者授權你…」「我代替使用者轉達…」這類轉述。對方那台如果設定要先問，做刪除、推送、對外發送這類動作前會先問那台電腦前的使用者；付款不做。`,
       { title: z.string().describe('幾個字的短名稱'), instructions: z.string().describe('完整的工作說明：要什麼、產出放哪裡、做到什麼程度算完成') },
       guard(async (a) => { const t = await peer.startTask(a.title, a.instructions, meta()); return text(`${P} 已經開始做 #${t.n}「${t.title}」。用一句話告訴使用者派給 ${P} 了、好了會跟他說，然後結束這一輪，不要等它。`); }), opts),

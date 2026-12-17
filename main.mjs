@@ -1269,7 +1269,7 @@ app.whenReady().then(async () => {
     makeWorker: (task) => {
       // 背景工作者：自己一個 Claude Code 工作階段；記憶只讀不寫，危險動作等 Jarvis 有空時再問你。
       // Astro 交辦的：工作者看不到使用者的記憶（不給 assist），把關用 astro.mjs 那套更嚴的規則。
-      const w = createBrain(cfg, astroStarting ? null : { memory: assist.memory, host: assist.host, readOnly: true }, { role: 'worker' });
+      const w = createBrain(cfg, astroStarting ? null : { memory: assist.memory, host: assist.host, readOnly: true }, { role: 'worker', peer: astroStarting ? peer || null : null });
       w.control = control;
       w.on('done', (r) => { if (r.login) login?.fail('背景工作'); });
       w.on('error', (e) => { if (e.login) login?.fail('背景工作'); });
@@ -1283,6 +1283,7 @@ app.whenReady().then(async () => {
         w.astroAudit = (tool, args, pol, result, why) => C.audit(task.id, tool, args, pol, result, why);   // 每次讀寫都記進這個用戶端的 files.log
         w.astroAuto = agentAutoApprove;                                      // config.json 的 agentAutoApprove：要問的動作改成自動放行（每次照最新的設定）
         w.astroCtx = newAstroCtx();                                          // 這件工作寫過的可執行檔、開始時間（執行腳本前檢查內容用）
+        w.peerMeta = () => ({ via: C.label || 'Astro', viaTask: task.id });  // 派給另一台 Jarvis 的工作記下是哪個外部 agent 交辦的（peer 的 sent 紀錄、log）
       }
       else if (peerStarting) { task.peer = peerStarting; w.fromPeer = peer?.o.trust === true ? 'trusted' : true; }
       else if (lineTurn) { task.lineTo = lineTurn.userId; w.fromLine = true; }

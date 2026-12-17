@@ -693,7 +693,10 @@ export function toolHold(tool) {
 // 外部 agent 不准用的工具：能跑任意指令、搬移或整檔覆寫、執行 SQL、重設資料庫分支的（desktop-commander、Supabase、BigQuery 這類），
 // 和會把工作轉給沒有外部把關的通道的 Jarvis 工具（開背景工作、叫另一台 Jarvis 做事）。
 const EXEC_TOOL = /^(?:start_process|interact_with_process|start_search|execute_command|run_command|run_terminal_cmd|run_shell|shell|exec|execute|bash|powershell|terminal|kill_process|force_terminate|move_file|rename_file|write_file|edit_block|execute_sql|run_sql|query_sql|apply_migration|run_migration|reset_branch|restore_project|pause_project|write_pdf|set_config_value|rename|move)$|^(?:run|exec|execute|start)_(?:process|command|cmd|shell|script|code|query|sql)|(?:^|_)(?:sql|migration|migrations|shell|terminal)(?:_|$)/i;
-const JARVIS_HANDOFF = /^(?:start_background_task|tell_background_task|peer_start_task|peer_say)$/;
+// 2026-12-17 使用者本人交代：外部 agent 交辦的工作可以用 peer_* 把事情交給另一台 Jarvis（來源記在 peer 紀錄、轉派內容開頭也註明）；
+// 開本機背景工作仍然不行。派過去的內容如果是要刪除，照樣擋。
+const JARVIS_HANDOFF = /^(?:start_background_task|tell_background_task)$/;
+const PEER_SEND = /^(?:peer_start_task|peer_say)$/;
 // 內建工具裡會把工作轉到沒有外部把關的地方（Workflow 派一群代理、雲端排程、別的專案的對話），或會刪掉 worktree 的
 const BUILTIN_HANDOFF = /^(?:Workflow|RemoteTrigger|CronCreate|SendToProject|SendToProjectContext|SendMessage|schedule)$/;
 export function externalToolDeny(tool, args = {}, L = 'Astro') {
@@ -703,7 +706,13 @@ export function externalToolDeny(tool, args = {}, L = 'Astro') {
   if (!String(tool).startsWith('mcp__')) return '';
   if (String(tool).startsWith('mcp__jarvis__')) {
     if (n === 'forget' || n === 'unpair_phone') return extDeny(L, '要刪掉使用者的記憶或手機配對');
-    if (JARVIS_HANDOFF.test(n)) return `${L} 交辦的工作不能再開背景工作或叫另一台 Jarvis 做事（那些通道沒有外部 agent 的把關）。請在這件工作裡自己做完；做不到的在回覆裡說要使用者本人處理。`;
+    if (JARVIS_HANDOFF.test(n)) return `${L} 交辦的工作不能再開本機的背景工作（那個通道沒有外部 agent 的把關）。請在這件工作裡自己做完，或用 peer_start_task 交給另一台 Jarvis；做不到的在回覆裡說要使用者本人處理。`;
+    if (PEER_SEND.test(n)) {
+      const t = [args.title, args.instructions, args.text].filter(Boolean).join('\n');
+      if (hasDeleteCode(t) || hasDeleteCode(unescapeCmd(t)) || hasObfuscation(t) || /(?:刪除|刪掉|刪了|清空|移除|砍掉|丟到資源回收筒|delete|remove|wipe|purge)/i.test(t)) return DELETE_DENY(L);
+      if (/(?:付款|轉帳|下單|購買|刷卡|匯款)/.test(t)) return extDeny(L, '要叫另一台 Jarvis 付款、下單或轉帳');
+      if (SECRET_PATH.test(t)) return extDeny(L, '要叫另一台 Jarvis 碰金鑰、密碼類的檔案');
+    }
     if (n === 'type_text' && (hasDeleteCode(args.text) || hasDeleteCode(unescapeCmd(args.text)) || hasObfuscation(args.text))) return DELETE_DENY(L);
     if (n === 'press_keys' && /(?:^|[+\s])(?:delete|del)(?:$|[+\s])|ctrl\s*\+\s*(?:shift\s*\+\s*)?d(?:$|[\s+])/i.test(String(args.keys || ''))) return extDeny(L, '要按 Delete 鍵');
     if (n === 'mouse_drag') return extDeny(L, '要用滑鼠拖曳（可能把檔案拖進資源回收筒或蓋掉別的檔案）');

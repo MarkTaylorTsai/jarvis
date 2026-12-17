@@ -415,7 +415,8 @@ export class Brain extends EventEmitter {
         act((a) => c().keys(a.keys)), opts),
     ];
     if (this.assist) list.push(...assistTools({ tool, z, assist: this.assist }));
-    if (this.peer && this.role === 'main') list.push(...peerTools({ tool, z, peer: this.peer, meta: () => this.peerMeta?.() || {} }));
+    // 外部 agent 交辦的背景工作（fromAstro）也可以把事情交給另一台 Jarvis；來源記在 peerMeta（via），把關在 astro.mjs 的 externalToolDeny
+    if (this.peer && (this.role === 'main' || this.fromAstro)) list.push(...peerTools({ tool, z, peer: this.peer, meta: () => this.peerMeta?.() || {} }));
     if (this.role === 'main') {
       list.push(tool('go_standby',
         '使用者要你停下來待機時呼叫（「待機」「先這樣」「沒事了」「你休息」「不用聽了」）。這一輪說完就不再繼續聽，等使用者喊 Hey Jarvis 或按快捷鍵。',
