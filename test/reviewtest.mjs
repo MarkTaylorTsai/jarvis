@@ -9,7 +9,7 @@ import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
 import { Phone, authHeader } from '../phone.mjs';
 import { Tasks } from '../tasks.mjs';
-import { Reviews, watchReviews, guessGroup, matchGroup, OTHER_GROUP, fileProblem, commitsIn, branchesIn, linksIn, pathsIn, plainSummary, formatSummary, restoreBreaks, looksQueryOnly, looksMetaOnly, sameTitle, parseSummary, summaryPrompt } from '../phone-review.mjs';
+import { Reviews, watchReviews, guessGroup, matchGroup, OTHER_GROUP, fileProblem, commitsIn, branchesIn, linksIn, pathsIn, plainSummary, formatSummary, restoreBreaks, normLinks, linkFields, looksQueryOnly, looksMetaOnly, sameTitle, parseSummary, summaryPrompt } from '../phone-review.mjs';
 
 let passed = 0;
 const t = async (name, fn) => { await fn(); passed++; console.log('通過  ' + name); };
@@ -163,7 +163,7 @@ await t('做完的工作自動進待驗收：摘要、來源、檔案（寫過�
   assert.deepEqual(names, ['報告.docx', 'chart.png', 'make.py']);       // 成果檔排前面；.env 和 Jarvis 設定不收
   assert.deepEqual(v.commits, ['a1b2c3d4']);
   assert.deepEqual(v.branches, ['feature/q4']);
-  assert.deepEqual(v.links, ['https://example.com/q4']);
+  assert.deepEqual(v.links, [{ url: 'https://example.com/q4', label: '' }]);
   assert.deepEqual(pushes.at(-1), [item.id, 'new']);
 });
 
@@ -570,6 +570,36 @@ await t('舊摘要重新分段：只動沒驗收的、內容不變、重跑不�
   const { item } = r1.add({ title: '新的一件', summary: '做好了：\n1. A\n2. B' });
   assert.equal(item.versions[0].summary, '做好了：\n1. A\n2. B');
   assert.equal(r1.detail(item).versions[0].summary, '做好了：\n1. A\n2. B');
+});
+
+await t('網址：存成 [{url,label}]、手機拿到 links（字串）＋ linkItems；物件不會變成 [object Object]；舊壞資料從請求檔救回', async () => {
+  assert.deepEqual(normLinks(['https://a.tw/x', { title: '商城', url: 'https://b.tw/' }, { href: 'https://c.tw', name: 'C' }, '[object Object]', 'ftp://x', { label: 'no url' }, 'https://a.tw/x']),
+    [{ url: 'https://a.tw/x', label: '' }, { url: 'https://b.tw/', label: '商城' }, { url: 'https://c.tw', label: 'C' }]);
+  assert.deepEqual(linkFields(['https://a.tw', '[object Object]']), { links: ['https://a.tw'], linkItems: [{ url: 'https://a.tw', label: '' }] });
+  const ldir = path.join(root, 'links');
+  fs.mkdirSync(path.join(ldir, 'phone', 'reviews-inbox', 'done'), { recursive: true });
+  const r0 = new Reviews({ dir: ldir, home: root, log: () => {} });
+  const { item } = r0.add({ title: '宇祥：舊連結', summary: 's', links: [{ title: '舊卡片按鈕', url: 'https://liff.line.me/x?go=1' }, 'https://yspfood.com/'] });
+  const d = r0.detail(item).versions[0];
+  assert.deepEqual(d.links, ['https://liff.line.me/x?go=1', 'https://yspfood.com/']);
+  assert.deepEqual(d.linkItems, [{ url: 'https://liff.line.me/x?go=1', label: '舊卡片按鈕' }, { url: 'https://yspfood.com/', label: '' }]);
+  assert.ok(!JSON.stringify(r0.detail(item)).includes('[object Object]'));
+  // 舊壞資料：兩件存成 "[object Object]"，一件請求檔還在（救回）、一件找不到（拿掉）；另一件是舊的字串格式
+  fs.writeFileSync(path.join(ldir, 'phone', 'reviews-inbox', 'done', '20261214T085500-req-1.json'),
+    JSON.stringify({ add: [{ title: '推播卡片換新網址', links: [{ title: '店家管理頁', url: 'https://liff.line.me/y/upload.html' }] }] }));
+  const v = (links) => ({ n: 1, taskId: 0, at: 1, seconds: 0, summary: 's', result: 'r', files: [], links, commits: [], branches: [] });
+  const items = [
+    { id: 'b00000000001', kind: 'review', title: '【宇祥】推播卡片換新網址', group: 'g', source: 's', status: 'pending', created: 1, updated: 1, fixing: null, instructions: '', versions: [v(['[object Object]'])], comments: [] },
+    { id: 'b00000000002', kind: 'review', title: '找不到原始檔', group: 'g', source: 's', status: 'pending', created: 1, updated: 1, fixing: null, instructions: '', versions: [v(['[object Object]', 'https://ok.tw'])], comments: [] },
+    { id: 'b00000000003', kind: 'review', title: '舊字串格式', group: 'g', source: 's', status: 'approved', created: 1, updated: Date.now(), fixing: null, instructions: '', versions: [v(['https://old.tw'])], comments: [] },
+  ];
+  fs.writeFileSync(path.join(ldir, 'phone', 'reviews.json'), JSON.stringify({ items }));
+  const r1 = new Reviews({ dir: ldir, home: root, log: () => {} });
+  assert.deepEqual(r1.get('b00000000001').versions[0].links, [{ url: 'https://liff.line.me/y/upload.html', label: '店家管理頁' }]);
+  assert.deepEqual(r1.get('b00000000002').versions[0].links, [{ url: 'https://ok.tw', label: '' }]);
+  assert.deepEqual(r1.get('b00000000003').versions[0].links, [{ url: 'https://old.tw', label: '' }]);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(ldir, 'phone', 'reviews.json'), 'utf8')).items.length, 3, '一件都不刪');
+  assert.equal(new Reviews({ dir: ldir, home: root, log: () => {} }).repairLinks().changed, 0, '重跑不再改');
 });
 
 await phone.stop?.();

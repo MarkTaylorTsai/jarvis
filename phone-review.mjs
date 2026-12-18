@@ -11,6 +11,7 @@
 //   GET  /phone/reviews                      → { now, pending, changes, items, groups }（清單，不含完整結果；
 //                                                每件多一個 group = 主題，groups 是主題資料夾的統計。舊版 App 不看 groups，照樣當平鋪清單）
 //   GET  /phone/reviews/<id>                 → { now, item }（全部版本、留言、完整結果）
+//                                              每個版本的網址：links = [String]（只有網址）、linkItems = [{url, label}]（見 normLink 上面的說明）
 //   POST /phone/reviews/<id>/approve         → { ok, item }
 //   POST /phone/reviews/approve {ids:[…]} 或 {group:"主題"} → { ok, approved:[id], skipped:[{id,title,why}], pending, changes }
 //                                              （批次通過：只通過待驗收、沒在修改中的成果；「要你決定」的事一律跳過，要單獨處理）
@@ -19,7 +20,7 @@
 //
 // 本機新增（不走網路，手機和外面都碰不到）：把 JSON 放進 <dataDir>/phone/reviews-inbox/，伺服器幾秒內讀進來，
 //   處理完的請求檔搬到 reviews-inbox/done/（同名加 .result.json 寫結果），不刪。伺服器沒開時，下次啟動會先讀。
-//   格式：{ group: 預設主題, add: [ {key, title, group, kind, source, summary, result, instructions, files:[完整路徑], links, commits, branches} ],
+//   格式：{ group: 預設主題, add: [ {key, title, group, kind, source, summary, result, instructions, files:[完整路徑], links:[網址 或 {url, label}], commits, branches} ],
 //           close: [ {id 或 title, why, by} ], move: [ {id 或 title, group} ], approve: { ids:[…] } 或 { group } }
 //   approve 跟手機的一次通過同一套規則（只過待驗收的成果，要你決定的跳過）。
 //   group（主題）沒寫就照標題、key、來源的關鍵字自動歸類（guessGroup）；move 是把已經有的項目改放到別的主題。
@@ -94,6 +95,41 @@ export function linksIn(text) {
   for (const m of String(text || '').matchAll(URL_RE)) { const u = m[0].replace(/[.,;:!?)]+$/, ''); if (!out.includes(u)) out.push(u); }
   return out.slice(0, 20);
 }
+// ── 網址的格式 ──
+// 存檔（reviews.json 的 versions[].links）一律是 [{ url, label }]：url 是 http(s) 網址，label 是說明（沒有就空字串）。
+// 給手機（GET /phone/reviews/<id>）每個版本兩個欄位：
+//   links:     [String]            只有網址（舊版 App 照樣能解）
+//   linkItems: [{ url, label }]    網址加說明；App 顯示 label（空的就顯示網址），點了開 url
+// 收進來的可以是字串，或 { url | href | link, label | title | name | text } 物件；不是 http(s) 網址的（含以前存壞的 "[object Object]"）丟掉。
+const HTTP = /^https?:\/\/\S+$/i;
+export function normLink(v) {
+  let url = '', label = '';
+  if (typeof v === 'string') url = v;
+  else if (v && typeof v === 'object') { url = v.url ?? v.href ?? v.link ?? ''; label = v.label ?? v.title ?? v.name ?? v.text ?? ''; }
+  url = String(url ?? '').trim();
+  if (!HTTP.test(url) || url.length > 2000) return null;
+  label = one(typeof label === 'string' ? label : '', 80);
+  return { url, label: label === url ? '' : label };
+}
+export function normLinks(list, n = 20) {
+  const out = [];
+  for (const v of Array.isArray(list) ? list : []) {
+    const l = normLink(v);
+    if (!l) continue;
+    const had = out.find((x) => x.url === l.url);
+    if (had) { if (!had.label && l.label) had.label = l.label; continue; }
+    out.push(l);
+    if (out.length >= n) break;
+  }
+  return out;
+}
+// 給手機的兩個欄位（見上面的格式說明）。讀的時候再正規化一次，舊資料怎麼存的都不會漏出物件或 "[object Object]"。
+export function linkFields(list) {
+  const items = normLinks(list);
+  return { links: items.map((l) => l.url), linkItems: items };
+}
+const BAD_LINK = (v) => typeof v === 'string' && /^\[object \w+\]$/.test(v);
+
 // commit：說到 commit、提交、編號的那一行裡的 7～40 位十六進位（要同時有數字和字母，避免抓到日期或單字）
 export function commitsIn(text) {
   const out = [];
@@ -291,6 +327,9 @@ export class Reviews extends EventEmitter {
     // 舊摘要被壓成一行：還沒驗收、還沒結案的重新分段（只動換行和空白，內容不改）。重跑結果一樣，所以每次啟動都看一次。
     const f = this.reformat();
     if (f) { this.log(`待驗收：${f} 件舊項目的摘要重新分段`); n += f; }
+    // 網址統一成 [{url,label}]；以前存壞成 "[object Object]" 的，從 reviews-inbox/done 的原始請求檔救回來，救不回就拿掉
+    const L = this.repairLinks();
+    if (L.changed) { this.log(`待驗收：網址整理 ${L.changed} 件（救回 ${L.recovered} 個、拿掉 ${L.dropped} 個救不回的）`); n += L.changed; }
     // 重開之前正在改的：那件背景工作已經不在了
     for (const x of this.items) if (x.fixing) {
       x.fixing = null;
@@ -313,6 +352,42 @@ export class Reviews extends EventEmitter {
       if (changed) n++;
     }
     return n;
+  }
+  // 回傳 { changed: 改了幾件, recovered, dropped }。重跑結果一樣（已經是正確格式的不動）。
+  repairLinks() {
+    const r = { changed: 0, recovered: 0, dropped: 0 };
+    let originals = null;    // 原始請求檔裡的 add（只有真的有壞資料才去讀）
+    const fromInbox = (x, vi) => {
+      if (!originals) {
+        originals = [];
+        const done = path.join(path.dirname(this.file), 'reviews-inbox', 'done');
+        let names = [];
+        try { names = fs.readdirSync(done).filter((n) => n.endsWith('.json') && !n.endsWith('.result.json')).sort(); } catch {}
+        for (const n of names) {
+          try { const q = JSON.parse(fs.readFileSync(path.join(done, n), 'utf8')); for (const a of Array.isArray(q.add) ? q.add : []) if (a && Array.isArray(a.links) && a.links.length) originals.push(a); } catch {}
+        }
+      }
+      // 只有第一版是從請求檔來的；用 key 或標題對
+      if (vi !== 0) return null;
+      const hit = originals.find((a) => (x.key && a.key && String(a.key) === x.key)) || originals.find((a) => sameTitle(a.title, x.title));
+      return hit ? normLinks(hit.links) : null;
+    };
+    for (const x of this.items) {
+      let changed = false;
+      (x.versions || []).forEach((v, vi) => {
+        const old = Array.isArray(v.links) ? v.links : [];
+        let next = normLinks(old);
+        const bad = old.filter(BAD_LINK).length;
+        if (bad) {
+          const got = fromInbox(x, vi);
+          if (got?.length) { for (const l of got) if (!next.some((y) => y.url === l.url)) next.push(l); r.recovered += got.length; }
+          else r.dropped += bad;
+        }
+        if (JSON.stringify(next) !== JSON.stringify(old)) { v.links = next; changed = true; }
+      });
+      if (changed) r.changed++;
+    }
+    return r;
   }
   save() {
     const t = this.now();
@@ -458,7 +533,7 @@ export class Reviews extends EventEmitter {
       id: hex(6), key, kind, title, group: '', source: one(spec.source || '背景工作', 40), status: 'pending', created: at, updated: at, fixing: null,
       instructions: clip(spec.instructions || '', 20000),
       versions: [{ n: 1, taskId: Number(spec.taskId) || 0, at: finished, seconds: 0, summary: formatSummary(spec.summary) || plainSummary(result),
-        result, files, links: list(spec.links, 20), commits: list(spec.commits, 20), branches: list(spec.branches, 10) }],
+        result, files, links: normLinks(spec.links, 20), commits: list(spec.commits, 20), branches: list(spec.branches, 10) }],
       comments: [],
     };
     if (spec.note) x.comments.push({ at, by: 'jarvis', text: one(spec.note, 600) });
@@ -558,7 +633,7 @@ export class Reviews extends EventEmitter {
 
   version(n, t, summary, a) {
     return { n, taskId: t.id, at: t.ended || this.now(), seconds: Math.max(0, Math.round(((t.ended || this.now()) - t.started) / 1000)),
-      summary, result: clip(t.result, MAX_RESULT), files: a.files, links: a.links, commits: a.commits, branches: a.branches };
+      summary, result: clip(t.result, MAX_RESULT), files: a.files, links: normLinks(a.links), commits: a.commits, branches: a.branches };
   }
 
   // 修改的背景工作做完了：同一件多一個版本，回到待驗收
@@ -698,13 +773,13 @@ export class Reviews extends EventEmitter {
     const v = x.versions[x.versions.length - 1];
     return { id: x.id, kind: x.kind || 'review', group: x.group || OTHER_GROUP, title: x.title, source: x.source, status: x.status, statusText: x.fixing ? '修改中' : STATUS_TEXT[x.status], fixing: !!x.fixing,
       created: x.created, updated: x.updated, finished: v.at, version: v.n, summary: v.summary, files: v.files.length,
-      links: v.links.length, commits: v.commits.length, comments: x.comments.filter((c) => c.by === 'me' && c.kind === 'change').length };
+      links: (v.links || []).length, commits: (v.commits || []).length, comments: x.comments.filter((c) => c.by === 'me' && c.kind === 'change').length };
   }
   detail(x) {
     const pubFile = (f) => ({ fid: f.fid, name: f.name, size: f.size, mime: mimeOf(f.name), ok: !fileProblem(f.path, { protectDirs: this.o.protectDirs }) });
     return { ...this.row(x), fixingTask: x.fixing || 0, closedWhy: x.closedWhy || '',
       versions: x.versions.map((v) => ({ n: v.n, taskId: v.taskId, at: v.at, seconds: v.seconds, summary: v.summary, result: v.result,
-        files: v.files.map(pubFile), links: v.links, commits: v.commits, branches: v.branches })),
+        files: v.files.map(pubFile), ...linkFields(v.links), commits: v.commits, branches: v.branches })),
       comments: x.comments.map((c) => ({ at: c.at, by: c.by, kind: c.kind || 'note', version: c.version || 0, text: c.text, taskId: c.taskId || 0 })) };
   }
   list() {

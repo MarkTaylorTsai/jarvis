@@ -4,6 +4,7 @@
 // 驗證沿用 phone.mjs：這裡只會在簽章驗過之後被呼叫。
 // 有變化時用即時連線推 { type: 'tasks', ... } 給手機（最多兩秒一次），App 收到就更新。
 import { WAITING_TEXT } from './reconnect.mjs';
+import { phoneStep } from './tasks.mjs';
 
 const STATUS_TEXT = { running: '進行中', done: '完成', failed: '沒有完成', cancelled: '已取消' };
 const MAX_RESULT = 60000;
@@ -11,7 +12,8 @@ const MAX_RESULT = 60000;
 const clip = (s, n) => { s = String(s || ''); return s.length > n ? s.slice(0, n) + '…' : s; };
 
 function localItem(t, now, full) {
-  const steps = (t.steps || []).map((s) => ({ at: s.at, label: s.label }));
+  // 給手機的步驟一律簡短中文（phoneStep），不把工具的英文說明、指令直接丟出去
+  const steps = (t.steps || []).map((s) => ({ at: s.at, label: phoneStep(s) }));
   const item = {
     key: 't' + t.id, id: t.id, where: 'here', title: t.title, status: t.status, statusText: STATUS_TEXT[t.status] || t.status,
     started: t.started, ended: t.ended || 0, seconds: Math.max(0, Math.round(((t.ended || now) - t.started) / 1000)),

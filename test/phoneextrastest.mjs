@@ -476,7 +476,7 @@ await t('E 即時動態：權杖要簽章、跑超過兩分鐘遠端開始、每
   await sleep(20);
   const ups = pushes.filter((x) => x.payload.aps.event === 'update');
   assert.equal(ups.length, 2, '節流過了就補送');
-  assert.equal(ups[1].payload.aps['content-state'].step, '讀 報告.md');
+  assert.equal(ups[1].payload.aps['content-state'].step, '讀檔案');
   glanceWorkers[glanceWorkers.length - 1].emit('done', { ok: true, result: '好了' });
   await sleep(20);
   const end = pushes.find((x) => x.payload.aps.event === 'end');

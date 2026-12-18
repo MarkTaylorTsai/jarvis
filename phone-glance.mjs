@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pushRaw, backgroundAll, deadToken } from './phone-push.mjs';
+import { phoneStep } from './tasks.mjs';
 
 const STATUS_TEXT = { running: '進行中', done: '完成', failed: '沒有完成', cancelled: '已取消' };
 const clip = (s, n) => { s = String(s ?? '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
@@ -55,7 +56,7 @@ export function glance({ phone, apns, tasks, inbox, hosts, log = () => {}, now =
   const topic = () => (getApns()?.bundleId || 'uk.marktsai.jarvis') + '.push-type.liveactivity';
   const stateOf = (t) => {
     const last = (t.steps || []).slice(-1)[0];
-    return { title: clip(t.title, 40), step: clip(last?.label || (t.status === 'running' ? '剛開始，還在想' : ''), 60), steps: (t.steps || []).length,
+    return { title: clip(t.title, 40), step: clip((last && phoneStep(last)) || (t.status === 'running' ? '剛開始，還在想' : ''), 60), steps: (t.steps || []).length,
       status: t.status, statusText: STATUS_TEXT[t.status] || t.status, startedAt: Math.floor(t.started / 1000), endedAt: t.ended ? Math.floor(t.ended / 1000) : 0 };
   };
   const send = async (token, payload, priority, key) => {

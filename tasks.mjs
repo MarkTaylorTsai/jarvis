@@ -58,7 +58,7 @@ export class Tasks extends EventEmitter {
     worker.on('text', (d) => { text += d; task.latest = text.slice(-240); });
     // 進度：記下最近做的幾步，使用者問「做到哪了」時答得出來。
     // 留最近 60 步：大腦看最後 5 步就夠，手機 App 的工作詳情要看整串。
-    worker.on('tool', (name, input) => { task.steps.push({ at: Date.now(), label: stepLabel(name, input) }); if (task.steps.length > 60) task.steps.shift(); trackOutput(task, name, input); this.emit('step', task); });
+    worker.on('tool', (name, input) => { task.steps.push({ at: Date.now(), label: stepLabel(name, input), phone: phoneStepLabel(name, input) }); if (task.steps.length > 60) task.steps.shift(); trackOutput(task, name, input); this.emit('step', task); });
     worker.on('done', (r) => {
       if (task.swallow) { task.swallow = false; return; }     // 中途改指示時被打斷的那一輪：不算做完
       const ask = task.canAsk && r.ok ? askOf(r.result || text) : '';
@@ -188,6 +188,45 @@ export function stepLabel(name, input = {}) {
   if (n === 'WebFetch') return '讀網頁 ' + short(input?.url);
   if (n === 'Agent' || n === 'Task') return '派小幫手：' + short(input?.description);
   return n;
+}
+
+// 給手機看的步驟：一律簡短繁體中文。工具的英文 description、指令、檔名、搜尋字串都不直接丟出去；
+// 只有說明本身是中文（例如「執行：跑測試」）才保留說明。
+const CJK = /[㐀-鿿]/;
+const LATIN_RUN = /[A-Za-z]{3,}/g;
+const chineseEnough = (s) => { s = String(s || ''); const cjk = (s.match(/[㐀-鿿]/g) || []).length; const latin = (s.match(LATIN_RUN) || []).join('').length; return cjk >= 2 && cjk >= latin; };
+const shortZh = (s, n = 24) => { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n) + '…' : s; };
+const TOOL_ZH = {
+  Bash: '執行指令', PowerShell: '執行指令', Read: '讀檔案', Edit: '改檔案', Write: '寫檔案', NotebookEdit: '改筆記本',
+  Grep: '搜尋', Glob: '找檔案', WebSearch: '上網查資料', WebFetch: '讀網頁', Agent: '派小幫手', Task: '派小幫手',
+  TodoWrite: '整理步驟', ToolSearch: '找工具', Skill: '套用做法', Monitor: '等待進度', AskUserQuestion: '問問題',
+  look_at_screen: '看螢幕', mouse_click: '點滑鼠', mouse_drag: '拖曳滑鼠', mouse_scroll: '捲動畫面', press_keys: '按鍵盤',
+  type_text: '打字', open_item: '打開檔案或網址', read_clipboard: '讀剪貼簿', write_clipboard: '放進剪貼簿', show_notification: '跳通知',
+  recall: '查記憶', remember: '記下來',
+};
+export function phoneStepLabel(name, input = {}) {
+  const n = String(name || '').replace(/^mcp__.+__/, '');
+  const zh = TOOL_ZH[n];
+  if ((n === 'Bash' || n === 'PowerShell' || n === 'Agent' || n === 'Task') && chineseEnough(input?.description)) return `${zh}：${shortZh(input.description)}`;
+  if (n === 'WebSearch' && chineseEnough(input?.query)) return `上網查：${shortZh(input.query)}`;
+  return zh || (/^(start|send|peer)_/i.test(n) ? '交辦工作' : /browser|chrome|navigate|click/i.test(n) ? '操作瀏覽器' : '使用工具');
+}
+// 舊的步驟（只有 label，沒有 phone）：照 label 開頭換成中文；本來就是中文的照用。
+export function phoneStep(s) {
+  if (s?.phone) return s.phone;
+  const l = String(s?.label || '');
+  if (!l) return '';
+  let m;
+  if ((m = /^(執行|派小幫手)：(.*)$/.exec(l))) return chineseEnough(m[2]) ? `${m[1] === '執行' ? '執行指令' : '派小幫手'}：${shortZh(m[2])}` : (m[1] === '執行' ? '執行指令' : '派小幫手');
+  if (/^讀 /.test(l)) return '讀檔案';
+  if (/^改 /.test(l)) return '改檔案';
+  if (/^搜尋 /.test(l)) return '搜尋';
+  if ((m = /^上網查 (.*)$/.exec(l))) return chineseEnough(m[1]) ? `上網查：${shortZh(m[1])}` : '上網查資料';
+  if (/^讀網頁 /.test(l)) return '讀網頁';
+  if (CJK.test(l) && chineseEnough(l)) return shortZh(l, 40);
+  if ((m = /^([㐀-鿿]{2,12})：/.exec(l))) return m[1];   // 「收到新的指示：<英文>」→ 只留中文的開頭
+  const zh = TOOL_ZH[l.replace(/^mcp__.+__/, '')];
+  return zh || '使用工具';
 }
 
 export function describeTask(t, now = Date.now()) {

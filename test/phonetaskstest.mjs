@@ -7,7 +7,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
 import { Phone, authHeader } from '../phone.mjs';
-import { Tasks } from '../tasks.mjs';
+import { Tasks, phoneStep, phoneStepLabel } from '../tasks.mjs';
 import { taskBoard, watchTasks } from '../phone-tasks.mjs';
 
 let passed = 0;
@@ -62,6 +62,7 @@ const a = tasks.start('整理會議記錄', '把昨天的會議記錄整理好')
 const b = tasks.start('查天氣', '查明天天氣');
 workers[1].emit('tool', 'Read', { file_path: 'C:\\x\\notes.md' });
 workers[1].emit('tool', 'Bash', { description: '列出檔案' });
+workers[1].emit('tool', 'Bash', { command: 'until grep -q x log; do sleep 1; done', description: 'Block until walk makes progress' });
 workers[0].emit('done', { ok: true, result: '整理好了，放在文件資料夾' });
 
 await t('清單：進行中的在最上面、附最近步驟、另一台的工作也列出來', async () => {
@@ -74,7 +75,7 @@ await t('清單：進行中的在最上面、附最近步驟、另一台的工�
   const run = r.body.tasks[0];
   assert.equal(run.status, 'running');
   assert.equal(run.statusText, '進行中');
-  assert.deepEqual(run.steps.map((s) => s.label), ['讀 notes.md', '執行：列出檔案']);
+  assert.deepEqual(run.steps.map((s) => s.label), ['讀檔案', '執行指令：列出檔案', '執行指令']);
   assert.equal(r.body.tasks[1].statusText, '完成');
   assert.equal(r.body.tasks[1].result, undefined, '清單不帶完整結果');
   assert.equal(r.body.tasks[2].where, 'peer');
@@ -85,7 +86,7 @@ await t('單一件：完整步驟和結果', async () => {
   for (let i = 0; i < 10; i++) workers[1].emit('tool', 'Grep', { pattern: 'p' + i });
   const r = await get(dev, '/phone/tasks/t' + b.id);
   assert.equal(r.status, 200);
-  assert.equal(r.body.task.steps.length, 12, '比大腦看的 5 步多');
+  assert.equal(r.body.task.steps.length, 13, '比大腦看的 5 步多');
   assert.equal(r.body.task.instructions, '查明天天氣');
   const done = await get(dev, '/phone/tasks/t' + a.id);
   assert.equal(done.body.task.result, '整理好了，放在文件資料夾');
@@ -113,6 +114,23 @@ await t('即時推送：多一步、做完都會推，兩秒內合成一次', as
   assert.equal(ev.length, 2);
   assert.equal(ev[1].running, 0);
   ws.close();
+});
+
+await t('手機的步驟一律簡短中文：英文說明、指令、檔名不丟出去；舊步驟照 label 換', async () => {
+  assert.equal(phoneStepLabel('Bash', { description: 'Block until walk makes progress', command: 'sleep 5' }), '執行指令');
+  assert.equal(phoneStepLabel('PowerShell', { description: '跑測試' }), '執行指令：跑測試');
+  assert.equal(phoneStepLabel('Grep', { pattern: 'urls|links' }), '搜尋');
+  assert.equal(phoneStepLabel('WebSearch', { query: 'best AI agents 2026' }), '上網查資料');
+  assert.equal(phoneStepLabel('mcp__jarvis__look_at_screen', {}), '看螢幕');
+  assert.equal(phoneStepLabel('SomethingNew', {}), '使用工具');
+  assert.equal(phoneStep({ label: '執行：Block until walk makes progress' }), '執行指令');
+  assert.equal(phoneStep({ label: '讀 phone-review.mjs' }), '讀檔案');
+  assert.equal(phoneStep({ label: '改 tasks.mjs' }), '改檔案');
+  assert.equal(phoneStep({ label: '讀網頁 https://x.tw' }), '讀網頁');
+  assert.equal(phoneStep({ label: '收到新的指示：please also fix the banner' }), '收到新的指示');
+  assert.equal(phoneStep({ label: '收到對方回覆，接著做' }), '收到對方回覆，接著做');
+  assert.equal(phoneStep({ label: 'TodoWrite' }), '整理步驟');
+  assert.equal(phoneStep({ label: 'x', phone: '讀檔案' }), '讀檔案');
 });
 
 phone.stop();
