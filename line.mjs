@@ -194,7 +194,7 @@ export class Line extends EventEmitter {
     p.stderr.on('data', (d) => {
       const s = String(d);
       if (!said && /Registered tunnel connection/.test(s)) { said = true; this.log('LINE：Cloudflare 通道接上了'); this.emit('tunnel', true); }
-      if (/\bERR\b/.test(s)) this.log('LINE 通道：' + s.trim().split('\n').pop().slice(0, 160));
+      if (/\bERR\b/.test(s)) this.log('LINE 通道：' + s.trim().split('\n').pop().slice(0, 400));   // 留長一點：502 這類錯誤的原因在後半段
     });
     p.on('error', (e) => this.log('LINE：cloudflared 啟動不了：' + e.message));
     p.on('exit', (c) => {

@@ -499,5 +499,32 @@ await t('APNs：資料夾裡的 AuthKey_XXXX.p8 自動找到；權杖環境不�
 });
 
 assert.equal(sha256(''),'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+await t('閒置連線撐得比 cloudflared（90 秒）久：同一條連線閒了 6 秒後 POST 照樣收得到（不會變成 502）', async () => {
+  const { phone } = setup({ routes: async (m, p) => (m === 'POST' && p === '/phone/reviews/approve' ? { code: 200, body: { ok: true } } : null) });
+  await phone.start();
+  try {
+    assert.ok(phone.server.keepAliveTimeout > 90000, '閒置連線太早關');
+    assert.ok(phone.server.headersTimeout > phone.server.keepAliveTimeout);
+    const dev = await pair(phone);
+    const http = await import('node:http');
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    const send = (method, url, body = '') => new Promise((resolve, reject) => {
+      const r = http.request({ host: '127.0.0.1', port: phone.port, path: url, method, agent,
+        headers: { 'jarvis-auth': authHeader(dev.id, dev.privateKey, method, url, body), 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, (res) => {
+        let d = ''; res.on('data', (c) => (d += c)); res.on('end', () => resolve({ status: res.statusCode, socket: res.socket, body: d }));
+      });
+      r.on('error', reject);
+      r.end(body);
+    });
+    const a = await send('GET', '/phone/me');
+    assert.equal(a.status, 200);
+    await sleep(6000);
+    const b = await send('POST', '/phone/reviews/approve', '{"ids":["000000000000"]}');
+    assert.equal(b.status, 200);
+    assert.equal(b.socket, a.socket, '應該重用同一條連線');
+    agent.destroy();
+  } finally { phone.stop(); }
+});
+
 fs.rmSync(root, { recursive: true, force: true });
 console.log(`\n手機 App 伺服器：${passed} 項全部通過`);

@@ -21,6 +21,7 @@ import { paragraphize } from './textfmt.mjs';
 export const MAX_FILE = 200e6;          // 單一檔案最大（兩個方向都一樣）
 export const CHUNK = 8e6;               // 上傳一次送多少（Cloudflare 一個請求最多 100 MB，分段送）
 const SKEW = 5 * 60000;                 // 簽章時間最多差多少
+export const KEEP_ALIVE = 120000;       // 閒置連線留多久：要比 cloudflared 的 90 秒長（見 start()）
 const PAIR_MS = 10 * 60000;             // 配對碼有效多久
 const PAIR_TRIES = 5;                   // 配對碼最多猜錯幾次
 const KEEP_DAYS = 60;                   // 訊息、檔案留多久
@@ -173,6 +174,10 @@ export class Phone extends EventEmitter {
   // ── 啟動、停止 ──────────────────────────────────────────
   start() {
     this.server = http.createServer((req, res) => { this.handle(req, res).catch((e) => { this.log('手機 App：處理請求出錯：' + e.message); if (!res.headersSent) fail(res, 500, '電腦這邊出錯了'); }); });
+    // 前面是 cloudflared，它跟這裡的閒置連線會留 90 秒再重用。Node 預設 5 秒就關，cloudflared 剛好拿到剛被關的連線時：
+    // GET 它會自己重送，POST（通過、留言、一次通過）不會，手機就收到 Cloudflare 的 502。所以這邊要撐得比它久，讓它先關。
+    this.server.keepAliveTimeout = KEEP_ALIVE;
+    this.server.headersTimeout = KEEP_ALIVE + 5000;
     this.wss = new WebSocketServer({ noServer: true, maxPayload: 1e6 });
     this.server.on('upgrade', (req, socket, head) => this.upgrade(req, socket, head));
     this.server.on('error', (e) => this.log('手機 App 伺服器出錯：' + e.message));
