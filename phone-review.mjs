@@ -20,7 +20,8 @@
 // 本機新增（不走網路，手機和外面都碰不到）：把 JSON 放進 <dataDir>/phone/reviews-inbox/，伺服器幾秒內讀進來，
 //   處理完的請求檔搬到 reviews-inbox/done/（同名加 .result.json 寫結果），不刪。伺服器沒開時，下次啟動會先讀。
 //   格式：{ group: 預設主題, add: [ {key, title, group, kind, source, summary, result, instructions, files:[完整路徑], links, commits, branches} ],
-//           close: [ {id 或 title, why, by} ], move: [ {id 或 title, group} ] }
+//           close: [ {id 或 title, why, by} ], move: [ {id 或 title, group} ], approve: { ids:[…] } 或 { group } }
+//   approve 跟手機的一次通過同一套規則（只過待驗收的成果，要你決定的跳過）。
 //   group（主題）沒寫就照標題、key、來源的關鍵字自動歸類（guessGroup）；move 是把已經有的項目改放到別的主題。
 //   用 scripts/review-add.mjs 放檔案並等結果。key（或去掉【…】的標題）一樣的已經有了就不重複加。
 //
@@ -531,12 +532,18 @@ export class Reviews extends EventEmitter {
           if (r.ok) res.moved.push({ id: r.item.id, title: r.item.title, group: r.item.group, already: !!r.already });
           else res.errors.push(`改主題 ${mv?.id || mv?.title}：${r.error}`);
         }
+        // 一次通過（跟手機的 POST /phone/reviews/approve 同一套規則）：{ ids:[…] } 或 { group }
+        if (req.approve && typeof req.approve === 'object' && !Array.isArray(req.approve)) {
+          const r = this.approveMany({ ids: req.approve.ids, group: req.approve.group });
+          if (r.ok) { res.approved = r.approved; res.approveSkipped = r.skipped; }
+          else res.errors.push('一次通過：' + r.error);
+        }
       } catch (e) { res.errors.push('請求檔讀不懂：' + e.message); }
       const stamp = new Date(this.now()).toISOString().replace(/[-:]/g, '').slice(0, 15);
       const base = path.join(done, `${stamp}-${n.replace(/\.json$/, '')}`);
       try { fs.writeFileSync(base + '.result.json', JSON.stringify(res, null, 1)); } catch {}
       try { fs.renameSync(src, base + '.json'); } catch (e) { this.log('待驗收：請求檔搬不走：' + e.message); }
-      this.log(`待驗收：讀進 ${n}：新增 ${res.added.length}、已經有了 ${res.skipped.length}、結案 ${res.closed.length}、改主題 ${res.moved.length}${res.errors.length ? '、問題 ' + res.errors.length : ''}`);
+      this.log(`待驗收：讀進 ${n}：新增 ${res.added.length}、已經有了 ${res.skipped.length}、結案 ${res.closed.length}、改主題 ${res.moved.length}${res.approved ? '、通過 ' + res.approved.length : ''}${res.errors.length ? '、問題 ' + res.errors.length : ''}`);
     }
     return names.length;
   }

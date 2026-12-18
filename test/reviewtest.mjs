@@ -519,7 +519,7 @@ await t('清單有主題資料夾；批次通過（勾選、整個資料夾）�
   assert.equal((await req(stranger, 'POST', '/phone/reviews/approve', { ids: [] })).status, 401);
 });
 
-await t('reviews-inbox：預設主題、各自指定、move 改主題', async () => {
+await t('reviews-inbox：預設主題、各自指定、move 改主題、approve 一次通過', async () => {
   const idir = path.join(root, 'inbox');
   const ib = new Reviews({ dir: idir, home: root, protectDirs: [dataDir], log: () => {} });
   const inbox = path.join(idir, 'phone', 'reviews-inbox');
@@ -532,6 +532,21 @@ await t('reviews-inbox：預設主題、各自指定、move 改主題', async ()
   assert.deepEqual(ib.items.map((x) => x.group), ['新專案', '新專案']);
   const res = fs.readdirSync(path.join(inbox, 'done')).filter((n) => n.endsWith('-b.result.json'))[0];
   assert.equal(JSON.parse(fs.readFileSync(path.join(inbox, 'done', res), 'utf8')).moved.length, 1);
+  // 一次通過：勾選的編號；不存在的、已經通過的跳過並寫原因
+  fs.writeFileSync(path.join(inbox, 'c.json'), JSON.stringify({ approve: { ids: [ib.items[0].id, '000000000000'] } }));
+  ib.importInbox();
+  assert.equal(ib.items[0].status, 'approved');
+  assert.equal(ib.items[1].status, 'pending');
+  let rc = JSON.parse(fs.readFileSync(path.join(inbox, 'done', fs.readdirSync(path.join(inbox, 'done')).find((n) => n.endsWith('-c.result.json'))), 'utf8'));
+  assert.deepEqual(rc.approved, [ib.items[0].id]);
+  assert.equal(rc.approveSkipped.length, 1);
+  fs.writeFileSync(path.join(inbox, 'd.json'), JSON.stringify({ approve: { group: '新專案' } }));
+  ib.importInbox();
+  assert.equal(ib.items[1].status, 'approved');
+  fs.writeFileSync(path.join(inbox, 'e.json'), JSON.stringify({ approve: {} }));
+  ib.importInbox();
+  rc = JSON.parse(fs.readFileSync(path.join(inbox, 'done', fs.readdirSync(path.join(inbox, 'done')).find((n) => n.endsWith('-e.result.json'))), 'utf8'));
+  assert.equal(rc.errors.length, 1);
 });
 
 await t('舊摘要重新分段：只動沒驗收的、內容不變、重跑不再改；新加的保留換行', async () => {
