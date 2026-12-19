@@ -195,7 +195,7 @@ export class McpServer {
   // 總開關一關：取消所有外部 agent 還在跑的工作（舊的 /astro 由主程式另外接）
   tick() {
     if (this.masterOff()) for (const i of this.insts.values()) if (i.running().length) i.cancelAll('總開關');
-    for (const i of this.insts.values()) i.sweep().catch(() => {});      // 等回覆超過 24 小時的工作取消
+    for (const i of this.insts.values()) i.sweep().catch(() => {});      // 保險：等回覆逾時還掛著的工作，用最後的內容結束
     this.o.onTick?.(this.masterOff());
   }
 
@@ -580,7 +580,7 @@ button.ok{background:#111;color:#fff}.box{border:2px solid #111;padding:1rem;bac
         const v = PROTOCOL_VERSIONS.includes(P.protocolVersion) ? P.protocolVersion : PROTOCOL_VERSIONS[0];
         this.event({ type: 'initialize', client: w.client, version: P.protocolVersion, agent: String(P.clientInfo?.name || '').slice(0, 60) });
         return ok({ protocolVersion: v, capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'jarvis', title: 'Jarvis', version: '1.0.0' },
-          instructions: 'Jarvis is a personal assistant on the owner\'s Windows PC. Hand it work with jarvis_message (plain language), then poll jarvis_task_status with the returned id until status is done/failed/cancelled. If status is needs_input, Jarvis is asking you something: read "question" and answer with jarvis_reply (same id); the task then continues from where it stopped. You can also use jarvis_reply to add information to a task that is still running. A task left in needs_input for 24 hours is cancelled. ' + this.rulesText() + ` Limits: 30 new tasks per hour, ${this.runLimit()} running at once.` });
+          instructions: 'Jarvis is a personal assistant on the owner\'s Windows PC. Hand it work with jarvis_message (plain language), then poll jarvis_task_status with the returned id until status is done/failed/cancelled. If status is needs_input, Jarvis is asking you something: read "question" and answer with jarvis_reply (same id); the task then continues from where it stopped. You can also use jarvis_reply to add information to a task that is still running. A task left in needs_input for 15 minutes without a reply is finished as done, with the last message from Jarvis as the result. When the work is complete Jarvis returns done directly, with any follow-up suggestions inside the result. ' + this.rulesText() + ` Limits: 30 new tasks per hour, ${this.runLimit()} running at once.` });
       }
       case 'ping': return ok({});
       case 'tools/list': return ok({ tools: TOOLS });
@@ -612,7 +612,7 @@ export const TOOLS = [
     inputSchema: { type: 'object', properties: { text: { type: 'string', description: 'What Jarvis should do (max 8000 characters).' }, title: { type: 'string', description: 'Optional short title (shown to the owner).' }, topic: { type: 'string', description: 'Optional project or topic name this work belongs to. Finished work with results is filed under this topic in the owner\'s review list; leave it out if unsure.' }, wait: { type: 'integer', minimum: 0, maximum: 50, description: 'Seconds to wait for the result (default 20).' } }, required: ['text'] },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true } },
   { name: 'jarvis_task_status', title: 'Check a Jarvis task',
-    description: 'Get the status and result of a task started with jarvis_message. status: running | needs_input | done | failed | cancelled | lost (Jarvis restarted before it finished). needs_input means Jarvis paused to ask you something: the question is in "question" — answer it with jarvis_reply and the task continues from where it stopped (no reply within 24 hours cancels it). Optional `wait` (0-50 s) long-polls until it finishes or asks a question.',
+    description: 'Get the status and result of a task started with jarvis_message. status: running | needs_input | done | failed | cancelled | lost (Jarvis restarted before it finished). needs_input means Jarvis paused to ask you something: the question is in "question" — answer it with jarvis_reply and the task continues from where it stopped (no reply within 15 minutes finishes it as done, with the last message as the result). Optional `wait` (0-50 s) long-polls until it finishes or asks a question.',
     inputSchema: { type: 'object', properties: { id: { type: 'string', description: 'Task id from jarvis_message.' }, wait: { type: 'integer', minimum: 0, maximum: 50 } }, required: ['id'] },
     annotations: { readOnlyHint: true, openWorldHint: false } },
   { name: 'jarvis_reply', title: 'Answer or add to a Jarvis task',

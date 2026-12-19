@@ -474,19 +474,60 @@ const ANTHROPIC = ['160.79.104.0/21', '153.61.208.0/20'];
     w2.emit('done', { ok: true, result: 'Summary done' });
     assert.equal((await call(ask, 'jarvis_task_status', { id: r.structuredContent.id })).structuredContent.status, 'done');
   });
-  await t('待回覆超過 24 小時：自動取消並記錄', async () => {
+  await t('保險：等回覆超過 15 分鐘還掛著 → sweep 用最後的內容結束成 done 並記錄', async () => {
     const n = workers.length;
     const r = await call(ask, 'jarvis_message', { text: 'Another job', wait: 0 });
     workers[n].emit('done', { ok: true, result: '〔需要回覆〕 Which one?' });
     const inst = mcp.inst('asker'), j = inst.jobs.get(r.structuredContent.id);
     assert.equal(j.status, 'needs_input');
-    await inst.sweep(); assert.equal(j.status, 'needs_input', '還沒到 24 小時');
-    j.askedAt = Date.now() - 24 * 3600e3 - 1000;
+    await inst.sweep(); assert.equal(j.status, 'needs_input', '還沒到時間');
+    j.askedAt = Date.now() - 17 * 60e3 - 1000;
     await inst.sweep();
     const st = (await call(ask, 'jarvis_task_status', { id: j.id })).structuredContent;
-    assert.equal(st.status, 'cancelled'); assert.match(st.error, /24 hours/);
+    assert.equal(st.status, 'done'); assert.equal(st.error, undefined); assert.match(st.reply, /Which one\?/); assert.match(st.reply, /等回覆逾時自動結束/);
     assert.ok(fs.readFileSync(path.join(dir, 'mcp-events.log'), 'utf8').includes('"type":"needs-input-expired","client":"asker"'));
-    assert.equal(tasks.running().filter((x) => x.title.includes('Another')).length, 0, '背後的工作也取消了');
+    assert.equal(tasks.running().filter((x) => x.title.includes('Another')).length, 0, '背後的工作也停了');
+  });
+  await t('結果報告開頭多了記號（「〔需要回覆〕不需要——以下是結果報告」）→ 直接 done，記號拿掉', async () => {
+    const n = workers.length;
+    const r = await call(ask, 'jarvis_message', { text: 'Find the Play link', wait: 0 });
+    workers[n].emit('done', { ok: true, result: '〔需要回覆〕\n不需要——以下是結果報告。\n\nGoogle Play 連結：https://play.google.com/x\n截圖上傳沒有成功。' });
+    const st = (await call(ask, 'jarvis_task_status', { id: r.structuredContent.id })).structuredContent;
+    assert.equal(st.status, 'done'); assert.match(st.reply, /^不需要——以下是結果報告/); assert.doesNotMatch(st.reply, /〔需要回覆〕/);
+  });
+  await t('記號後面沒有問號、或是一整份很長的報告結尾順口問「要不要再交辦？」→ 都算 done', async () => {
+    for (const out of ['〔需要回覆〕\nDone. The file is in D:/x.', '〔需要回覆〕\n' + '結果：'.padEnd(1500, '好') + '\n要不要再交辦縮圖？']) {
+      const n = workers.length;
+      const r = await call(ask, 'jarvis_message', { text: 'Job ' + n, wait: 0 });
+      workers[n].emit('done', { ok: true, result: out });
+      assert.equal((await call(ask, 'jarvis_task_status', { id: r.structuredContent.id })).structuredContent.status, 'done');
+    }
+  });
+  await t('等回覆 15 分鐘沒人回：tasks.mjs 計時器用最後的內容結束成 done，外部 agent 拿到結果；手機看到 state=needs_input / 等回覆', async () => {
+    const fast = new Tasks({ makeWorker: () => new FakeWorker(), replyWaitMinutes: 0.002 });   // 0.12 秒
+    const done = [];
+    fast.on('finished', (x) => done.push(x));
+    const x = fast.start('wait', 'do', { canAsk: true });
+    x.worker.emit('done', { ok: true, result: '〔需要回覆〕\nWhich folder?' });
+    const { taskBoard } = await import('../phone-tasks.mjs');
+    const item = taskBoard({ tasks: fast }).list().tasks[0];
+    assert.equal(item.status, 'running'); assert.equal(item.state, 'needs_input'); assert.equal(item.statusText, '等回覆'); assert.equal(item.waiting, undefined);
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(x.status, 'done'); assert.equal(x.expired, true); assert.match(x.result, /Which folder\?/); assert.match(x.result, /等回覆逾時自動結束/);
+    assert.equal(done.length, 1);
+    assert.equal(taskBoard({ tasks: fast }).list().tasks[0].state, 'done');
+  });
+  await t('從手機／Jarvis 取消等回覆的工作 → 發 cancelled，外部 agent 那邊也變 cancelled', async () => {
+    const n = workers.length;
+    const r = await call(ask, 'jarvis_message', { text: 'Cancel me', wait: 0 });
+    workers[n].emit('done', { ok: true, result: '〔需要回覆〕 Which one?' });
+    const inst = mcp.inst('asker'), j = inst.jobs.get(r.structuredContent.id);
+    assert.equal(j.status, 'needs_input');
+    const off = (x) => byTask.get(x.id)?.finished(x);
+    tasks.on('cancelled', off);
+    await tasks.cancel(tasks.list.find((x) => x.id === j.task).id);
+    tasks.off('cancelled', off);
+    assert.equal(j.status, 'cancelled');
   });
   await t('一般（非外部）背景工作最後回覆就算寫了記號也照常算做完', async () => {
     const n = workers.length; const x = tasks.start('local', 'do it');

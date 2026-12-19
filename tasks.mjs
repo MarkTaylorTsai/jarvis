@@ -10,11 +10,13 @@ export const taskMaxOf = (v) => { const n = Math.floor(Number(v)); return n >= 1
 export class Tasks extends EventEmitter {
   // makeWorker(task) → 一個像 Brain 的物件：start()、send(text)、interrupt()、stop()，會發出 text／done／error／closed。
   // max：同時最多幾件（前台交辦、外部 agent 交辦的共用這個上限），主程式從 config.json 的 taskMax 帶進來
-  constructor({ makeWorker, max = TASK_MAX_DEFAULT, timeoutMinutes = 30, keep = 20 }) {
+  // replyWaitMinutes：等外部 agent 回覆最多等幾分鐘，過了就用工作者最後寫的內容結束成「完成」
+  constructor({ makeWorker, max = TASK_MAX_DEFAULT, timeoutMinutes = 30, keep = 20, replyWaitMinutes = REPLY_WAIT_MINUTES }) {
     super();
     this.makeWorker = makeWorker;
     this.max = max;
     this.timeout = timeoutMinutes * 60000;
+    this.replyWait = replyWaitMinutes * 60000;
     this.keep = keep;
     this.list = [];       // 由舊到新
     this.nextId = 1;
@@ -61,17 +63,29 @@ export class Tasks extends EventEmitter {
     worker.on('tool', (name, input) => { task.steps.push({ at: Date.now(), label: stepLabel(name, input), phone: phoneStepLabel(name, input) }); if (task.steps.length > 60) task.steps.shift(); trackOutput(task, name, input); this.emit('step', task); });
     worker.on('done', (r) => {
       if (task.swallow) { task.swallow = false; return; }     // 中途改指示時被打斷的那一輪：不算做完
-      const ask = task.canAsk && r.ok ? askOf(r.result || text) : '';
-      if (ask) {                                                // 要問對方：工作階段留著，等回覆再接著做
+      const out = r.result || text;
+      const ask = task.canAsk && r.ok ? askOf(out) : '';
+      if (ask) {                                                // 真的要問對方：工作階段留著，等回覆再接著做
+        // 等回覆的這段時間工作者沒有在跑（那一輪已經結束），不會呼叫模型；只留一個計時器：
+        // 時間到還沒人回，就用它最後寫的內容結束成「完成」，不讓工作一直掛著。
         clearTimeout(task.timer);
         task.waiting = { question: ask, since: Date.now() };
         text = '';
         task.steps.push({ at: Date.now(), label: '等對方回覆：' + ask.replace(/\s+/g, ' ').slice(0, 40) }); if (task.steps.length > 60) task.steps.shift();
+        task.timer = setTimeout(() => {
+          if (task.status !== 'running' || !task.waiting) return;
+          const q = task.waiting.question;
+          task.waiting = null;
+          task.expired = true;
+          finish('done', `${q}\n\n${REPLY_TIMEOUT_NOTE}（${Math.round(this.replyWait / 60000)} 分鐘內沒有收到回覆）`, '');
+        }, this.replyWait);
+        task.timer.unref?.();
         this.emit('waiting', task);
         this.emit('step', task);
         return;
       }
-      finish(r.ok ? 'done' : 'failed', r.result || text, r.ok ? '' : r.error);
+      // 外部 agent 交辦的工作：開頭寫了記號但其實是結果報告（例如「〔需要回覆〕不需要——以下是結果報告」），算做完，記號拿掉
+      finish(r.ok ? 'done' : 'failed', task.canAsk ? stripAskMark(out) : out, r.ok ? '' : r.error);
     });
     worker.on('error', (e) => finish('failed', text, e.message));
     // 斷線自動重連：等網路的這段時間不算在工作時限裡，清單和手機上顯示「等網路重連中」。
@@ -114,8 +128,10 @@ export class Tasks extends EventEmitter {
     t.status = 'cancelled';
     t.ended = Date.now();
     t.worker = null;
+    t.waiting = null;
     try { await w?.interrupt(); } catch {}
     try { w?.stop(); } catch {}
+    this.emit('cancelled', t);       // 外部 agent 交辦的：主程式拿這個把那邊的狀態也改成 cancelled（不然會一直顯示等回覆）
     this.emit('change', this.running().length);
     return true;
   }
@@ -239,6 +255,7 @@ export function describeTask(t, now = Date.now()) {
     const said = String(t.latest || '').replace(/\s+/g, ' ').trim();
     if (said) more += `\n  它最近寫的說明：…${said.slice(-160)}`;
     if (t.changes) more += `\n  中途改過 ${t.changes} 次指示`;
+    if (t.waiting) more += `\n  現在在等交辦的外部 agent 回覆（已經等了 ${ago(now - t.waiting.since)}，這段時間沒有在跑模型；${REPLY_WAIT_MINUTES} 分鐘沒回就用它最後寫的內容自動結束）`;
     if (t.net) more += `\n  現在${WAITING_TEXT}：網路斷線或伺服器暫時出錯，已經等了 ${ago(now - t.net.since)}，恢復後會從原本的進度接著做（不是失敗）`;
   }
   return `#${t.id}「${t.title}」${STATUS[t.status]}，${time}${more}`;
@@ -283,7 +300,20 @@ export function taskTools({ tool, z, tasks }) {
 
 // 外部 agent 交辦的工作要問對方時，最後回覆的第一行寫這個記號，後面接問題
 export const ASK_MARK = '〔需要回覆〕';
+export const REPLY_WAIT_MINUTES = 15;
+export const REPLY_TIMEOUT_NOTE = '（等回覆逾時自動結束）';
+// 記號後面要是一個「真的問題」才算等回覆；下面這些都當成結果報告（算做完）：
+// 1. 開頭就說不用回（「不需要——以下是結果報告」「No reply needed」）
+// 2. 整段沒有問號（工作者把結果寫完了，只是開頭多了記號）
+// 3. 太長（問題不會寫成一整份報告；報告結尾順口問「要不要再交辦…？」也不算）
+const ASK_MAX = 1200;
+const NOT_ASKING = /^[\s\-—–:：,，.。]*(?:不需要|不用|無需|免|沒有(?:要|需要)?(?:問|回覆)|不必|no (?:reply|answer|question)s? (?:is )?(?:needed|required)|no need|not needed|nothing to ask|none\b|n\/a\b)/i;
 export function askOf(text) {
   const m = /^\s*〔需要回覆〕[ \t:：]*([\s\S]*\S)\s*$/.exec(String(text || ''));
-  return m ? m[1].trim().slice(0, 4000) : '';
+  if (!m) return '';
+  const body = m[1].trim();
+  if (NOT_ASKING.test(body) || !/[?？]/.test(body) || body.length > ASK_MAX) return '';
+  return body.slice(0, 4000);
 }
+// 結果開頭的記號拿掉（不算發問的時候）
+export const stripAskMark = (text) => String(text || '').replace(/^\s*〔需要回覆〕[ \t:：]*/, '').trim();

@@ -8,6 +8,7 @@ import { phoneStep } from './tasks.mjs';
 
 const STATUS_TEXT = { running: '進行中', done: '完成', failed: '沒有完成', cancelled: '已取消' };
 const MAX_RESULT = 60000;
+export const REPLY_TEXT = '等回覆';
 
 const clip = (s, n) => { s = String(s || ''); return s.length > n ? s.slice(0, n) + '…' : s; };
 
@@ -22,13 +23,17 @@ function localItem(t, now, full) {
   };
   // 斷線自動重連：在等網路，不是失敗。App 看 waiting 顯示「等網路重連中」。
   if (t.status === 'running' && t.net) { item.waiting = WAITING_TEXT; item.statusText = WAITING_TEXT; item.waitingSince = t.net.since; }
+  // 外部 agent 交辦的工作停下來等對方回覆：status 照舊是 running（舊版 App 才不會亂掉），另給 state 分開；
+  // 新版 App 看 state 顯示「等回覆」。不用 waiting 欄位，那個在 App 裡是「等網路重連中」。
+  item.state = t.status === 'running' && t.waiting ? 'needs_input' : t.status;
+  if (item.state === 'needs_input') { item.statusText = REPLY_TEXT; item.question = clip(t.waiting.question, full ? 4000 : 200); item.waitingSince = t.waiting.since; }
   if (full) Object.assign(item, { instructions: clip(t.instructions, 8000), result: clip(t.result, MAX_RESULT), error: t.error || '' });
   return item;
 }
 
 function peerItem(t, peerName, now, full, online = true) {
   const item = {
-    key: 'p' + t.n, id: t.n, where: 'peer', peer: peerName, title: t.title, status: t.status, statusText: STATUS_TEXT[t.status] || t.status,
+    key: 'p' + t.n, id: t.n, where: 'peer', peer: peerName, title: t.title, status: t.status, state: t.status, statusText: STATUS_TEXT[t.status] || t.status,
     started: t.started, ended: t.ended || 0, seconds: Math.max(0, Math.round(((t.ended || now) - t.started) / 1000)), steps: [], latest: '', changes: 0, from: '',
   };
   if (full) Object.assign(item, { instructions: '', result: clip(t.result, MAX_RESULT), error: t.error || '' });
@@ -78,7 +83,7 @@ export function watchTasks({ board, phone, tasks, peer = () => null, wait = 2000
     timer = null;
     if (!phone.live?.size) return;
     const l = board.list();
-    const sig = JSON.stringify(l.tasks.map((x) => [x.key, x.status, x.waiting || '', x.steps.length && x.steps[x.steps.length - 1].at]).concat([l.peer?.online]));
+    const sig = JSON.stringify(l.tasks.map((x) => [x.key, x.status, x.state || '', x.waiting || '', x.steps.length && x.steps[x.steps.length - 1].at]).concat([l.peer?.online]));
     if (sig === last) return;
     last = sig;
     phone.broadcast({ type: 'tasks', ...l });

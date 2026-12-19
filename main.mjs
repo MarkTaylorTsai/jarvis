@@ -1361,6 +1361,8 @@ app.whenReady().then(async () => {
   tasks.onTodo = (id, t) => { try { assist?.planner.updateTodo(id, { task: t, note: `派背景工作 #${t.id}「${t.title}」處理` }); } catch (e) { log('待辦連不上背景工作：' + e.message); } };
   // 外部 agent 交辦的工作停下來問對方（needs_input）：交給那個用戶端，等對方用 jarvis_reply 回答
   tasks.on('waiting', (t) => { if (!t.astro) return; t.client?.waiting(t); log(`背景工作 #${t.id}「${t.title}」在等 ${t.client?.label || '外部 agent'} 回覆`); });
+  // 從手機或 Jarvis 取消外部 agent 交辦的工作：那邊的狀態也改成 cancelled（以前會一直停在 needs_input / running）
+  tasks.on('cancelled', (t) => { if (t.astro) (t.client || astro)?.finished(t); });
   if (!TESTING) startPeer();
   if (!TESTING) startPhone();          // 要在大腦之前：大腦的工具清單裡有「傳檔案到手機」
   if (!TESTING) startPatrol();
